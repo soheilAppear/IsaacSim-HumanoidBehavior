@@ -46,6 +46,12 @@ class FacialLocomotionIntegration:
         config = FacialLocomotionConfig(
             preview=host._gaze_locomotion.config.preview or preview in ("1", "true", "yes", "on"),
             control_mode=os.environ.get("G1_FACE_MODE", "hold").strip().lower(),
+            forward_gesture=os.environ.get("G1_FACE_FORWARD_GESTURE", "jaw").strip().lower(),
+            squint_threshold=float(os.environ.get("G1_FACE_SQUINT_THRESHOLD", "0.55")),
+            squint_release_threshold=float(os.environ.get("G1_FACE_SQUINT_RELEASE_THRESHOLD", "0.30")),
+            squint_confirm_s=float(os.environ.get("G1_FACE_SQUINT_CONFIRM_S", "0.50")),
+            squint_max_eye_closure=float(os.environ.get("G1_FACE_SQUINT_MAX_EYE_CLOSURE", "0.55")),
+            squint_max_eye_difference=float(os.environ.get("G1_FACE_SQUINT_MAX_EYE_DIFFERENCE", "0.20")),
             distance_m=float(os.environ.get("G1_FACE_DISTANCE_M", "0.15")),
             turn_degrees=float(os.environ.get("G1_FACE_TURN_DEG", "10")),
             forward_speed=float(os.environ.get("G1_FACE_FORWARD_SPEED", "0.20")) * speed_scale,
@@ -99,7 +105,9 @@ class FacialLocomotionIntegration:
             neutral_s=float(os.environ.get("G1_FACE_NEUTRAL_S", "0.25")),
         )
         self.controller = FacialLocomotion(config)
-        self.receiver = SteamLinkFaceInput(port=int(os.environ.get("G1_FACE_OSC_PORT", "9015")))
+        self.receiver = SteamLinkFaceInput(
+            port=int(os.environ.get("G1_FACE_OSC_PORT", "9015")), require_squint=config.forward_gesture == "squint"
+        )
         self.toggle = GazeLocomotion(GazeLocomotionConfig(preview=True, dwell_s=0.7))
         self.enabled = False
         self.error = None
@@ -239,7 +247,7 @@ class FacialLocomotionIntegration:
         if command.stop_immediately or self.controller.config.preview:
             host._base_command[:] = 0.0
         host._navigation_scene.hide()
-        host._gaze_controls.update_facial(command)
+        host._gaze_controls.update_facial(command, forward_gesture=self.controller.config.forward_gesture)
         if command.activated_action is not None:
             carb.log_info(f"Facial walking: {command.detail} (selection {command.activation_count})")
         if command.state == "fault":
@@ -255,6 +263,7 @@ class FacialLocomotionIntegration:
             "enabled": self.enabled,
             "preview": self.controller.config.preview,
             "control_mode": self.controller.config.control_mode,
+            "forward_gesture": self.controller.config.forward_gesture,
             "state": command.state,
             "detail": command.detail,
             "target": command.target,
@@ -280,7 +289,16 @@ class FacialLocomotionIntegration:
                     if self.controller.config.right_wink_confirm_s is not None
                     else self.controller.config.confirm_s
                 ),
-                "jaw": self.controller._threshold_for("forward"),
+                "jaw": (
+                    self.controller.config.jaw_threshold
+                    if self.controller.config.jaw_threshold is not None
+                    else self.controller.config.activation_threshold
+                ),
+                "squint": self.controller.config.squint_threshold,
+                "squint_release": self.controller.config.squint_release_threshold,
+                "squint_confirm_s": self.controller.config.squint_confirm_s,
+                "squint_max_eye_closure": self.controller.config.squint_max_eye_closure,
+                "squint_max_eye_difference": self.controller.config.squint_max_eye_difference,
                 "pucker": self.controller._threshold_for("back"),
                 "mouth_side": self.controller._threshold_for("strafe_left"),
                 "right_mouth": self.controller._threshold_for("strafe_right"),

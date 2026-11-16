@@ -38,7 +38,7 @@ enables physical walking/turning immediately on a tracked button hit, continuing
 the same button remains fixated and stopping when the operator looks away.
 
 The experimental [facial-expression profile](#facial-expression-locomotion) builds on
-that EEG-branch setup. Quest Pro wink and mouth signals select body movement while
+that EEG-branch setup. Quest Pro squint, wink, and mouth signals select body movement while
 both hands remain available. Hold a deliberate expression to move and relax to stop.
 An in-headset **FACE ON/OFF** control selects facial or existing gaze locomotion.
 It starts with facial control off and anchored preview enabled.
@@ -756,7 +756,8 @@ These instructions apply to **Steam Link**, the connection already used for this
 project. Meta Quest Link/Air Link and Virtual Desktop have different transports.
 Working eye gaze alone does not establish that face expressions are being sent.
 
-To check the connection before launching Isaac, wear the headset and run:
+The existing connection probe can optionally inspect wink and mouth signals before
+launching Isaac. It uses the original expression set. To run that probe, wear the headset and use
 
 ```powershell
 python tools/face_tracking_probe.py --seconds 15 --port 9015
@@ -791,6 +792,14 @@ recognition. The status should show usable tracking before expressions can selec
 movement. In preview, expressions report commands while the robot's base stays
 anchored. Hands and arms remain usable.
 
+Forward now uses a **two-eye squint** with fixed defaults. Hold a deliberate squint
+for **0.50 seconds** and watch the Forward confirmation and running status. Relax
+the squint to stop. This profile can be started directly with the commands above.
+The squint thresholds are initial values whose comfort and recognition need a
+wearer check in preview. To use the previous jaw-opening Forward mapping, set
+`$env:G1_FACE_FORWARD_GESTURE='jaw'` before launching. Set it to `squint` for the new
+default mapping.
+
 After checking the mappings in preview, exit Isaac and relaunch with:
 
 ```powershell
@@ -808,14 +817,14 @@ topology, so switch them by exiting and relaunching.
 | Close only the right eye, keep the left eye open | Turn right | `EyesClosedR` |
 | Move the mouth/lips toward your left | Sidestep left | `MouthLeft` |
 | Move the mouth/lips toward your right | Sidestep right | `MouthRight` |
-| Open the mouth | Walk forward | `JawDrop` |
+| Squint both eyes while keeping them partly open | Walk forward | `LidTightenerL` and `LidTightenerR` |
 | Pucker both sides of the lips | Walk backward | `LipPuckerL` and `LipPuckerR` |
 | Relax the face and open both eyes | Request zero movement | Neutral expression |
 | Close both eyes | Request zero movement | Bilateral closure |
 
 The default **hold** mode confirms a single deliberate expression for **0.18 seconds**
-before requesting movement, except the calibrated right wink, which requires
-**0.50 seconds**. Keep holding it to continue; relaxing requests a stop.
+before requesting movement. Two-eye squint and the calibrated right wink require
+**0.50 seconds**. Keep holding it to continue. Relaxing requests a stop.
 Switching directly to another clear expression stops the old request and confirms
 the new one for its configured interval. Intermediate or ambiguous signals also
 stop the request. If the original expression is still held above its release
@@ -828,7 +837,7 @@ invalid/stale tracking still require a neutral face with both eyes open for
 **0.25 seconds**. A physical robot needs time to brake; a zero request is not an
 instantaneous halt.
 
-A deliberate unilateral wink takes priority over accompanying mouth movement.
+A deliberate unilateral wink takes priority over squint and accompanying mouth movement.
 The remaining mouth movement cannot become a sidestep or other mouth command after
 the wink until the mouth returns to neutral. Closing both eyes requests zero movement.
 Afterward, clearly holding only one eye closed can select its turn after **0.5 seconds**
@@ -851,7 +860,8 @@ command. The original translation heading survives same-command blink pauses ins
 of resetting to the robot's yaw after each blink. A long uneven blink or squint may still resemble a deliberate wink, so
 recognition needs testing with the individual wearer.
 
-Starting, switching, or resuming a mouth command requires both eye-closure weights
+Starting, switching, or resuming backward/sideways mouth commands, and Forward in
+the optional `jaw` profile, requires both eye-closure weights
 at or below **0.15** with the launcher defaults. Once the same mouth command is
 active, small eyelid fluctuations up to **0.20** can continue it without stopping
 and reconfirming. The continuation band uses the more conservative eye-release
@@ -870,9 +880,26 @@ eye signal. It does not turn a weak wink into a recognized turn. An already acti
 mouth command retains the blink pause/resume behavior described above. The strict
 clear-eye threshold also applies to initial hold-mode arming and blink recovery.
 
-The launcher starts with individual
-activation thresholds of **0.45 for the left wink, 0.30 for the right wink, 0.45 for
-jaw opening, 0.40 for puckering, 0.45 for left lips, and 0.55 for right lips**. The
+Two-eye squint starts when both `LidTightenerL` and `LidTightenerR` reach **0.55**
+and remain deliberate for **0.50 seconds** across fresh samples. A confirmed hold
+continues while both remain above **0.30**. Each eye-closure weight must be at most
+**0.55**, and the difference between left/right closure must be at most **0.20**.
+These limits distinguish a bilateral squint from full closure and strongly uneven
+eye closure. The confirmation interval filters brief squints during ordinary blinks.
+Releasing either lid-tightener signal stops and cancels the held request. A bilateral
+blink pauses an already active squint command. If both lid-tightener signals remain
+held, returning eye closure to the permitted squint range reconfirms the same
+Forward command for **0.50 seconds** before resuming. A wink takes priority over
+simultaneous lid tightening. After the wink, relax both eyelids before a fresh
+squint can select Forward, clearing the tightening that accompanied the turn.
+Fresh tracking and the
+normal initial neutral interval are required. These fixed starting values need a
+wearer check. Steam Link provides both lid-tightener channels in its face-weight
+messages. [Steam Link expression protocol](https://github.com/danwillm/VRCFT-SteamLink#about-osc-data-from-steamlink).
+
+The launcher uses individual activation thresholds of **0.45 for the left wink,
+0.30 for the right wink, 0.40 for puckering, 0.45 for left lips, and 0.55 for right
+lips**. The optional `jaw` Forward mapping uses **0.45 for jaw opening**. The
 general release threshold is **0.35**; the right eye has its own **0.20** release.
 Right winks confirm for **0.50 seconds**. These starter values
 come from this headset's preview observations and need rechecking after fit changes.
@@ -897,10 +924,11 @@ The in-headset status identifies what recognition needs:
 
 - **RELAX FACE**: open both eyes and relax your mouth for the initial or recovery
   neutral interval.
-- **HOLD L/R WINK**, **HOLD MOUTH**, **HOLD PUCKER**, or **HOLD L/R LIPS**: a specific
+- **HOLD L/R WINK**, **HOLD SQUINT**, **HOLD MOUTH** (optional jaw profile),
+  **HOLD PUCKER**, or **HOLD L/R LIPS**: a specific
   command is being confirmed; this label alone does not mean movement has started.
   The usual interval is **0.18 seconds**; the calibrated
-  right wink and either wink after both eyes close require **0.5 seconds**.
+  right wink, two-eye squint, and either wink after both eyes close require **0.5 seconds**.
 - **RUNNING**: the controller is actively requesting movement; physical rotation
   still depends on the walking actor and simulation advancing.
 - **LAST TURN RIGHT** (or another **LAST** command): the previous accepted command,
@@ -931,8 +959,8 @@ rearming sequence. Existing articulation, fall, and unintended-motion guards rem
 active.
 
 **Switch FACE OFF before speaking.** Mouth tracking measures movement, not intent,
-and cannot reliably distinguish a spoken word from a locomotion gesture. Opening
-the mouth or puckering during speech can match the command. The explicit toggle
+and cannot reliably distinguish a spoken word from a locomotion gesture. Sideways
+lip movement or puckering during speech can match a command. The explicit toggle
 lets you talk while using the usual gaze controls instead.
 
 The desktop TCP utility exposes the same arm/disarm action and status:
@@ -968,6 +996,12 @@ exposes the heading target, measured error and requested correction;
 |---|---:|---|
 | `G1_FACE_OSC_PORT` | `9015` | Local Steam Link face-data destination |
 | `G1_FACE_MODE` | `hold` | Move while the expression remains deliberate |
+| `G1_FACE_FORWARD_GESTURE` | `squint` in the launcher | Both-eye squint selects Forward; `jaw` selects the previous mouth-opening mapping |
+| `G1_FACE_SQUINT_THRESHOLD` | `0.55` | Minimum weight on both lid tighteners to start Forward |
+| `G1_FACE_SQUINT_RELEASE_THRESHOLD` | `0.30` | Relaxing either lid tightener to this value stops Forward |
+| `G1_FACE_SQUINT_CONFIRM_S` | `0.50` | Sustained bilateral-squint confirmation in seconds |
+| `G1_FACE_SQUINT_MAX_EYE_CLOSURE` | `0.55` | Maximum closure on each eye during a squint command |
+| `G1_FACE_SQUINT_MAX_EYE_DIFFERENCE` | `0.20` | Maximum difference between left/right eye closure during a squint command |
 | `G1_FACE_DISTANCE_M` | `0.15` | Requested translation in optional `step` mode |
 | `G1_FACE_TURN_DEG` | `10` | Requested yaw change in optional `step` mode |
 | `G1_TELEOP_SPEED_SCALE` | `3` in the launcher | Multiply facial/gaze baseline speeds once; range 1–3 |
@@ -982,7 +1016,7 @@ exposes the heading target, measured error and requested correction;
 | `G1_FACE_RIGHT_WINK_RELEASE_THRESHOLD` | `0.20` | Right-eye release hysteresis, below its activation threshold |
 | `G1_FACE_RIGHT_WINK_CONFIRM_S` | `0.50` | Deliberate right-wink confirmation duration |
 | `G1_FACE_RIGHT_MOUTH_THRESHOLD` | `0.55` | Calibrated right-lip sidestep activation |
-| `G1_FACE_JAW_THRESHOLD` | `0.45` | Forward mouth opening |
+| `G1_FACE_JAW_THRESHOLD` | `0.45` | Forward mouth opening when `G1_FACE_FORWARD_GESTURE=jaw` |
 | `G1_FACE_PUCKER_THRESHOLD` | `0.40` | Backward bilateral lip puckering |
 | `G1_FACE_MOUTH_SIDE_THRESHOLD` | `0.45` | Left/right mouth movement |
 | `G1_FACE_RELEASE_THRESHOLD` | `0.35` | Shared release threshold; right-eye closure uses its separate override |
@@ -1013,8 +1047,8 @@ can allow partial eye closures to qualify as open eyes, weakening weak-wink reje
 `G1_FACE_POST_BLINK_WINK_CONFIRM_S` accepts **0.08 to 5.0 seconds** and must be at
 least `G1_FACE_CONFIRM_S`. Shortening it makes uneven blinking more likely to select
 a turn; increasing it makes deliberate turns after a blink slower to start.
-For example, `$env:G1_FACE_JAW_THRESHOLD = '0.50'` changes only mouth-opening
-activation for the next launch. To restore the launcher's starter value, use
+With `G1_FACE_FORWARD_GESTURE=jaw`, `$env:G1_FACE_JAW_THRESHOLD = '0.50'` changes
+mouth-opening activation for the next launch. To restore the launcher's starter value, use
 `Remove-Item Env:G1_FACE_JAW_THRESHOLD -ErrorAction SilentlyContinue`.
 
 Choose a threshold between the measured neutral range and the sustained deliberate
@@ -1025,17 +1059,17 @@ settings and are not a calibrated profile for this wearer; launcher defaults rem
 unchanged.
 
 An optional `$env:G1_FACE_MODE = 'step'` selects one bounded command per gesture.
-In that mode a deliberate wink fires only after the closed eye reopens, and a
-mouth gesture fires after confirmation. The robot then completes the requested
+In that mode a deliberate wink fires only after the closed eye reopens. Squint
+and mouth gestures fire after their confirmation intervals. The robot then completes the requested
 distance or angle while you relax, ignores extra gestures during the move, and
 requires neutral before another. Set `G1_FACE_MODE` back to `hold` for the requested
 relax-to-stop interaction. Disabling facial input, tracking loss, and control faults
 still interrupt a step.
 
 Acceptance checks for the wearer are a neutral face, ordinary blinks, deliberate
-left/right winks, each mouth gesture, direct direction changes, relaxation, and
+left/right winks, bilateral squint, each mouth gesture, direct direction changes, relaxation, and
 speaking with facial control off. Confirm that a wink still selects the intended
-turn when the mouth moves with it, ordinary blinks never select a turn, and blinking
+turn when the mouth moves with it, ordinary blinks send zero movement, and blinking
 during a held mouth command pauses and then resumes that same command. Relaxation
 must stop the request. If a still-held expression becomes ambiguous, confirm that
 making it clear again resumes after confirmation without switching to another
@@ -1043,6 +1077,21 @@ gesture. Invalid tracking must still stop and require neutral recovery. Then ver
 motion and a box-handling attempt during short movements. Software tests and
 simulated inputs do not establish the wearer's tracking quality, comfort, or successful
 pickup/carry/place performance. Live facial tracking acceptance remains pending.
+
+**15 November 2026 — squint Forward validation.** The complete offline suite passed
+**1,265 tests in 16.717 seconds**, including the required lid-tightener transport
+fields, ordinary-blink rejection, wink priority, release/recovery, preview and step
+behavior, and the `HOLD SQUINT` headset label. The native physical replay passed all
+six actions at speed scale 3 using one-second holds and a 2.5-second backward hold.
+Squint Forward measured **0.290 m** progress with **1.83° held-end / 2.36° sampled
+peak / 3.55 cm cross-track** deviation. A full blink paused the held squint, which
+resumed after a new confirmation with its original heading. Arm and finger
+updaters each ran **11,117 times**. The owned simulator closed after validation.
+These results cover synthetic signals through the real controller and physics.
+Actual wearer recognition, squint comfort, and simultaneous box carrying await a
+live check. Squint thresholds use the fixed defaults described above.
+
+The following recorded checks used the previous **jaw-opening Forward** mapping.
 
 **11 November 2026 connection check:** an eight-second Quest Pro/Steam Link
 observation returned valid, recent face data on **755 of 758 receiver polls**, with
@@ -1190,6 +1239,8 @@ a wearer check; no new facial data was recorded.
 
 Reproduce native validation with the installed Isaac Python wrapper, using separate
 processes for preview and physical movement. The scripts close their owned simulator.
+Forward defaults to the current squint profile. Add `--forward-gesture jaw` to
+reproduce the earlier mouth-opening profile.
 
 ```powershell
 & 'C:/Users/Soheil/Downloads/isaac-sim-standalone-6.1.0-windows-x86_64/python.bat' tools/validate_facial_walking.py --mode preview --speed-scale 3 --output-dir output/facial_validation --ext-path source/extensions/isaacsim.robot.policy.examples --enable isaacsim.robot.policy.examples-5.2.11 --/app/vulkan=false --/app/extensions/fsWatcherEnabled=0 --/metricsAssembler/changeListenerEnabled=false

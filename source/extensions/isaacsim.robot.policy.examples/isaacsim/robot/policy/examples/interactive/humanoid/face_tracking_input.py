@@ -25,7 +25,13 @@ import time
 from dataclasses import dataclass
 from typing import Any
 
-__all__ = ["EXPRESSION_NAMES", "FaceTrackingSample", "SteamLinkFaceInput", "decode_osc_packet"]
+__all__ = [
+    "EXPRESSION_NAMES",
+    "SQUINT_EXPRESSION_NAMES",
+    "FaceTrackingSample",
+    "SteamLinkFaceInput",
+    "decode_osc_packet",
+]
 
 EXPRESSION_NAMES = (
     "EyesClosedL",
@@ -36,10 +42,8 @@ EXPRESSION_NAMES = (
     "LipPuckerL",
     "LipPuckerR",
 )
+SQUINT_EXPRESSION_NAMES = ("LidTightenerL", "LidTightenerR")
 _CONFIDENCE_NAMES = ("UpperFace", "LowerFace")
-_ADDRESSES = {f"/sl/xrfb/facew/{name}": name for name in EXPRESSION_NAMES}
-_ADDRESSES.update({f"/sl/xrfb/facec/{name}": name for name in _CONFIDENCE_NAMES})
-_REQUIRED_NAMES = EXPRESSION_NAMES + _CONFIDENCE_NAMES
 _MAX_DATAGRAM_BYTES = 65507
 _MAX_MESSAGES = 256
 _MAX_BUNDLE_DEPTH = 4
@@ -165,6 +169,8 @@ class SteamLinkFaceInput:
         stale_after_s: Maximum local receipt age for every required field.
         min_confidence: Minimum confidence for both face regions.
         max_packets_per_poll: Maximum datagrams drained during one callback.
+        require_squint: Require both lid-tightener channels for squint-forward control.
+            False retains the original seven-expression protocol.
 
     Raises:
         ValueError: If configuration values are outside their valid ranges.
@@ -177,6 +183,7 @@ class SteamLinkFaceInput:
         stale_after_s: float = 0.25,
         min_confidence: float = 0.5,
         max_packets_per_poll: int = 128,
+        require_squint: bool = False,
     ) -> None:
         if type(port) is not int or not 0 <= port <= 65535:
             raise ValueError("Face OSC port must be an integer from 0 to 65535")
@@ -186,10 +193,19 @@ class SteamLinkFaceInput:
             raise ValueError("Face confidence must be greater than zero and at most one")
         if type(max_packets_per_poll) is not int or not 1 <= max_packets_per_poll <= 1024:
             raise ValueError("Face packet limit must be an integer from 1 to 1024")
+        if type(require_squint) is not bool:
+            raise ValueError("require_squint must be a boolean")
         self.port = port
         self.stale_after_s = float(stale_after_s)
         self.min_confidence = float(min_confidence)
         self.max_packets_per_poll = max_packets_per_poll
+        self.require_squint = require_squint
+        # A selected gesture must receive a complete fresh pair before its
+        # confirmation can advance. Legacy jaw profiles ignore the unused pair.
+        self._expression_names = EXPRESSION_NAMES + (SQUINT_EXPRESSION_NAMES if require_squint else ())
+        self._required_names = self._expression_names + _CONFIDENCE_NAMES
+        self._addresses = {f"/sl/xrfb/facew/{name}": name for name in self._expression_names}
+        self._addresses.update({f"/sl/xrfb/facec/{name}": name for name in _CONFIDENCE_NAMES})
         self._socket: socket.socket | None = None
         self._values: dict[str, tuple[float, float]] = {}
         self._pending_fields: set[str] = set()
@@ -248,7 +264,7 @@ class SteamLinkFaceInput:
         try:
             updates = {}
             for address, args in decode_osc_packet(payload):
-                name = _ADDRESSES.get(address)
+                name = self._addresses.get(address)
                 if name is None:
                     continue
                 if (
@@ -276,7 +292,7 @@ class SteamLinkFaceInput:
         # expression must not accumulate confirmation while unrelated channels
         # keep arriving. Only a refresh of the entire required set is a new
         # recognition sample; per-field expiry remains independently enforced.
-        if self._pending_fields.issuperset(_REQUIRED_NAMES):
+        if self._pending_fields.issuperset(self._required_names):
             self._sequence += 1
             self._pending_fields.clear()
         self._reason = "Waiting for all face fields"
@@ -287,15 +303,15 @@ class SteamLinkFaceInput:
         now = time.monotonic() if now_s is None else float(now_s)
         if not math.isfinite(now):
             raise ValueError("Face snapshot time must be finite")
-        weights = {name: self._values[name][0] for name in EXPRESSION_NAMES if name in self._values}
+        weights = {name: self._values[name][0] for name in self._expression_names if name in self._values}
         upper = self._values.get("UpperFace", (0.0, now))[0]
         lower = self._values.get("LowerFace", (0.0, now))[0]
         oldest = min((value[1] for value in self._values.values()), default=now)
         age = max(0.0, now - oldest)
         reason = self._reason
         valid = False
-        if all(name in self._values for name in _REQUIRED_NAMES):
-            ages = [now - self._values[name][1] for name in _REQUIRED_NAMES]
+        if all(name in self._values for name in self._required_names):
+            ages = [now - self._values[name][1] for name in self._required_names]
             if min(ages) < -0.001 or max(ages) > self.stale_after_s:
                 reason = "Face tracking is stale"
             elif min(upper, lower) < self.min_confidence:
@@ -355,6 +371,8 @@ class SteamLinkFaceInput:
             "host": "127.0.0.1",
             "port": self.port,
             "started": self._socket is not None,
+            "require_squint": self.require_squint,
+            "required_expression_fields": list(self._expression_names),
             "packets": self._packet_count,
             "accepted_packets": self._accepted_packet_count,
             "complete_samples": self._sequence,

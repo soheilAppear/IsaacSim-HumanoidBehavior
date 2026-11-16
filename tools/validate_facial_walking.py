@@ -13,6 +13,8 @@ Run with Isaac Sim's python.bat and this checkout's entire policy extension::
 Use a separate --mode move invocation for the physical GR00T scene. Real scene,
 walking actor, smoothing, measured stopping guards and arm/finger updater methods
 remain active. Only receiver samples and XR session readiness are synthetic.
+Forward defaults to bilateral squint, matching the facial launcher. Select
+--forward-gesture jaw to replay the previous mouth-opening mapping.
 The facial input callback alone receives a monotonic clock advanced by physics dt.
 This validates neither OSC transport timing nor a person's face/hand tracking or
 box carrying. Captures and JSON preserve partial failures. Only this process's
@@ -56,6 +58,7 @@ async def _validate(example: object, report: dict, output: Path, run_id: str) ->
     import omni.timeline
     from isaacsim.robot.policy.examples.interactive.humanoid.face_tracking_input import (
         EXPRESSION_NAMES,
+        SQUINT_EXPRESSION_NAMES,
         FaceTrackingSample,
     )
 
@@ -75,6 +78,11 @@ async def _validate(example: object, report: dict, output: Path, run_id: str) ->
     _require(face is not None, "Facial profile was not loaded")
     _require(face.controller.config.preview is preview, "Wrong preview configuration")
     _require(face.controller.config.control_mode == "hold", "This fixture validates held expressions")
+    _require(face.controller.config.forward_gesture == report["forward_gesture"], "Wrong Forward gesture")
+    squint_forward = face.controller.config.forward_gesture == "squint"
+    expressions = dict(EXPRESSIONS)
+    if squint_forward:
+        expressions["forward"] = {"LidTightenerL": 0.8, "LidTightenerR": 0.8}
     _require(example._g1_locomotion == ("stationary" if preview else "policy"), "Wrong base topology")
     _require(example._optical_hands_only, "Optical hand profile was not retained")
     _require(not example._pointing_navigation_enabled, "Pointing navigation unexpectedly owns body input")
@@ -126,9 +134,11 @@ async def _validate(example: object, report: dict, output: Path, run_id: str) ->
     def poll(*, now_s: float | None = None) -> FaceTrackingSample:
         fixture["sequence"] += 1
         values = dict.fromkeys(EXPRESSION_NAMES, 0.0)
+        if squint_forward:
+            values.update(dict.fromkeys(SQUINT_EXPRESSION_NAMES, 0.0))
         expression = fixture["expression"]
         if isinstance(expression, str):
-            values.update(EXPRESSIONS[expression])
+            values.update(expressions[expression])
         elif expression is not None:
             values.update(expression)
         age = 0.5 if fixture["stale"] else 0.0
@@ -354,16 +364,19 @@ async def _validate(example: object, report: dict, output: Path, run_id: str) ->
                 fixture["expression"] = {"EyesClosedR": 0.9, "MouthRight": 1.0}
                 entry["right_wink_hysteresis_passed"] = True
             elif not action.startswith("turn"):
-                # Keep the same already-qualified mouth hold while both eye
+                # Keep the same already-qualified translation hold while both eye
                 # channels fluctuate just above the strict starting gate. This
                 # must preserve intent, heading, and the single activation.
-                fixture["expression"] = dict(EXPRESSIONS[action], EyesClosedL=0.16, EyesClosedR=0.16)
+                fixture["expression"] = dict(expressions[action], EyesClosedL=0.16, EyesClosedR=0.16)
             await wait_sim(duration)
             entry["held"] = snapshot()
             _require(face.controller.command.activation_count == baseline + 1, "Held expression repeated activation")
             _require(face.controller.command.busy, "Held expression stopped before release")
             if not action.startswith("turn"):
-                entry["held_mouth_eye_hysteresis_passed"] = True
+                if action == "forward" and squint_forward:
+                    entry["held_squint_passed"] = True
+                else:
+                    entry["held_mouth_eye_hysteresis_passed"] = True
             _require(counts["arm_updates"] > counts_before["arm_updates"], "Arm updater stopped during locomotion")
             _require(
                 counts["finger_updates"] > counts_before["finger_updates"], "Finger updater stopped during locomotion"
@@ -380,6 +393,8 @@ async def _validate(example: object, report: dict, output: Path, run_id: str) ->
                 "turn_left": {"EyesClosedL": 0.40},
                 "turn_right": {"EyesClosedR": 0.26},
             }[action]
+            if action == "forward" and squint_forward:
+                weak_hold = {"LidTightenerL": 0.40, "LidTightenerR": 0.40}
             ambiguous = dict(weak_hold)
             if action.startswith("turn"):
                 ambiguous["EyesClosedR" if action == "turn_left" else "EyesClosedL"] = (
@@ -387,7 +402,7 @@ async def _validate(example: object, report: dict, output: Path, run_id: str) ->
                 )
             else:
                 ambiguous.update(EyesClosedL=0.20, EyesClosedR=0.20)
-                ambiguous["JawDrop" if action.startswith("strafe") else "MouthRight"] = 0.36
+                ambiguous["LipPuckerL" if action.startswith("strafe") else "MouthRight"] = 0.36
             fixture["expression"] = ambiguous
             await wait_sim(0.05)
             entry["ambiguous_hold"] = snapshot()
@@ -408,15 +423,15 @@ async def _validate(example: object, report: dict, output: Path, run_id: str) ->
             fixture["expression"] = action
             entry["same_hold_recovery_passed"] = True
             if action == "forward":
-                # An ordinary blink pauses the request. Holding the same mouth
+                # An ordinary blink pauses the request. Holding the same Forward
                 # expression through reopening resumes it after confirmation,
                 # without requiring full facial neutral or counting a new action.
-                fixture["expression"] = {"JawDrop": 0.9, "EyesClosedL": 0.9, "EyesClosedR": 0.9}
+                fixture["expression"] = dict(expressions["forward"], EyesClosedL=0.9, EyesClosedR=0.9)
                 await wait_sim(0.05)
                 entry["blink_paused"] = snapshot()
                 command = face.controller.command
                 _require(command.state == "blink_pause", "Held forward did not enter blink pause")
-                _require(command.target == "forward", "Blink pause discarded the held mouth target")
+                _require(command.target == "forward", "Blink pause discarded the held Forward target")
                 _require(not any(command.velocity), "Blink pause retained facial velocity")
                 _require(
                     not any(float(value) for value in example._base_command), "Blink pause retained filtered intent"
@@ -427,9 +442,9 @@ async def _validate(example: object, report: dict, output: Path, run_id: str) ->
                 await wait_sim(0.05)
                 entry["blink_reconfirming"] = snapshot()
                 command = face.controller.command
-                _require(command.state == "confirming", "Open eyes did not reconfirm the held mouth expression")
+                _require(command.state == "confirming", "Open eyes did not reconfirm the held Forward expression")
                 _require(not any(command.velocity), "Blink recovery moved before confirmation")
-                await wait_sim(face.controller.config.confirm_s + 0.05)
+                await wait_sim(face.controller._confirmation_for("forward") + 0.05)
                 entry["blink_resumed"] = snapshot()
                 command = face.controller.command
                 _require(command.busy and command.target == "forward", "Held forward did not resume after the blink")
@@ -581,6 +596,7 @@ def main() -> int:
     """Launch one isolated native check, preserve evidence, and close its process."""
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--mode", choices=("preview", "move"), default="preview")
+    parser.add_argument("--forward-gesture", choices=("squint", "jaw"), default="squint")
     parser.add_argument("--output-dir", type=Path, required=True)
     parser.add_argument("--hold-s", type=float, default=1.5)
     parser.add_argument("--back-hold-s", type=float, default=2.5)
@@ -620,6 +636,7 @@ def main() -> int:
         "phase": "starting_application",
         "mode": args.mode,
         "control_mode": "hold",
+        "forward_gesture": args.forward_gesture,
         "speed_scale": args.speed_scale,
         "requested_speeds": {
             "forward_m_s": args.forward_speed * args.speed_scale,
@@ -657,6 +674,12 @@ def main() -> int:
             "G1_FACE_ENABLED": "1",
             "G1_FACE_PREVIEW": preview,
             "G1_FACE_MODE": "hold",
+            "G1_FACE_FORWARD_GESTURE": args.forward_gesture,
+            "G1_FACE_SQUINT_THRESHOLD": "0.55",
+            "G1_FACE_SQUINT_RELEASE_THRESHOLD": "0.30",
+            "G1_FACE_SQUINT_CONFIRM_S": "0.50",
+            "G1_FACE_SQUINT_MAX_EYE_CLOSURE": "0.55",
+            "G1_FACE_SQUINT_MAX_EYE_DIFFERENCE": "0.20",
             "G1_FACE_OSC_PORT": "0",
             "G1_FACE_FORWARD_SPEED": str(args.forward_speed),
             "G1_FACE_BACKWARD_SPEED": str(args.backward_speed),

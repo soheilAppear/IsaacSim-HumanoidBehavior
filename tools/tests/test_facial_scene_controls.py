@@ -87,6 +87,15 @@ class TestFacialSceneControls(unittest.TestCase):
         self.assertTrue(self.is_drawn("face_on"))
         self.assertFalse(self.is_drawn("face_off"))
 
+    def test_forward_confirmation_names_selected_gesture_without_rebuilding(self) -> None:
+        changes = self.observe_changes()
+        command = self.command("confirming", "forward", 0.5)
+        self.scene.update_facial(command, forward_gesture="squint")
+        self.assertEqual(self.status_label(), "HOLD SQUINT")
+        self.scene.update_facial(command, forward_gesture="jaw")
+        self.assertEqual(self.status_label(), "HOLD MOUTH")
+        self.assertFalse(any(resynced for resynced, _ in changes))
+
     def test_toggle_matches_stereo_rays_after_camera_translation_and_rotation(self) -> None:
         pose = Gf.Matrix4d().SetRotate(Gf.Rotation(Gf.Vec3d(1, 2, 3), 73))
         pose.SetTranslateOnly(Gf.Vec3d(5, -2, 1.7))

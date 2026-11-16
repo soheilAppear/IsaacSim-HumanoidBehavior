@@ -194,9 +194,92 @@ class TestFaceInputFreshness(unittest.TestCase):
             {"min_confidence": 1.1},
             {"max_packets_per_poll": 0},
             {"max_packets_per_poll": True},
+            {"require_squint": 1},
+            {"require_squint": "true"},
         ):
             with self.subTest(kwargs=kwargs), self.assertRaises(ValueError):
                 FACE.SteamLinkFaceInput(**kwargs)
+
+
+class TestSquintInputFreshness(unittest.TestCase):
+    def test_both_lid_channels_are_required_and_exposed_independently(self) -> None:
+        receiver = FACE.SteamLinkFaceInput(require_squint=True)
+        receiver.ingest_packet(frame(), now_s=10.0)
+        self.assertFalse(receiver.snapshot(now_s=10.0).valid)
+        receiver.ingest_packet(message("/sl/xrfb/facew/LidTightenerL", 0.8), now_s=10.01)
+        partial = receiver.snapshot(now_s=10.01)
+        self.assertFalse(partial.valid)
+        self.assertEqual(partial.sequence, 0)
+        receiver.ingest_packet(message("/sl/xrfb/facew/LidTightenerR", 0.6), now_s=10.02)
+        complete = receiver.snapshot(now_s=10.02)
+        self.assertTrue(complete.valid)
+        self.assertEqual(complete.sequence, 1)
+        self.assertAlmostEqual(complete.weights["LidTightenerL"], 0.8)
+        self.assertAlmostEqual(complete.weights["LidTightenerR"], 0.6)
+        self.assertEqual(set(complete.weights), set(FACE.EXPRESSION_NAMES + FACE.SQUINT_EXPRESSION_NAMES))
+        self.assertEqual(receiver.diagnostics()["required_expression_fields"], list(complete.weights))
+        self.assertTrue(receiver.diagnostics()["require_squint"])
+
+    def test_repeated_single_lid_updates_do_not_advance_complete_sample(self) -> None:
+        for held_name in FACE.SQUINT_EXPRESSION_NAMES:
+            with self.subTest(held_name=held_name):
+                receiver = FACE.SteamLinkFaceInput(require_squint=True)
+                receiver.ingest_packet(frame(LidTightenerL=0.8, LidTightenerR=0.8), now_s=10.0)
+                refreshed_name = next(name for name in FACE.SQUINT_EXPRESSION_NAMES if name != held_name)
+                for index in range(10):
+                    receiver.ingest_packet(frame(**{refreshed_name: 0.8}), now_s=10.01 + index * 0.01)
+                self.assertEqual(receiver.snapshot(now_s=10.1).sequence, 1)
+                receiver.ingest_packet(message(f"/sl/xrfb/facew/{held_name}", 0.8), now_s=10.11)
+                self.assertEqual(receiver.snapshot(now_s=10.11).sequence, 2)
+
+    def test_either_stale_lid_invalidates_fresh_other_fields(self) -> None:
+        for stale_name in FACE.SQUINT_EXPRESSION_NAMES:
+            with self.subTest(stale_name=stale_name):
+                receiver = FACE.SteamLinkFaceInput(require_squint=True)
+                receiver.ingest_packet(frame(LidTightenerL=0.8, LidTightenerR=0.8), now_s=10.0)
+                fresh_name = next(name for name in FACE.SQUINT_EXPRESSION_NAMES if name != stale_name)
+                receiver.ingest_packet(frame(**{fresh_name: 0.8}), now_s=10.3)
+                stale = receiver.snapshot(now_s=10.3)
+                self.assertFalse(stale.valid)
+                self.assertEqual(stale.reason, "Face tracking is stale")
+                self.assertAlmostEqual(stale.age_s, 0.3)
+                self.assertEqual(stale.received_at, 10.0)
+                receiver.ingest_packet(message(f"/sl/xrfb/facew/{stale_name}", 0.8), now_s=10.31)
+                recovered = receiver.snapshot(now_s=10.31)
+                self.assertTrue(recovered.valid)
+                self.assertAlmostEqual(recovered.age_s, 0.01)
+
+    def test_malformed_lid_clears_cached_and_partially_refreshed_fields(self) -> None:
+        for name in FACE.SQUINT_EXPRESSION_NAMES:
+            for invalid in (math.nan, math.inf, -0.1, 1.1):
+                with self.subTest(name=name, invalid=invalid):
+                    receiver = FACE.SteamLinkFaceInput(require_squint=True)
+                    receiver.ingest_packet(frame(LidTightenerL=0.8, LidTightenerR=0.8), now_s=10.0)
+                    receiver.ingest_packet(frame(), now_s=10.01)
+                    self.assertFalse(receiver.ingest_packet(message(f"/sl/xrfb/facew/{name}", invalid), now_s=10.02))
+                    self.assertFalse(receiver.snapshot(now_s=10.02).valid)
+                    self.assertEqual(receiver.snapshot(now_s=10.02).weights, {})
+                    for lid in FACE.SQUINT_EXPRESSION_NAMES:
+                        receiver.ingest_packet(message(f"/sl/xrfb/facew/{lid}", 0.8), now_s=10.03)
+                    self.assertEqual(receiver.snapshot(now_s=10.03).sequence, 1)
+                    self.assertFalse(receiver.snapshot(now_s=10.03).valid)
+
+    def test_legacy_profile_ignores_unused_squint_fields_and_keeps_seven_weights(self) -> None:
+        receiver = FACE.SteamLinkFaceInput()
+        receiver.ingest_packet(frame(), now_s=10.0)
+        for name in FACE.SQUINT_EXPRESSION_NAMES:
+            self.assertFalse(receiver.ingest_packet(message(f"/sl/xrfb/facew/{name}", math.nan), now_s=10.01))
+        sample = receiver.snapshot(now_s=10.02)
+        self.assertTrue(sample.valid)
+        self.assertEqual(sample.sequence, 1)
+        self.assertEqual(tuple(sample.weights), FACE.EXPRESSION_NAMES)
+        self.assertEqual(len(sample.weights), 7)
+        receiver.ingest_packet(frame(JawDrop=0.8), now_s=10.3)
+        refreshed = receiver.snapshot(now_s=10.3)
+        self.assertTrue(refreshed.valid)
+        self.assertEqual(refreshed.sequence, 2)
+        self.assertEqual(refreshed.age_s, 0.0)
+        self.assertFalse(receiver.diagnostics()["require_squint"])
 
 
 class TestFaceInputSocket(unittest.TestCase):

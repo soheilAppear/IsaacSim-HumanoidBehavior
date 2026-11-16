@@ -34,6 +34,7 @@ class FacialControlsScene(GazeControlsScene):
         "face_confirm_turn_left": ("HOLD L WINK", "dwelling"),
         "face_confirm_turn_right": ("HOLD R WINK", "dwelling"),
         "face_confirm_forward": ("HOLD MOUTH", "dwelling"),
+        "face_confirm_squint": ("HOLD SQUINT", "dwelling"),
         "face_confirm_back": ("HOLD PUCKER", "dwelling"),
         "face_confirm_strafe_left": ("HOLD L LIPS", "dwelling"),
         "face_confirm_strafe_right": ("HOLD R LIPS", "dwelling"),
@@ -133,7 +134,7 @@ class FacialControlsScene(GazeControlsScene):
             self._face_ring.GetFaceVertexIndicesAttr().Set(list(range(4 * count)))
             self._face_ring_count = count
 
-    def update_facial(self, command: object) -> None:
+    def update_facial(self, command: object, *, forward_gesture: str = "jaw") -> None:
         """Show facial state independently of eye closure, which is itself a control."""
         state = {
             "idle": "face_idle",
@@ -144,6 +145,8 @@ class FacialControlsScene(GazeControlsScene):
         }.get(command.state, command.state)
         if command.state == "confirming" and command.target in self._ACTION_LABELS:
             state = f"face_confirm_{command.target}"
+            if command.target == "forward" and forward_gesture == "squint":
+                state = "face_confirm_squint"
         elif command.state == "blink_pause" and command.target in ("turn_left", "turn_right"):
             state = f"face_pause_{command.target}"
         self.update(

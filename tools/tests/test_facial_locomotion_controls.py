@@ -40,6 +40,7 @@ EXPRESSIONS = {
     "turn_left": {"EyesClosedL": 0.9},
     "turn_right": {"EyesClosedR": 0.9},
 }
+SQUINT = {"LidTightenerL": 0.8, "LidTightenerR": 0.8, "EyesClosedL": 0.3, "EyesClosedR": 0.3}
 
 
 class TestFacialLocomotionControls(unittest.TestCase):
@@ -53,7 +54,7 @@ class TestFacialLocomotionControls(unittest.TestCase):
     def tick(self, expression=None, *, wall_dt=0.05, fresh=True, valid=True, sample_changes=None, **kwargs):
         self.time += wall_dt
         self.sequence += int(fresh)
-        values = dict.fromkeys(FACE.REQUIRED_WEIGHTS, 0.0)
+        values = dict.fromkeys(FACE.REQUIRED_WEIGHTS + FACE.SQUINT_WEIGHTS, 0.0)
         if isinstance(expression, str):
             values.update(EXPRESSIONS[expression])
         elif expression is not None:
@@ -101,12 +102,24 @@ class TestFacialLocomotionControls(unittest.TestCase):
         self.config = replace(self.config, **kwargs)
         self.controller = FACE.FacialLocomotion(self.config)
 
+    def activate_squint(self):
+        self.use_config(forward_gesture="squint")
+        self.neutral()
+        for _ in range(11):
+            result = self.tick(SQUINT)
+        self.assertEqual(result.activated_action, "forward")
+        return result
+
     def test_default_is_hold_preview_with_supported_speeds(self) -> None:
         config = FACE.FacialLocomotionConfig()
         self.assertTrue(config.preview)
         self.assertEqual(config.control_mode, "hold")
         self.assertEqual(config.eye_open_threshold, 0.15)
         self.assertEqual(config.post_blink_wink_confirm_s, 0.5)
+        self.assertEqual(config.forward_gesture, "jaw")
+        self.assertEqual(
+            (config.squint_threshold, config.squint_release_threshold, config.squint_confirm_s), (0.55, 0.3, 0.5)
+        )
         self.assertEqual((config.distance_m, config.turn_degrees), (0.15, 10))
         self.assertEqual((config.heading_hold, config.heading_gain, config.heading_max_yaw_speed), (True, 3.0, 0.15))
         self.assertEqual(config.heading_filter_s, 0.15)
@@ -130,6 +143,11 @@ class TestFacialLocomotionControls(unittest.TestCase):
             "activation_threshold": (0.39, 1.01),
             "release_threshold": (-0.01, 0.51),
             "eye_open_threshold": (-0.01, 0.351),
+            "squint_threshold": (0.39, 1.01),
+            "squint_release_threshold": (-0.01, 0.51),
+            "squint_confirm_s": (0.299, 1.01),
+            "squint_max_eye_closure": (0.099, 0.801),
+            "squint_max_eye_difference": (-0.01, 0.501),
             "confirm_s": (0.079, 1.01),
             "post_blink_wink_confirm_s": (0.079, 5.01),
             "neutral_s": (0.099, 1.01),
@@ -143,6 +161,11 @@ class TestFacialLocomotionControls(unittest.TestCase):
         for value in ("continuous", None, True, 1):
             with self.subTest(mode=value), self.assertRaises(ValueError):
                 replace(self.config, control_mode=value)
+        for value in ("both", None, True, 1):
+            with self.subTest(forward_gesture=value), self.assertRaises(ValueError):
+                replace(self.config, forward_gesture=value)
+        with self.assertRaises(ValueError):
+            replace(self.config, squint_threshold=0.4, squint_release_threshold=0.4)
         with self.assertRaises(ValueError):
             replace(self.config, activation_threshold=0.4, release_threshold=0.4)
         with self.assertRaises(ValueError):
@@ -1396,6 +1419,170 @@ class TestFacialLocomotionControls(unittest.TestCase):
         self.activate("turn_left")
         self.pose = (0, 0, math.radians(-175))
         self.assertEqual(self.tick().state, "stopping")
+
+    def test_squint_requires_confirmation_then_holds_once_and_relaxes_to_stop(self) -> None:
+        self.use_config(forward_gesture="squint")
+        self.neutral()
+        for _ in range(10):
+            result = self.tick(SQUINT)
+            self.assertEqual(result.velocity, (0, 0, 0))
+        result = self.tick(SQUINT)
+        self.assertEqual(result.activated_action, "forward")
+        for _ in range(120):
+            result = self.tick(SQUINT)
+            self.assertGreater(result.velocity[0], 0)
+            self.assertEqual(result.activation_count, 1)
+        self.assertEqual(self.tick().velocity, (0, 0, 0))
+
+    def test_squint_replaces_jaw_and_ignores_unused_jaw_weight(self) -> None:
+        self.use_config(forward_gesture="squint")
+        for _ in range(20):
+            result = self.tick("forward")
+            self.assertEqual(result.activation_count, 0)
+        self.assertTrue(result.neutral_ready)
+        for _ in range(11):
+            result = self.tick(dict(SQUINT, JawDrop=0.9))
+        self.assertEqual(result.activated_action, "forward")
+        # Old callers can still provide only the original seven channels.
+        self.setUp()
+        self.neutral()
+        legacy = dict.fromkeys(FACE.REQUIRED_WEIGHTS, 0.0)
+        legacy["JawDrop"] = 0.9
+        for _ in range(5):
+            result = self.tick(sample_changes={"weights": legacy})
+        self.assertEqual(result.activated_action, "forward")
+
+    def test_squint_activation_band_cannot_start_without_threshold_crossing(self) -> None:
+        self.use_config(forward_gesture="squint")
+        self.neutral()
+        weak = dict(SQUINT, LidTightenerL=0.4, LidTightenerR=0.4)
+        for _ in range(20):
+            self.assertEqual(self.tick(weak).activation_count, 0)
+        self.tick(SQUINT)
+        for _ in range(10):
+            result = self.tick(weak)
+        self.assertEqual(result.activated_action, "forward")
+        for _ in range(20):
+            self.assertGreater(self.tick(weak).velocity[0], 0)
+        result = self.tick(dict(weak, LidTightenerR=0.30))
+        self.assertEqual(result.velocity, (0, 0, 0))
+        for _ in range(20):
+            self.assertEqual(self.tick(weak).activation_count, 1)
+
+    def test_squint_rejects_blinks_one_sided_tightening_and_asymmetric_eyes(self) -> None:
+        rejected = (
+            dict(SQUINT, EyesClosedL=0.9, EyesClosedR=0.9),
+            dict(SQUINT, EyesClosedL=0.56, EyesClosedR=0.56),
+            dict(SQUINT, EyesClosedL=0.4, EyesClosedR=0.1),
+            dict(SQUINT, LidTightenerL=0.0),
+            dict(SQUINT, LidTightenerR=0.0),
+        )
+        for expression in rejected:
+            with self.subTest(expression=expression):
+                self.setUp()
+                self.use_config(forward_gesture="squint")
+                self.neutral()
+                for _ in range(20):
+                    self.assertEqual(self.tick(expression).activation_count, 0)
+        self.setUp()
+        self.use_config(forward_gesture="squint")
+        self.neutral()
+        for _ in range(3):
+            self.tick(SQUINT)
+        for _ in range(20):
+            self.assertEqual(self.tick().activation_count, 0)
+
+    def test_squint_blink_pauses_and_reconfirms_original_heading(self) -> None:
+        self.activate_squint()
+        heading = self.controller.heading_status["target_yaw_rad"]
+        result = self.tick(dict(SQUINT, EyesClosedL=0.9, EyesClosedR=0.9))
+        self.assertEqual(result.velocity, (0, 0, 0))
+        self.assertTrue(result.stop_immediately)
+        self.pose = (0, 0, 0.05)
+        for _ in range(10):
+            self.assertEqual(self.tick(SQUINT).velocity, (0, 0, 0))
+        result = self.tick(SQUINT)
+        self.assertGreater(result.velocity[0], 0)
+        self.assertEqual(result.activation_count, 1)
+        self.assertEqual(self.controller.heading_status["target_yaw_rad"], heading)
+
+    def test_squint_wink_priority_requires_lid_release_before_new_forward(self) -> None:
+        for action, eye in (("turn_left", "EyesClosedL"), ("turn_right", "EyesClosedR")):
+            with self.subTest(action=action):
+                self.setUp()
+                self.activate_squint()
+                wink = {"LidTightenerL": 0.8, "LidTightenerR": 0.8, eye: 0.9}
+                self.assertEqual(self.tick(wink).velocity, (0, 0, 0))
+                for _ in range(4):
+                    result = self.tick(wink)
+                self.assertEqual(result.activated_action, action)
+                for _ in range(20):
+                    result = self.tick(SQUINT)
+                    self.assertEqual(result.velocity, (0, 0, 0))
+                    self.assertEqual(result.activation_count, 2)
+                self.tick()
+                for _ in range(11):
+                    result = self.tick(SQUINT)
+                self.assertEqual(result.activated_action, "forward")
+
+    def test_squint_tracking_loss_requires_relaxed_lids_and_valid_channels(self) -> None:
+        cases = [dict.fromkeys(FACE.REQUIRED_WEIGHTS, 0.0)]
+        for name in FACE.SQUINT_WEIGHTS:
+            for invalid in (math.nan, math.inf, True, -0.1, 1.1):
+                values = dict.fromkeys(FACE.REQUIRED_WEIGHTS + FACE.SQUINT_WEIGHTS, 0.0)
+                values.update(SQUINT)
+                values[name] = invalid
+                cases.append(values)
+        for values in cases:
+            with self.subTest(values=values):
+                self.setUp()
+                self.activate_squint()
+                result = self.tick(sample_changes={"weights": values})
+                self.assertEqual(result.velocity, (0, 0, 0))
+                self.assertTrue(result.stop_immediately)
+                for _ in range(20):
+                    result = self.tick(dict(SQUINT, EyesClosedL=0, EyesClosedR=0))
+                    self.assertEqual(result.activation_count, 1)
+                    self.assertFalse(result.neutral_ready)
+                self.neutral()
+                for _ in range(11):
+                    result = self.tick(SQUINT)
+                self.assertEqual(result.activation_count, 2)
+
+    def test_squint_duplicate_frames_cannot_finish_confirmation(self) -> None:
+        self.use_config(forward_gesture="squint")
+        self.neutral()
+        self.tick(SQUINT)
+        for _ in range(20):
+            self.assertEqual(self.tick(SQUINT, fresh=False).activation_count, 0)
+
+    def test_squint_conflicting_mouth_stops_and_existing_other_gestures_still_work(self) -> None:
+        self.activate_squint()
+        result = self.tick(dict(SQUINT, MouthRight=0.9))
+        self.assertEqual(result.velocity, (0, 0, 0))
+        for _ in range(20):
+            self.assertEqual(self.tick(dict(SQUINT, MouthRight=0.9)).activation_count, 1)
+        for action in ("back", "strafe_left", "strafe_right", "turn_left", "turn_right"):
+            with self.subTest(action=action):
+                self.setUp()
+                self.use_config(forward_gesture="squint")
+                self.assertEqual(self.activate(action).activated_action, action)
+
+    def test_squint_preview_and_step_use_same_mapping_and_confirmation(self) -> None:
+        for preview in (False, True):
+            with self.subTest(preview=preview):
+                self.setUp()
+                self.use_config(forward_gesture="squint", control_mode="step", preview=preview)
+                self.neutral()
+                for _ in range(10):
+                    self.assertEqual(self.tick(SQUINT).activation_count, 0)
+                result = self.tick(SQUINT)
+                self.assertEqual(result.activated_action, "forward")
+                self.assertEqual(result.velocity, (0, 0, 0) if preview else (self.config.forward_speed, 0, 0))
+                result = self.tick()
+                if not preview:
+                    self.assertGreater(result.velocity[0], 0)
+                self.assertEqual(result.activation_count, 1)
 
     def test_step_timeout_and_unsettled_motion_latch_fault(self) -> None:
         self.use_config(control_mode="step")

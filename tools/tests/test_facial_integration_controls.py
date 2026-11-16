@@ -34,6 +34,7 @@ class TestFacialIntegrationControls(unittest.TestCase):
             "G1_FACE_ENABLED": "1",
             "G1_FACE_PREVIEW": "1" if preview else "0",
             "G1_FACE_MODE": "hold",
+            "G1_FACE_FORWARD_GESTURE": "jaw",
             "G1_FACE_CONFIRM_S": "0.08",
             "G1_FACE_NEUTRAL_S": "0.10",
             "G1_FACE_FORWARD_SPEED": "0.20",
@@ -109,6 +110,9 @@ class TestFacialIntegrationControls(unittest.TestCase):
         """Run actual humanoid dispatch with an independently controlled receipt clock."""
         self.weights = {name: 0.0 for name in FACIAL_INPUT.EXPRESSION_NAMES}
         self.weights.update(weights)
+        if self.ex._facial_input.controller.config.forward_gesture == "squint":
+            for name in FACIAL_INPUT.SQUINT_EXPRESSION_NAMES:
+                self.weights.setdefault(name, 0.0)
         self.time += elapsed
         with patch.object(FACIAL_INTEGRATION.time, "monotonic", return_value=self.time), patch.object(
             HUMANOID.time, "perf_counter", return_value=self.time
@@ -149,6 +153,47 @@ class TestFacialIntegrationControls(unittest.TestCase):
         self.assertTrue(self.ex._hand_tracking_arm_control_enabled)
         self.assertTrue(self.ex._controller_arm_control_enabled)
         self.assertTrue(self.ex._finger_control_enabled)
+
+    def test_squint_profile_wires_transport_status_hud_and_physical_intent(self) -> None:
+        squint = self.make_example(G1_FACE_FORWARD_GESTURE="squint")
+        self.assertTrue(squint._facial_input.receiver.require_squint)
+        self.assertEqual(squint.facial_locomotion_status()["forward_gesture"], "squint")
+        self.assertEqual(squint.facial_locomotion_status()["thresholds"]["squint"], 0.55)
+        self.ex._facial_input.controller = squint._facial_input.controller
+        self.ex._update_gaze_locomotion = Mock()
+        for _ in range(4):
+            self.tick()
+        for _ in range(12):
+            command = self.tick(JawDrop=0.9)
+        self.assertEqual(command.activation_count, 0)
+        self.assert_zero_buffers()
+        expression = dict(LidTightenerL=0.8, LidTightenerR=0.8, EyesClosedL=0.25, EyesClosedR=0.25)
+        for _ in range(10):
+            command = self.tick(**expression)
+            self.assertEqual(command.activation_count, 0)
+        for _ in range(3):
+            command = self.tick(**expression)
+        self.assertEqual(command.activation_count, 1)
+        self.assertEqual(command.target, "forward")
+        np.testing.assert_allclose(self.ex._controller_command.numpy(), (0.2, 0, 0))
+        self.ex._update_gaze_locomotion.assert_not_called()
+        self.ex._gaze_controls.update_facial.assert_called_with(command, forward_gesture="squint")
+        self.assertTrue(self.ex._hand_tracking_arm_control_enabled)
+        self.assertTrue(self.ex._finger_control_enabled)
+        command = self.tick()
+        self.assertFalse(any(command.velocity))
+        np.testing.assert_array_equal(self.ex._controller_command.numpy(), (0, 0, 0))
+
+    def test_squint_configuration_and_legacy_receiver_selection(self) -> None:
+        self.assertFalse(self.make_example()._facial_input.receiver.require_squint)
+        for name, value in (
+            ("G1_FACE_FORWARD_GESTURE", "unknown"),
+            ("G1_FACE_SQUINT_THRESHOLD", "nan"),
+            ("G1_FACE_SQUINT_RELEASE_THRESHOLD", "0.8"),
+            ("G1_FACE_SQUINT_CONFIRM_S", "0"),
+        ):
+            with self.subTest(name=name), self.assertRaises(ValueError):
+                self.make_example(**{name: value})
 
     def test_faster_profile_and_independent_right_calibration_reach_controller(self) -> None:
         calibrated = self.make_example(

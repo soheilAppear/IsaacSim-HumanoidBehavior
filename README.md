@@ -44,7 +44,7 @@ physical walking requires a separate launch with `--move`.
 
 The `feat/facial-locomotion` branch adds an experimental
 [facial-expression profile](#facial-expression-locomotion) on top of the EEG branch.
-Quest Pro wink and mouth signals request walking, sidestepping, and turning while
+Quest Pro squint, wink, and mouth signals request walking, sidestepping, and turning while
 both hands remain available. Hold an expression to move and relax to stop, with an
 explicit in-headset facial-control toggle and an anchored preview for initial checks.
 
@@ -70,7 +70,7 @@ launcher is an alias for it.
 | Camera | Stabilized robot frame follows travel; HMD orientation rotates the view and its eye offset around the measured neck. Torso roll/pitch, gait bob, and real-world head translation are excluded |
 | Gaze | Existing eye-tracking and highlighting behavior is retained; recordings label real eye input separately from HMD-forward fallback |
 | Gaze buttons | Experimental gaze controls activate immediately and move while fixated; look away to stop. Controller sticks can override gaze, and optical/controller hand input remains available. Anchored preview is the default |
-| Facial locomotion | Experimental Steam Link OSC input maps deliberate winks and mouth expressions to body movement while held. Facial input starts off, with a gaze-operated on/off toggle. Anchored preview is the default; wearer acceptance is pending |
+| Facial locomotion | Experimental Steam Link OSC input maps a two-eye squint to Forward, winks to turns, and lip expressions to sideways/backward movement while held. Facial input starts off, with a gaze-operated on/off toggle. Anchored preview is the default; wearer acceptance is pending |
 | Physics | CPU: 100 Hz stationary / 200 Hz walking; rendering requests 90 Hz stationary / 60 Hz walking |
 | Recording | Enabled by default: sensor CSVs, metadata, and a PNG image sequence |
 | Controller walking | Left stick moves forward/backward/sideways; right stick turns. Grip/trigger manipulation and optical hands remain available; controller face buttons/stick clicks are unused, and blue pointing navigation is disabled but retained |
@@ -604,9 +604,23 @@ command. The base stays fixed in preview.
 |---|---|
 | Left/right wink | Turn left/right |
 | Mouth moved left/right | Sidestep left/right |
-| Open mouth | Forward |
+| Squint both eyes | Forward |
 | Pucker lips | Backward |
 | Relax face | Stop request |
+
+The launcher uses **two-eye squint for Forward** with fixed starting thresholds.
+Hold the squint for **0.50 seconds**, then keep it held to move. Relaxing either
+eye's squint requests a stop. The receiver uses `LidTightenerL` and `LidTightenerR`,
+which Steam Link exposes separately from eye closure. A clear one-eye wink takes
+priority for turning. After a wink, relax both eyelids before making a fresh
+squint for Forward. Full eye closure pauses an established squint command. If both
+lid-tightener signals stay held, reopening to the permitted squint range resumes
+Forward after a new **0.50-second** confirmation. Releasing either squint cancels
+that held command. The squint
+profile starts directly with these defaults and needs a wearer check in preview.
+To select the previous mouth-opening mapping, set
+`$env:G1_FACE_FORWARD_GESTURE='jaw'` before launching. The default is `squint`.
+[Steam Link expression protocol](https://github.com/danwillm/VRCFT-SteamLink#about-osc-data-from-steamlink).
 
 The shared launcher speed scale defaults to **3**: facial requests are **0.60 m/s
 forward, 0.45 m/s backward/sideways, and 0.75 rad/s turning**. This increases the
@@ -631,8 +645,8 @@ Both hands remain available, and deliberate joystick input cancels facial contro
 Ordinary two-eye blinks do not select turns. **Switch FACE OFF before speaking**,
 because spoken mouth movements can resemble locomotion expressions.
 
-Hold mode normally confirms a clear expression for **0.18 seconds**; the separately
-calibrated right wink requires **0.50 seconds** even from open eyes. After both eyes close,
+Hold mode normally confirms a clear expression for **0.18 seconds**. Two-eye squint
+and the separately calibrated right wink require **0.50 seconds**. After both eyes close,
 holding only one eye closed can select a turn after a longer **0.5 seconds** of
 continuous confirmation. Brief uneven reopening sends no command, but a prolonged
 uneven blink can resemble this deliberate hold. A clear change to another direction
@@ -653,7 +667,8 @@ The original translation heading is retained across these blink pauses. A calibr
 right wink starts only with the left eye clearly open (closure at most 0.15). Once
 active, it permits left-eye closure up to 0.20 so small tracking fluctuations do not
 interrupt the held turn; this extra margin cannot start a new turn.
-Starting, switching, or resuming a mouth command requires both eyes clearly open
+Starting, switching, or resuming a mouth command for backward or sideways motion
+(also Forward when the optional `jaw` mapping is selected) requires both eyes clearly open
 (closure at most **0.15** with the launcher defaults). While the same mouth command
 is already active, small eyelid fluctuations up to **0.20** can continue it without
 reconfirmation. This margin is bounded by the configured eye-release thresholds;
@@ -674,6 +689,13 @@ See the [facial operator instructions](HUMANOID_VR_CONTROL.md#facial-expression-
 for transport setup, tuning, arming, and verification. This is an experimental input
 method. Software/simulated-input checks do not establish reliable wearer recognition
 or successful box handling while moving; live facial acceptance is pending.
+The **15 November 2026 squint update** passed **1,265 offline tests** and a native
+physical run of all six directions at the 3× request profile. Squint Forward held,
+paused during a blink, reconfirmed, and stopped through the existing controller.
+Arm and finger updaters each ran **11,117 times**. The run used synthetic facial
+signals. Wearer recognition and box carrying with squint Forward await a live check.
+
+The following recorded checks used the previous **jaw-opening Forward** mapping.
 An **11 November 2026** eight-second connection probe received valid face data on
 **755 of 758 polls**, with both reported confidence values at **1.0**. This verifies
 the connection during that interval. Guided hardware checks recognized the four
