@@ -9,10 +9,12 @@ set "G1_FACE_PREVIEW=1"
 if /i "%~1"=="--move" set "G1_FACE_PREVIEW=0"
 if not defined G1_FACE_OSC_PORT set "G1_FACE_OSC_PORT=9015"
 if not defined G1_FACE_MODE set "G1_FACE_MODE=hold"
-REM Both-eye lid tightening requests Forward using fixed, uncalibrated defaults.
+REM A successful guided calibration stores only local fitted thresholds and summaries.
+if not defined G1_FACE_CALIBRATION_FILE set "G1_FACE_CALIBRATION_FILE=%~dp0..\output\eye_calibration_profile.json"
+REM Gentle starter squint thresholds are replaced by a successful local eye profile.
 if not defined G1_FACE_FORWARD_GESTURE set "G1_FACE_FORWARD_GESTURE=squint"
-if not defined G1_FACE_SQUINT_THRESHOLD set "G1_FACE_SQUINT_THRESHOLD=0.55"
-if not defined G1_FACE_SQUINT_RELEASE_THRESHOLD set "G1_FACE_SQUINT_RELEASE_THRESHOLD=0.30"
+if not defined G1_FACE_SQUINT_THRESHOLD set "G1_FACE_SQUINT_THRESHOLD=0.30"
+if not defined G1_FACE_SQUINT_RELEASE_THRESHOLD set "G1_FACE_SQUINT_RELEASE_THRESHOLD=0.15"
 if not defined G1_FACE_SQUINT_CONFIRM_S set "G1_FACE_SQUINT_CONFIRM_S=0.50"
 if not defined G1_FACE_SQUINT_MAX_EYE_CLOSURE set "G1_FACE_SQUINT_MAX_EYE_CLOSURE=0.55"
 if not defined G1_FACE_SQUINT_MAX_EYE_DIFFERENCE set "G1_FACE_SQUINT_MAX_EYE_DIFFERENCE=0.20"

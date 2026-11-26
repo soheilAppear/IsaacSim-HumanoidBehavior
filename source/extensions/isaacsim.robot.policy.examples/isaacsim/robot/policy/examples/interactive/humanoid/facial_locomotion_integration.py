@@ -10,17 +10,37 @@ is unchanged. The host retains its native balance, stopping, and motion guards.
 
 from __future__ import annotations
 
+import json
 import math
 import os
+import tempfile
 import time
+from dataclasses import replace
+from pathlib import Path
 
 import carb
-from isaacsim.robot.policy.examples.interactive.humanoid.face_tracking_input import SteamLinkFaceInput
+from isaacsim.robot.policy.examples.interactive.humanoid.face_tracking_input import (
+    SteamLinkFaceInput,
+)
+from isaacsim.robot.policy.examples.interactive.humanoid.calibration_audio import (
+    CalibrationAudio,
+)
+from isaacsim.robot.policy.examples.interactive.humanoid.eye_calibration import (
+    EyeCalibration,
+    PROFILE_FIELDS,
+    SQUINT_ACTIVATION_FRACTION,
+    SQUINT_RELEASE_FRACTION,
+    ease_squint_calibration,
+    calibration_profile_mismatch,
+)
 from isaacsim.robot.policy.examples.interactive.humanoid.facial_locomotion import (
     FacialLocomotion,
     FacialLocomotionConfig,
 )
-from isaacsim.robot.policy.examples.interactive.humanoid.gaze_locomotion import GazeLocomotion, GazeLocomotionConfig
+from isaacsim.robot.policy.examples.interactive.humanoid.gaze_locomotion import (
+    GazeLocomotion,
+    GazeLocomotionConfig,
+)
 
 
 class FacialLocomotionIntegration:
@@ -36,27 +56,48 @@ class FacialLocomotionIntegration:
         if preview not in ("0", "1", "false", "true", "no", "yes", "off", "on"):
             raise ValueError("G1_FACE_PREVIEW must be a boolean")
         try:
-            self.command_attack_s = float(os.environ.get("G1_FACE_COMMAND_ATTACK_S", "0.30"))
+            self.command_attack_s = float(
+                os.environ.get("G1_FACE_COMMAND_ATTACK_S", "0.30")
+            )
         except ValueError as error:
-            raise ValueError("G1_FACE_COMMAND_ATTACK_S must be a finite number from 0.10 to 1.0 seconds") from error
-        if not math.isfinite(self.command_attack_s) or not 0.10 <= self.command_attack_s <= 1.0:
-            raise ValueError("G1_FACE_COMMAND_ATTACK_S must be a finite number from 0.10 to 1.0 seconds")
+            raise ValueError(
+                "G1_FACE_COMMAND_ATTACK_S must be a finite number from 0.10 to 1.0 seconds"
+            ) from error
+        if (
+            not math.isfinite(self.command_attack_s)
+            or not 0.10 <= self.command_attack_s <= 1.0
+        ):
+            raise ValueError(
+                "G1_FACE_COMMAND_ATTACK_S must be a finite number from 0.10 to 1.0 seconds"
+            )
         speed_scale = host._teleop_speed_scale
         heading = host._gaze_locomotion.config
         config = FacialLocomotionConfig(
-            preview=host._gaze_locomotion.config.preview or preview in ("1", "true", "yes", "on"),
+            preview=host._gaze_locomotion.config.preview
+            or preview in ("1", "true", "yes", "on"),
             control_mode=os.environ.get("G1_FACE_MODE", "hold").strip().lower(),
-            forward_gesture=os.environ.get("G1_FACE_FORWARD_GESTURE", "jaw").strip().lower(),
-            squint_threshold=float(os.environ.get("G1_FACE_SQUINT_THRESHOLD", "0.55")),
-            squint_release_threshold=float(os.environ.get("G1_FACE_SQUINT_RELEASE_THRESHOLD", "0.30")),
+            forward_gesture=os.environ.get("G1_FACE_FORWARD_GESTURE", "jaw")
+            .strip()
+            .lower(),
+            squint_threshold=float(os.environ.get("G1_FACE_SQUINT_THRESHOLD", "0.30")),
+            squint_release_threshold=float(
+                os.environ.get("G1_FACE_SQUINT_RELEASE_THRESHOLD", "0.15")
+            ),
             squint_confirm_s=float(os.environ.get("G1_FACE_SQUINT_CONFIRM_S", "0.50")),
-            squint_max_eye_closure=float(os.environ.get("G1_FACE_SQUINT_MAX_EYE_CLOSURE", "0.55")),
-            squint_max_eye_difference=float(os.environ.get("G1_FACE_SQUINT_MAX_EYE_DIFFERENCE", "0.20")),
+            squint_max_eye_closure=float(
+                os.environ.get("G1_FACE_SQUINT_MAX_EYE_CLOSURE", "0.55")
+            ),
+            squint_max_eye_difference=float(
+                os.environ.get("G1_FACE_SQUINT_MAX_EYE_DIFFERENCE", "0.20")
+            ),
             distance_m=float(os.environ.get("G1_FACE_DISTANCE_M", "0.15")),
             turn_degrees=float(os.environ.get("G1_FACE_TURN_DEG", "10")),
-            forward_speed=float(os.environ.get("G1_FACE_FORWARD_SPEED", "0.20")) * speed_scale,
-            backward_speed=float(os.environ.get("G1_FACE_BACKWARD_SPEED", "0.15")) * speed_scale,
-            lateral_speed=float(os.environ.get("G1_FACE_LATERAL_SPEED", "0.15")) * speed_scale,
+            forward_speed=float(os.environ.get("G1_FACE_FORWARD_SPEED", "0.20"))
+            * speed_scale,
+            backward_speed=float(os.environ.get("G1_FACE_BACKWARD_SPEED", "0.15"))
+            * speed_scale,
+            lateral_speed=float(os.environ.get("G1_FACE_LATERAL_SPEED", "0.15"))
+            * speed_scale,
             yaw_speed=float(os.environ.get("G1_FACE_YAW_SPEED", "0.25")) * speed_scale,
             # Reuse the already validated/scaled heading profile. Each facial
             # activation recreates its motion engine, so configure the source
@@ -65,9 +106,13 @@ class FacialLocomotionIntegration:
             heading_gain=heading.heading_gain,
             heading_max_yaw_speed=heading.heading_max_yaw_speed,
             heading_filter_s=heading.heading_filter_s,
-            activation_threshold=float(os.environ.get("G1_FACE_ACTIVATION_THRESHOLD", "0.65")),
+            activation_threshold=float(
+                os.environ.get("G1_FACE_ACTIVATION_THRESHOLD", "0.65")
+            ),
             wink_threshold=(
-                float(os.environ["G1_FACE_WINK_THRESHOLD"]) if "G1_FACE_WINK_THRESHOLD" in os.environ else None
+                float(os.environ["G1_FACE_WINK_THRESHOLD"])
+                if "G1_FACE_WINK_THRESHOLD" in os.environ
+                else None
             ),
             right_wink_threshold=(
                 float(os.environ["G1_FACE_RIGHT_WINK_THRESHOLD"])
@@ -89,51 +134,352 @@ class FacialLocomotionIntegration:
                 if "G1_FACE_RIGHT_MOUTH_THRESHOLD" in os.environ
                 else None
             ),
-            jaw_threshold=float(os.environ["G1_FACE_JAW_THRESHOLD"]) if "G1_FACE_JAW_THRESHOLD" in os.environ else None,
+            jaw_threshold=(
+                float(os.environ["G1_FACE_JAW_THRESHOLD"])
+                if "G1_FACE_JAW_THRESHOLD" in os.environ
+                else None
+            ),
             pucker_threshold=(
-                float(os.environ["G1_FACE_PUCKER_THRESHOLD"]) if "G1_FACE_PUCKER_THRESHOLD" in os.environ else None
+                float(os.environ["G1_FACE_PUCKER_THRESHOLD"])
+                if "G1_FACE_PUCKER_THRESHOLD" in os.environ
+                else None
             ),
             mouth_side_threshold=(
                 float(os.environ["G1_FACE_MOUTH_SIDE_THRESHOLD"])
                 if "G1_FACE_MOUTH_SIDE_THRESHOLD" in os.environ
                 else None
             ),
-            release_threshold=float(os.environ.get("G1_FACE_RELEASE_THRESHOLD", "0.25")),
-            eye_open_threshold=float(os.environ.get("G1_FACE_EYE_OPEN_THRESHOLD", "0.15")),
+            release_threshold=float(
+                os.environ.get("G1_FACE_RELEASE_THRESHOLD", "0.25")
+            ),
+            eye_open_threshold=float(
+                os.environ.get("G1_FACE_EYE_OPEN_THRESHOLD", "0.15")
+            ),
             confirm_s=float(os.environ.get("G1_FACE_CONFIRM_S", "0.18")),
-            post_blink_wink_confirm_s=float(os.environ.get("G1_FACE_POST_BLINK_WINK_CONFIRM_S", "0.50")),
+            post_blink_wink_confirm_s=float(
+                os.environ.get("G1_FACE_POST_BLINK_WINK_CONFIRM_S", "0.50")
+            ),
             neutral_s=float(os.environ.get("G1_FACE_NEUTRAL_S", "0.25")),
         )
-        self.controller = FacialLocomotion(config)
+        self.calibration = EyeCalibration()
+        self.calibration_audio = CalibrationAudio(
+            device_name=os.environ.get(
+                "G1_FACE_CALIBRATION_AUDIO_DEVICE",
+                "Speakers (Steam Streaming Speakers)",
+            )
+        )
+        profile_path = os.environ.get("G1_FACE_CALIBRATION_FILE", "").strip()
+        self.calibration_path = (
+            Path(profile_path).expanduser() if profile_path else None
+        )
+        self.calibrated = False
+        self.calibration_required = False
+        self.calibration_issue = ""
+        self.controller = FacialLocomotion(self._load_calibration_profile(config))
         self.receiver = SteamLinkFaceInput(
-            port=int(os.environ.get("G1_FACE_OSC_PORT", "9015")), require_squint=config.forward_gesture == "squint"
+            port=int(os.environ.get("G1_FACE_OSC_PORT", "9015")),
+            require_squint=config.forward_gesture == "squint",
         )
         self.toggle = GazeLocomotion(GazeLocomotionConfig(preview=True, dwell_s=0.7))
+        self.calibration_toggle = GazeLocomotion(
+            GazeLocomotionConfig(preview=True, dwell_s=0.7)
+        )
+        self._cancel_armed = False
+        self._cancel_fixation_start = None
+        self._cancel_last_update = None
         self.enabled = False
         self.error = None
         self.sample = None
+        self.eye_sample = None
+
+    def _validated_profile(
+        self, config: FacialLocomotionConfig, profile: dict
+    ) -> FacialLocomotionConfig:
+        """Apply only measured eye settings after validating the complete configuration."""
+        if (
+            not isinstance(profile, dict)
+            or type(profile.get("schema_version")) is not int
+            or profile["schema_version"] != 1
+        ):
+            raise ValueError("Unsupported eye calibration profile")
+        overrides = profile.get("overrides")
+        if not isinstance(overrides, dict) or set(overrides) != set(PROFILE_FIELDS):
+            raise ValueError(
+                "Eye calibration profile has incomplete or unsupported settings"
+            )
+        if any(
+            isinstance(value, bool)
+            or not isinstance(value, (int, float))
+            or not math.isfinite(value)
+            for value in overrides.values()
+        ):
+            raise ValueError("Eye calibration thresholds must be finite numbers")
+        return replace(config, **overrides)
+
+    def _load_calibration_profile(
+        self, config: FacialLocomotionConfig
+    ) -> FacialLocomotionConfig:
+        """Restore a valid profile and refit older squint thresholds from saved aggregates.
+
+        A validated aggregate-based adjustment is saved atomically during loading.
+        If its summary cannot support refitting, the original valid thresholds apply.
+        """
+        if self.calibration_path is None:
+            return config
+        try:
+            if not self.calibration_path.exists():
+                return config
+            profile = json.loads(self.calibration_path.read_text(encoding="utf-8"))
+            calibrated = self._validated_profile(config, profile)
+        except (OSError, ValueError, TypeError) as error:
+            self.calibration_issue = "invalid_range"
+            carb.log_warn(f"Eye calibration could not be loaded: {error}")
+            return config
+        self.calibrated = True
+        # Schema 1 saves this flag when the captured relaxed lid tighteners
+        # overlap squint Forward. Wink closure and lip thresholds are separate.
+        self.calibration_required = (
+            config.forward_gesture == "squint" and profile.get("requires_recalibration") is True
+        )
+        summary = profile.get("summary")
+        if not isinstance(summary, dict) or summary.get("squint_fit_fractions") != {
+            "activation": SQUINT_ACTIVATION_FRACTION,
+            "release": SQUINT_RELEASE_FRACTION,
+        }:
+            try:
+                gentler = ease_squint_calibration(profile)
+                calibrated = self._validated_profile(config, gentler)
+            except (ValueError, TypeError) as error:
+                carb.log_warn(
+                    f"Existing eye thresholds retained because aggregate squint refitting failed: {error}"
+                )
+            else:
+                self._save_calibration_profile(gentler)
+        return replace(calibrated, squint_enabled=not self.calibration_required)
+
+    def _apply_calibration_result(self) -> None:
+        """Install a successful fit and atomically persist its threshold summary."""
+        result = self.calibration.status()["result"]
+        try:
+            profile = {"schema_version": 1, **result}
+            config = self._validated_profile(self.controller.config, profile)
+        except (ValueError, TypeError) as error:
+            self.calibration_issue = "invalid_range"
+            carb.log_warn(f"Eye calibration settings were rejected: {error}")
+            return
+        self.calibration_issue = ""
+        self._save_calibration_profile(profile)
+        self.controller = FacialLocomotion(replace(config, squint_enabled=True))
+        self.calibrated = True
+        self.calibration_required = False
+        self.set_enabled(False)
+
+    def _check_calibration_baseline(self) -> None:
+        """Suspend squint Forward if a completed neutral phase contradicts its thresholds.
+
+        A failed or interrupted fit can establish that lid tightening is
+        unreliable. The last validated wink and lip settings remain usable
+        once the operator re-enables FACE after calibration.
+        """
+        if self.calibration_required or self.controller.config.forward_gesture != "squint":
+            return
+        status = self.calibration.status()
+        # The starter normally shares one pair of thresholds between both eyes.
+        # Use the effective values used to start and stop Forward during a hold.
+        overrides = {
+            "squint_threshold": self.controller._squint_threshold_for("LidTightenerL"),
+            "right_squint_threshold": self.controller._squint_threshold_for(
+                "LidTightenerR"
+            ),
+            "squint_release_threshold": self.controller._release_for("LidTightenerL"),
+            "right_squint_release_threshold": self.controller._release_for(
+                "LidTightenerR"
+            ),
+        }
+        if not calibration_profile_mismatch(status, overrides):
+            return
+        self.calibration_required = True
+        self.controller = FacialLocomotion(replace(self.controller.config, squint_enabled=False))
+        self.set_enabled(False)
+        carb.log_warn(
+            "Squint Forward disabled because it overlaps relaxed eyes. Re-enable FACE to use the other gestures."
+        )
+        if self.calibrated and self.calibration_path is not None:
+            try:
+                profile = json.loads(self.calibration_path.read_text(encoding="utf-8"))
+                self._validated_profile(self.controller.config, profile)
+                profile["requires_recalibration"] = True
+                profile["invalidation"] = {
+                    "reason": "neutral_overlap",
+                    "summary": status.get("summary"),
+                }
+                self._save_calibration_profile(profile)
+            except (OSError, ValueError, TypeError) as error:
+                carb.log_warn(f"Could not persist eye-profile invalidation: {error}")
+
+    def _save_calibration_profile(self, profile: dict) -> None:
+        """Atomically save an already validated fit or aggregate-based threshold update."""
+        temporary = None
+        if self.calibration_path is not None:
+            try:
+                self.calibration_path.parent.mkdir(parents=True, exist_ok=True)
+                with tempfile.NamedTemporaryFile(
+                    mode="w",
+                    encoding="utf-8",
+                    dir=self.calibration_path.parent,
+                    suffix=".tmp",
+                    delete=False,
+                ) as stream:
+                    temporary = Path(stream.name)
+                    json.dump(profile, stream, indent=2, allow_nan=False)
+                    stream.write("\n")
+                os.replace(temporary, self.calibration_path)
+                temporary = None
+            except (OSError, ValueError, TypeError) as error:
+                self.calibration_issue = "save_failed"
+                carb.log_warn(
+                    f"Eye calibration is active for this session but could not be saved: {error}"
+                )
+            finally:
+                if temporary is not None:
+                    try:
+                        temporary.unlink(missing_ok=True)
+                    except OSError as error:
+                        carb.log_warn(
+                            f"Eye calibration temporary file cleanup failed: {error}"
+                        )
+
+    def start_calibration(self) -> dict:
+        """Explicitly measure relaxed eyes, blinks, both winks, and gentle squint.
+
+        A fresh run measures all five phases even when a saved profile exists.
+        Repeating the request during capture returns the current status and keeps
+        the original cue timing. A failed fit preserves the prior thresholds.
+        Their use still depends on the completed neutral-baseline check.
+
+        Returns:
+            Current phase, timing, and calibration state.
+
+        Raises:
+            RuntimeError: If XR or the squint Forward configuration is unavailable,
+                or if the calibration session cannot start.
+        """
+        if self.calibration.active:
+            return self.calibration.status()
+        self.set_enabled(False)
+        if not self._session_ready():
+            self.calibration_issue = "tracking"
+            raise RuntimeError("Connect XR and play the scene before eye calibration")
+        if self.controller.config.forward_gesture != "squint":
+            self.calibration_issue = "profile"
+            raise RuntimeError(
+                "Start the facial launcher with the squint Forward profile before eye calibration"
+            )
+        self.calibration_issue = ""
+        self.calibration_audio.reset()
+        try:
+            self.calibration.start(now_s=time.monotonic())
+        except ValueError as error:
+            self.calibration_issue = "profile"
+            raise RuntimeError(
+                f"Eye calibration could not start: {error}. Retry calibration."
+            ) from error
+        # CALIBRATE and CANCEL occupy the same rectangle. Neither a desktop
+        # start nor an already dwelling gaze may carry its fixation across it.
+        self.calibration_toggle.reset()
+        self._cancel_armed = False
+        self._cancel_fixation_start = self._cancel_last_update = None
+        self.calibration_audio.update(self.calibration.status())
+        return self.calibration.status()
+
+    def cancel_calibration(self, *, reason: str = "operator_cancelled") -> dict:
+        """End collection immediately and leave facial locomotion disarmed."""
+        self.calibration.cancel(reason=reason)
+        self._check_calibration_baseline()
+        self.calibration_audio.update(self.calibration.status())
+        self.set_enabled(False)
+        return self.calibration.status()
+
+    def _show_eye_diagnostics(self, now_s: float, button_progress: float = 0.0) -> None:
+        """Display current validated signals and the guided phase using existing samples."""
+        diagnostics = self.controller.recognition_diagnostics(self.sample, now_s=now_s)
+        diagnostics["calibrated"] = self.calibrated
+        diagnostics["calibration_required"] = self.calibration_required
+        diagnostics["eye_only"] = self.sample is not None and self.sample.eye_only
+        if self.calibration.active and self.eye_sample is not None:
+            # Calibration has its own eye sequence and never requests movement.
+            diagnostics["valid"] = self.eye_sample.valid
+            diagnostics["gesture"] = "calibration"
+            for name, bar in diagnostics.get("bars", {}).items():
+                bar["value"] = (
+                    self.eye_sample.weights.get(name, 0.0)
+                    if self.eye_sample.valid
+                    else 0.0
+                )
+        if (
+            self.host._articulation_health_fault is not None
+            or self.controller.command.state == "fault"
+        ):
+            diagnostics["blocker"] = "fault"
+        elif not self._session_ready():
+            diagnostics["blocker"] = "session"
+        elif not diagnostics["valid"]:
+            # Use the sample that supplied the bars. A missing eye stream cannot
+            # be corrected by squinting harder or changing the calibration.
+            displayed_sample = self.eye_sample if self.calibration.active else self.sample
+            diagnostics["blocker"] = {
+                "Eye tracking is stale": "eye_feed",
+                "Waiting for Steam Link face OSC": "eye_feed",
+                "Discarding face data after callback interruption": "eye_feed",
+                "Upper-face tracking confidence is low": "eye_confidence",
+            }.get(getattr(displayed_sample, "reason", ""), "tracking")
+        elif self.host._keyboard_brake:
+            diagnostics["blocker"] = "brake"
+        elif not self.enabled:
+            diagnostics["blocker"] = "disabled"
+        calibration = self.calibration.status()
+        calibration["button_progress"] = button_progress
+        if self.calibration_issue:
+            calibration["issue"] = self.calibration_issue
+            calibration["state"] = "failed"
+        self.calibration_audio.update(calibration)
+        calibration["audio_error"] = self.calibration_audio.status().get("error")
+        self.host._gaze_controls.update_eye_diagnostics(
+            diagnostics, calibration=calibration, now_s=now_s
+        )
 
     def start(self) -> None:
         """Open the exclusive loopback receiver without preventing normal gaze use on failure."""
         self.close()
+        self.calibration_audio.reset()
         self.error = None
         try:
             self.receiver.start()
         except OSError as error:
             self.error = str(error)
-            carb.log_warn(f"Face tracking unavailable: {error}. Close any other receiver on the OSC port and reload.")
+            carb.log_warn(
+                f"Face tracking unavailable: {error}. Close any other receiver on the OSC port and reload."
+            )
 
     def close(self) -> None:
         """Release the socket and require explicit facial rearming after scene reload."""
         self.receiver.close()
-        self.reset()
+        self.reset(reason="scene_closed")
+        self.calibration_audio.close()
         self.sample = None
 
-    def reset(self) -> None:
+    def reset(self, *, reason: str = "control_reset") -> None:
         """Disarm on timeline/reset/recenter events and discard incomplete gestures."""
         self.enabled = False
         self.controller.reset()
         self.toggle.reset()
+        self.calibration_toggle.reset()
+        if self.calibration.status()["state"] == "running":
+            self.calibration.cancel(reason=reason)
+            self._check_calibration_baseline()
+            self.calibration_audio.update(self.calibration.status())
+        else:
+            self.calibration_audio.reset()
         self.host._gaze_controls.update_face_toggle(False, 0.0)
 
     def set_enabled(self, enabled: bool) -> dict:
@@ -142,8 +488,15 @@ class FacialLocomotionIntegration:
             raise TypeError("Facial control enabled must be a boolean")
         if enabled and self.error is not None:
             raise RuntimeError(f"Facial tracking receiver unavailable: {self.error}")
+        if enabled and self.calibration.status()["state"] == "running":
+            raise RuntimeError(
+                "Finish or cancel eye calibration before enabling facial movement"
+            )
         self.enabled = enabled
         self.controller.reset()
+        # Changing body ownership ends any fixation on the calibration button.
+        # When it reappears, a valid look away must precede a fresh dwell.
+        self.calibration_toggle.reset()
         self.host._gaze_locomotion.reset()
         self.host._hybrid_locomotion.reset()
         self.host._controller_locomotion.reset()
@@ -157,6 +510,40 @@ class FacialLocomotionIntegration:
                 command[:] = 0.0
         self.host._gaze_controls.update_face_toggle(enabled, 0.0)
         return self.status()
+
+    def _cancel_gaze_progress(self, *, hit: bool, valid: bool, now: float) -> float:
+        """Time a fresh CANCEL fixation after a tracked look away from the shared button.
+
+        Args:
+            hit: Whether the gaze ray intersects the calibration button.
+            valid: Whether the ray is usable for this button in the current XR session.
+            now: Monotonic time of this gaze update, in seconds.
+
+        Returns:
+            Zero while waiting for the look away, then the fraction of the cancel
+            dwell completed. A value of one tells the caller to end the run.
+        """
+        previous = self._cancel_last_update
+        self._cancel_last_update = now
+        if (
+            previous is None
+            or not 0 <= now - previous <= self.calibration_toggle.config.max_gaze_gap_s
+        ):
+            self._cancel_fixation_start = None
+        # Before arming, time only valid samples outside the button. Once armed,
+        # time only samples on it. Blinks/occlusions clear any unfinished hold.
+        if not valid or hit != self._cancel_armed:
+            self._cancel_fixation_start = None
+            return 0.0
+        if self._cancel_fixation_start is None:
+            self._cancel_fixation_start = now
+        elapsed = now - self._cancel_fixation_start
+        if not self._cancel_armed:
+            if elapsed >= 0.3:
+                self._cancel_armed = True
+                self._cancel_fixation_start = None
+            return 0.0
+        return min(1.0, elapsed / 1.5)
 
     def _session_ready(self) -> bool:
         """Check XR display/session state without requiring an open-eye gaze ray."""
@@ -178,9 +565,67 @@ class FacialLocomotionIntegration:
         now = time.monotonic()
         host = self.host
         self.sample = self.receiver.poll(now_s=now)
+        if (
+            not self.sample.valid
+            and not self.calibration.active
+            and self.controller.config.forward_gesture == "squint"
+        ):
+            # The default profile can still turn or walk forward with healthy eyes
+            # when Steam Link loses the mouth. Only the receiver validates that view.
+            self.sample = self.receiver.movement_snapshot(self.sample, now_s=now)
         ready = self._session_ready()
         tracker = host._eye_gaze_tracker
         ray = tracker.read_control_ray() if tracker is not None else None
+        calibrate_hit = False
+        calibrate_valid = ray is not None and not self.enabled
+        if calibrate_valid:
+            calibrate_hit = host._gaze_controls.hit_test_calibration(*ray)
+            if calibrate_hit and not host._gaze_controls.hit_test_calibration(
+                *ray, max_distance=tracker.control_occlusion_distance(*ray)
+            ):
+                calibrate_valid = False
+        if self.calibration.active:
+            button_progress = self._cancel_gaze_progress(
+                hit=calibrate_hit, valid=calibrate_valid and ready, now=now
+            )
+            if button_progress >= 1.0:
+                self.cancel_calibration(reason="gaze_cancelled")
+                self._show_eye_diagnostics(now)
+                return True
+            self.eye_sample = self.receiver.eye_snapshot(now_s=now)
+            self.calibration.update(self.eye_sample, now_s=now, ready=ready)
+            self._check_calibration_baseline()
+            for name in ("_base_command", "_keyboard_command", "_controller_command"):
+                command = getattr(host, name, None)
+                if command is not None:
+                    command[:] = 0.0
+            host._locomotion_brake = True
+            self.toggle.reset()
+            host._gaze_controls.update_face_toggle(False, 0.0)
+            if self.calibration.status()["state"] == "complete":
+                self._apply_calibration_result()
+            self._show_eye_diagnostics(
+                now, button_progress if self.calibration.active else 0.0
+            )
+            return True
+        calibration_toggle = self.calibration_toggle.update(
+            target="forward" if calibrate_hit else None,
+            eye_valid=calibrate_valid,
+            ready=ready and not self.enabled,
+            now_s=now,
+            dt=dt,
+            pose=None,
+            linear_speed_m_s=0.0,
+            yaw_speed_rad_s=0.0,
+        )
+        button_progress = calibration_toggle.progress if calibrate_hit else 0.0
+        if calibration_toggle.activated_action is not None:
+            try:
+                self.start_calibration()
+            except RuntimeError as error:
+                carb.log_warn(f"Eye calibration could not start: {error}")
+            self._show_eye_diagnostics(now)
+            return True
         toggle_hit = False
         toggle_valid = ray is not None
         if ray is not None:
@@ -205,17 +650,29 @@ class FacialLocomotionIntegration:
             else:
                 self.set_enabled(not self.enabled)
                 # Do not let a different mode publish in the same switch tick.
+                self._show_eye_diagnostics(now, button_progress)
                 return True
-        host._gaze_controls.update_face_toggle(self.enabled, toggle.progress if toggle_hit else 0.0)
+        host._gaze_controls.update_face_toggle(
+            self.enabled, toggle.progress if toggle_hit else 0.0
+        )
         if not self.enabled:
+            self._show_eye_diagnostics(now, button_progress)
             return False
 
         if host._gaze_controller_override_enabled:
-            devices = tuple(host._get_xr_input_device(f"/user/hand/{side}") for side in ("left", "right"))
-            left, right = (host._read_tracked_controller_stick(device) for device in devices)
+            devices = tuple(
+                host._get_xr_input_device(f"/user/hand/{side}")
+                for side in ("left", "right")
+            )
+            left, right = (
+                host._read_tracked_controller_stick(device) for device in devices
+            )
             deadzone = host._controller_locomotion.deadzone
-            if (left[0] and max(abs(left[1]), abs(left[2])) > deadzone) or (right[0] and abs(right[1]) > deadzone):
+            if (left[0] and max(abs(left[1]), abs(left[2])) > deadzone) or (
+                right[0] and abs(right[1]) > deadzone
+            ):
                 self.set_enabled(False)
+                self._show_eye_diagnostics(now, button_progress)
                 return True
 
         pose = None
@@ -247,9 +704,14 @@ class FacialLocomotionIntegration:
         if command.stop_immediately or self.controller.config.preview:
             host._base_command[:] = 0.0
         host._navigation_scene.hide()
-        host._gaze_controls.update_facial(command, forward_gesture=self.controller.config.forward_gesture)
+        host._gaze_controls.update_facial(
+            command, forward_gesture=self.controller.config.forward_gesture
+        )
+        self._show_eye_diagnostics(now, button_progress)
         if command.activated_action is not None:
-            carb.log_info(f"Facial walking: {command.detail} (selection {command.activation_count})")
+            carb.log_info(
+                f"Facial walking: {command.detail} (selection {command.activation_count})"
+            )
         if command.state == "fault":
             host._articulation_health_fault = f"facial walking: {command.detail}"
             host._pause_faulted_articulation()
@@ -264,6 +726,19 @@ class FacialLocomotionIntegration:
             "preview": self.controller.config.preview,
             "control_mode": self.controller.config.control_mode,
             "forward_gesture": self.controller.config.forward_gesture,
+            "squint_forward_available": (
+                self.controller.config.forward_gesture == "squint" and self.controller.config.squint_enabled
+            ),
+            "calibrated": self.calibrated,
+            "calibration": self.calibration.status(),
+            "calibration_file": (
+                str(self.calibration_path)
+                if self.calibration_path is not None
+                else None
+            ),
+            "calibration_issue": self.calibration_issue,
+            "calibration_required": self.calibration_required,
+            "calibration_audio": self.calibration_audio.status(),
             "state": command.state,
             "detail": command.detail,
             "target": command.target,
@@ -272,13 +747,26 @@ class FacialLocomotionIntegration:
             "velocity": command.velocity,
             "heading": self.controller.heading_status,
             "sample_valid": bool(self.sample is not None and self.sample.valid),
-            "sample_reason": self.sample.reason if self.sample is not None else "No sample polled",
-            "confidence_upper": self.sample.confidence_upper if self.sample is not None else 0.0,
-            "confidence_lower": self.sample.confidence_lower if self.sample is not None else 0.0,
+            "eye_only": self.sample is not None and self.sample.eye_only,
+            "sample_reason": (
+                self.sample.reason if self.sample is not None else "No sample polled"
+            ),
+            "confidence_upper": (
+                self.sample.confidence_upper if self.sample is not None else 0.0
+            ),
+            "confidence_lower": (
+                self.sample.confidence_lower if self.sample is not None else 0.0
+            ),
             "weights": dict(self.sample.weights) if self.sample is not None else {},
             "thresholds": {
                 "wink": self.controller._threshold_for("turn_left"),
+                "left_wink_release": self.controller._release_for("EyesClosedL"),
                 "right_wink": self.controller._threshold_for("turn_right"),
+                "left_wink_opposite": self.controller._opposite_eye_limit("turn_left"),
+                "right_wink_opposite": self.controller._opposite_eye_limit(
+                    "turn_right"
+                ),
+                "wink_eye_difference": self.controller.config.wink_eye_difference,
                 "right_wink_release": (
                     self.controller.config.right_wink_release_threshold
                     if self.controller.config.right_wink_release_threshold is not None
@@ -296,6 +784,8 @@ class FacialLocomotionIntegration:
                 ),
                 "squint": self.controller.config.squint_threshold,
                 "squint_release": self.controller.config.squint_release_threshold,
+                "right_squint": self.controller._squint_threshold_for("LidTightenerR"),
+                "right_squint_release": self.controller._release_for("LidTightenerR"),
                 "squint_confirm_s": self.controller.config.squint_confirm_s,
                 "squint_max_eye_closure": self.controller.config.squint_max_eye_closure,
                 "squint_max_eye_difference": self.controller.config.squint_max_eye_difference,

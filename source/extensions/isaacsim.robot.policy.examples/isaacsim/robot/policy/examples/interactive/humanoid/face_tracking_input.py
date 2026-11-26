@@ -22,7 +22,7 @@ import math
 import socket
 import struct
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any
 
 __all__ = [
@@ -43,7 +43,10 @@ EXPRESSION_NAMES = (
     "LipPuckerR",
 )
 SQUINT_EXPRESSION_NAMES = ("LidTightenerL", "LidTightenerR")
+_EYE_EXPRESSION_NAMES = ("EyesClosedL", "EyesClosedR") + SQUINT_EXPRESSION_NAMES
+_EYE_REQUIRED_NAMES = _EYE_EXPRESSION_NAMES + ("UpperFace",)
 _CONFIDENCE_NAMES = ("UpperFace", "LowerFace")
+_LOW_FACE_CONFIDENCE = "Face tracking confidence is low"
 _MAX_DATAGRAM_BYTES = 65507
 _MAX_MESSAGES = 256
 _MAX_BUNDLE_DEPTH = 4
@@ -141,12 +144,17 @@ def decode_osc_packet(payload: bytes) -> list[tuple[str, tuple[Any, ...]]]:
 
 @dataclass(frozen=True)
 class FaceTrackingSample:
-    """A conservative snapshot of independently refreshed facial weights."""
+    """A conservative snapshot of independently refreshed facial or eye weights.
+
+    A full-face view covers every configured channel and both confidence regions.
+    The eye view covers four eye channels and upper-face confidence. Its sequence
+    and receipt age are independent of the mouth stream.
+    """
 
     weights: dict[str, float]
     #: Meta expression names with weights in the unit interval.
     valid: bool
-    #: Whether all required fields are fresh and both confidence regions qualify.
+    #: Whether this view's required fields and confidence regions qualify.
     reason: str
     #: Human-readable status suitable for a preview panel.
     received_at: float
@@ -159,6 +167,10 @@ class FaceTrackingSample:
     #: Lower-face tracking confidence supplied by Steam Link.
     sequence: int
     #: Complete refresh cycles of every required field, including confidences.
+    eye_only: bool = False
+    #: Whether movement must use only the four validated eye channels.
+    eye_sequence: int | None = None
+    #: Complete upper-face refreshes on the same clock in both coverage modes.
 
 
 class SteamLinkFaceInput:
@@ -209,9 +221,11 @@ class SteamLinkFaceInput:
         self._socket: socket.socket | None = None
         self._values: dict[str, tuple[float, float]] = {}
         self._pending_fields: set[str] = set()
+        self._eye_pending_fields: set[str] = set()
         self._last_poll_s: float | None = None
         self._drain_only = False
         self._sequence = 0
+        self._eye_sequence = 0
         self._packet_count = 0
         self._accepted_packet_count = 0
         self._malformed_count = 0
@@ -237,6 +251,7 @@ class SteamLinkFaceInput:
         self.port = receiver.getsockname()[1]
         self._values.clear()
         self._pending_fields.clear()
+        self._eye_pending_fields.clear()
         self._last_poll_s = time.monotonic()
         self._reason = "Waiting for Steam Link face OSC"
 
@@ -247,6 +262,7 @@ class SteamLinkFaceInput:
         self._socket = None
         self._values.clear()
         self._pending_fields.clear()
+        self._eye_pending_fields.clear()
         self._last_poll_s = None
         self._drain_only = False
         self._reason = "Face OSC receiver is closed"
@@ -280,6 +296,7 @@ class SteamLinkFaceInput:
             self._malformed_count += 1
             self._values.clear()
             self._pending_fields.clear()
+            self._eye_pending_fields.clear()
             self._reason = "Malformed face OSC packet"
             return False
         if not updates:
@@ -295,6 +312,13 @@ class SteamLinkFaceInput:
         if self._pending_fields.issuperset(self._required_names):
             self._sequence += 1
             self._pending_fields.clear()
+        # Eye gestures and calibration share an independent refresh cycle. A
+        # mouth packet cannot advance a wink when an eye field stops arriving.
+        if self.require_squint:
+            self._eye_pending_fields.update(name for name in updates if name in _EYE_REQUIRED_NAMES)
+            if self._eye_pending_fields.issuperset(_EYE_REQUIRED_NAMES):
+                self._eye_sequence += 1
+                self._eye_pending_fields.clear()
         self._reason = "Waiting for all face fields"
         return True
 
@@ -315,11 +339,80 @@ class SteamLinkFaceInput:
             if min(ages) < -0.001 or max(ages) > self.stale_after_s:
                 reason = "Face tracking is stale"
             elif min(upper, lower) < self.min_confidence:
-                reason = "Face tracking confidence is low"
+                reason = _LOW_FACE_CONFIDENCE
             else:
                 reason = "Face tracking ready"
                 valid = True
-        return FaceTrackingSample(weights, valid, reason, oldest, age, upper, lower, self._sequence)
+        return FaceTrackingSample(
+            weights, valid, reason, oldest, age, upper, lower, self._sequence,
+            eye_sequence=self._eye_sequence if self.require_squint else None,
+        )
+
+    def eye_snapshot(self, *, now_s: float | None = None) -> FaceTrackingSample:
+        """Read the four eye channels after ``poll`` without draining UDP.
+
+        Only the four calibrated channels and upper-face confidence determine
+        freshness and validity here. A normal bilateral blink remains a valid
+        observation when the source reports fresh, confident eye measurements.
+        """
+        now = time.monotonic() if now_s is None else float(now_s)
+        if not math.isfinite(now):
+            raise ValueError("Eye snapshot time must be finite")
+        weights = {name: self._values[name][0] for name in _EYE_EXPRESSION_NAMES if name in self._values}
+        upper = self._values.get("UpperFace", (0.0, now))[0]
+        lower = self._values.get("LowerFace", (0.0, now))[0]
+        oldest = min((self._values[name][1] for name in _EYE_REQUIRED_NAMES if name in self._values), default=now)
+        age = max(0.0, now - oldest)
+        reason = self._reason
+        valid = False
+        if not self.require_squint:
+            reason = "Eye calibration requires squint channels"
+        elif all(name in self._values for name in _EYE_REQUIRED_NAMES):
+            ages = [now - self._values[name][1] for name in _EYE_REQUIRED_NAMES]
+            if min(ages) < -0.001 or max(ages) > self.stale_after_s:
+                reason = "Eye tracking is stale"
+            elif upper < self.min_confidence:
+                reason = "Upper-face tracking confidence is low"
+            else:
+                reason = "Eye tracking ready"
+                valid = True
+        return FaceTrackingSample(
+            weights, valid, reason, oldest, age, upper, lower, self._eye_sequence, eye_sequence=self._eye_sequence
+        )
+
+    def movement_snapshot(
+        self, full_sample: FaceTrackingSample, *, now_s: float | None = None
+    ) -> FaceTrackingSample:
+        """Select the gestures supported by this poll's fresh regional data.
+
+        Args:
+            full_sample: Full-face result of the current ``poll``.
+            now_s: The same local monotonic time supplied to that poll.
+
+        Returns:
+            The full sample when usable, or a fresh eye-only sample when the
+            configured eye channels qualify independently. The latter carries no
+            mouth weights. An invalid sample retains the reason for inhibition.
+        """
+        if full_sample.valid or not self.require_squint:
+            return full_sample
+        eyes = self.eye_snapshot(now_s=now_s)
+        if not eyes.valid:
+            reason = eyes.reason
+            if self._values and any(name not in self._values for name in _EYE_REQUIRED_NAMES):
+                reason = "Waiting for all eye channels and upper-face confidence"
+            return full_sample if full_sample.reason == reason else replace(full_sample, reason=reason)
+
+        # The validated eye fields account for all upper-face requirements.
+        # The remaining blocker belongs to the lower-face region.
+        if any(name not in self._values for name in self._required_names):
+            reason = "Eye controls ready. Mouth tracking fields are missing"
+        elif full_sample.reason == _LOW_FACE_CONFIDENCE:
+            # The full snapshot checks every field's receipt time before confidence.
+            reason = "Eye controls ready. Lower-face tracking confidence is low"
+        else:
+            reason = "Eye controls ready. Mouth tracking is stale"
+        return replace(eyes, reason=reason, eye_only=True)
 
     def poll(self, *, now_s: float | None = None) -> FaceTrackingSample:
         """Drain a bounded packet batch and return the most recent complete sample.
@@ -337,6 +430,7 @@ class SteamLinkFaceInput:
             self._drain_only = True
             self._values.clear()
             self._pending_fields.clear()
+            self._eye_pending_fields.clear()
             self._reason = "Discarding face data after callback interruption"
         self._last_poll_s = now
         discard_this_poll = self._drain_only
@@ -362,6 +456,7 @@ class SteamLinkFaceInput:
             self._backlog_count += 1
             self._values.clear()
             self._pending_fields.clear()
+            self._eye_pending_fields.clear()
             self._reason = "Discarding face OSC backlog"
         return self.snapshot(now_s=now)
 
@@ -376,6 +471,7 @@ class SteamLinkFaceInput:
             "packets": self._packet_count,
             "accepted_packets": self._accepted_packet_count,
             "complete_samples": self._sequence,
+            "complete_eye_samples": self._eye_sequence,
             "malformed_packets": self._malformed_count,
             "unrelated_packets": self._ignored_count,
             "backlog_events": self._backlog_count,

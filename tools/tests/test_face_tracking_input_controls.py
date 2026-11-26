@@ -52,6 +52,16 @@ def frame(**overrides: float) -> bytes:
     )
 
 
+def eye_frame(**overrides: float) -> bytes:
+    """Encode just the four calibration channels and upper-face confidence."""
+    weights = {name: 0.0 for name in ("EyesClosedL", "EyesClosedR", *FACE.SQUINT_EXPRESSION_NAMES)}
+    weights.update(overrides)
+    return bundle(
+        *(message(f"/sl/xrfb/facew/{name}", value) for name, value in weights.items()),
+        message("/sl/xrfb/facec/UpperFace", 0.9),
+    )
+
+
 class TestFaceOscParser(unittest.TestCase):
     def test_nested_split_bundles_preserve_separate_eyelids(self) -> None:
         receiver = FACE.SteamLinkFaceInput()
@@ -280,6 +290,249 @@ class TestSquintInputFreshness(unittest.TestCase):
         self.assertEqual(refreshed.sequence, 2)
         self.assertEqual(refreshed.age_s, 0.0)
         self.assertFalse(receiver.diagnostics()["require_squint"])
+
+
+class TestMovementFaceInput(unittest.TestCase):
+    def test_stale_mouth_takes_precedence_over_low_confidence_until_all_fields_refresh(self) -> None:
+        receiver = FACE.SteamLinkFaceInput(require_squint=True)
+        confidence = "/sl/xrfb/facec/LowerFace"
+        receiver.ingest_packet(bundle(frame(), eye_frame(), message(confidence, 0.0)), now_s=10.0)
+        low = receiver.movement_snapshot(receiver.poll(now_s=10.0), now_s=10.0)
+        self.assertTrue(low.eye_only)
+        self.assertIn("confidence is low", low.reason)
+
+        for now, packet in (
+            (10.3, eye_frame()),
+            (10.31, bundle(eye_frame(), message(confidence, 0.0))),
+        ):
+            # Even a fresh confidence packet cannot refresh an older mouth weight.
+            receiver.ingest_packet(packet, now_s=now)
+            limited = receiver.movement_snapshot(receiver.poll(now_s=now), now_s=now)
+            self.assertTrue(limited.eye_only)
+            self.assertIn("Mouth tracking is stale", limited.reason)
+            self.assertNotIn("MouthRight", limited.weights)
+
+        receiver.ingest_packet(frame(MouthRight=0.75), now_s=10.32)
+        recovered = receiver.movement_snapshot(receiver.poll(now_s=10.32), now_s=10.32)
+        self.assertTrue(recovered.valid)
+        self.assertFalse(recovered.eye_only)
+        self.assertAlmostEqual(recovered.weights["MouthRight"], 0.75)
+
+    def test_missing_low_or_stale_mouth_returns_only_fresh_eye_fields(self) -> None:
+        for state, expected_reason in (
+            ("missing", "Mouth tracking fields are missing"),
+            ("low", "Lower-face tracking confidence is low"),
+            ("stale", "Mouth tracking is stale"),
+        ):
+            with self.subTest(mouth=state):
+                receiver = FACE.SteamLinkFaceInput(require_squint=True)
+                if state != "missing":
+                    receiver.ingest_packet(frame(MouthRight=0.95), now_s=10.0)
+                if state == "low":
+                    receiver.ingest_packet(message("/sl/xrfb/facec/LowerFace", 0.0), now_s=10.0)
+                now = 10.3 if state == "stale" else 10.0
+                receiver.ingest_packet(eye_frame(EyesClosedR=0.8), now_s=now)
+                full = receiver.poll(now_s=now)
+                self.assertFalse(full.valid)
+                movement = receiver.movement_snapshot(full, now_s=now)
+                self.assertTrue(movement.valid)
+                self.assertTrue(movement.eye_only)
+                self.assertIn(expected_reason, movement.reason)
+                self.assertEqual(set(movement.weights), {"EyesClosedL", "EyesClosedR", "LidTightenerL", "LidTightenerR"})
+                self.assertAlmostEqual(movement.weights["EyesClosedR"], 0.8)
+                self.assertEqual(movement.received_at, now)
+                self.assertEqual(movement.age_s, 0.0)
+
+    def test_eye_movement_advances_only_for_complete_eye_cycles_and_recovers_full_face(self) -> None:
+        receiver = FACE.SteamLinkFaceInput(require_squint=True)
+        receiver.ingest_packet(bundle(frame(), eye_frame()), now_s=10.0)
+        full = receiver.poll(now_s=10.0)
+        self.assertIs(receiver.movement_snapshot(full, now_s=10.0), full)
+        self.assertFalse(full.eye_only)
+        for cycle, now in ((2, 10.3), (3, 10.34)):
+            receiver.ingest_packet(eye_frame(EyesClosedL=0.8), now_s=now)
+            eyes = receiver.movement_snapshot(receiver.poll(now_s=now), now_s=now)
+            self.assertTrue(eyes.eye_only)
+            self.assertEqual(eyes.sequence, cycle)
+        receiver.ingest_packet(message("/sl/xrfb/facew/MouthLeft", 1.0), now_s=10.35)
+        partial = receiver.movement_snapshot(receiver.poll(now_s=10.35), now_s=10.35)
+        self.assertEqual(partial, receiver.movement_snapshot(receiver.poll(now_s=10.35), now_s=10.35))
+        self.assertEqual(partial.sequence, 3)
+        self.assertEqual(partial.eye_sequence, 3)
+        self.assertNotIn("MouthLeft", partial.weights)
+        receiver.ingest_packet(frame(MouthLeft=0.6), now_s=10.36)
+        full = receiver.poll(now_s=10.36)
+        self.assertTrue(full.valid)
+        self.assertIs(receiver.movement_snapshot(full, now_s=10.36), full)
+        self.assertFalse(full.eye_only)
+        self.assertEqual(full.sequence, 2)
+        self.assertEqual(full.eye_sequence, partial.eye_sequence)
+        self.assertAlmostEqual(full.weights["MouthLeft"], 0.6)
+
+    def test_unusable_eye_fields_do_not_authorize_movement(self) -> None:
+        for reason in ("missing", "stale", "low"):
+            with self.subTest(upper=reason):
+                receiver = FACE.SteamLinkFaceInput(require_squint=True)
+                receiver.ingest_packet(frame(), now_s=10.0)
+                if reason != "missing":
+                    receiver.ingest_packet(eye_frame(), now_s=10.0)
+                if reason == "low":
+                    for region in ("UpperFace", "LowerFace"):
+                        receiver.ingest_packet(message(f"/sl/xrfb/facec/{region}", 0.1), now_s=10.0)
+                now = 10.3 if reason == "stale" else 10.0
+                movement = receiver.movement_snapshot(receiver.poll(now_s=now), now_s=now)
+                self.assertFalse(movement.valid)
+                self.assertFalse(movement.eye_only)
+                self.assertEqual(movement.reason, {
+                    "missing": "Waiting for all eye channels and upper-face confidence",
+                    "stale": "Eye tracking is stale",
+                    "low": "Upper-face tracking confidence is low",
+                }[reason])
+
+    def test_legacy_jaw_profile_still_requires_the_full_face(self) -> None:
+        receiver = FACE.SteamLinkFaceInput()
+        receiver.ingest_packet(eye_frame(), now_s=10.0)
+        full = receiver.poll(now_s=10.0)
+        self.assertIs(receiver.movement_snapshot(full, now_s=10.0), full)
+        self.assertFalse(full.valid)
+        self.assertFalse(full.eye_only)
+
+
+class TestCalibrationEyeInput(unittest.TestCase):
+    def test_lower_face_missing_low_or_stale_cannot_invalidate_eye_view(self) -> None:
+        for lower_state in ("missing", "low", "stale"):
+            with self.subTest(lower_state=lower_state):
+                receiver = FACE.SteamLinkFaceInput(require_squint=True)
+                if lower_state != "missing":
+                    receiver.ingest_packet(frame(), now_s=10.0)
+                if lower_state == "low":
+                    receiver.ingest_packet(message("/sl/xrfb/facec/LowerFace", 0.1), now_s=10.0)
+                now_s = 10.3 if lower_state == "stale" else 10.0
+                receiver.ingest_packet(eye_frame(LidTightenerL=0.2), now_s=now_s)
+                self.assertFalse(receiver.snapshot(now_s=now_s).valid)
+                eye = receiver.eye_snapshot(now_s=now_s)
+                self.assertTrue(eye.valid)
+                self.assertEqual(eye.sequence, 1)
+                self.assertEqual(eye.received_at, now_s)
+                self.assertEqual(eye.age_s, 0.0)
+                self.assertEqual(set(eye.weights), {"EyesClosedL", "EyesClosedR", "LidTightenerL", "LidTightenerR"})
+
+    def test_eye_sequence_requires_every_eye_field_and_its_confidence(self) -> None:
+        receiver = FACE.SteamLinkFaceInput(require_squint=True)
+        receiver.ingest_packet(bundle(frame(), eye_frame()), now_s=10.0)
+        receiver.ingest_packet(eye_frame(), now_s=10.01)
+        self.assertEqual(receiver.snapshot(now_s=10.01).sequence, 1)
+        self.assertEqual(receiver.eye_snapshot(now_s=10.01).sequence, 2)
+        for index in range(10):
+            receiver.ingest_packet(message("/sl/xrfb/facew/EyesClosedL", 0.9), now_s=10.02 + index * 0.01)
+        self.assertEqual(receiver.eye_snapshot(now_s=10.11).sequence, 2)
+        for address, args in FACE.decode_osc_packet(eye_frame()):
+            if not address.endswith("EyesClosedL"):
+                receiver.ingest_packet(message(address, args[0]), now_s=10.12)
+        self.assertEqual(receiver.eye_snapshot(now_s=10.12).sequence, 3)
+        self.assertEqual(receiver.diagnostics()["complete_eye_samples"], 3)
+        self.assertEqual(receiver.snapshot(now_s=10.12).sequence, 1)
+
+    def test_every_missing_or_stale_eye_field_and_upper_confidence_stops_calibration_view(self) -> None:
+        packets = FACE.decode_osc_packet(eye_frame())
+        for stale_address, _ in packets:
+            for previously_present in (False, True):
+                with self.subTest(address=stale_address, previously_present=previously_present):
+                    receiver = FACE.SteamLinkFaceInput(require_squint=True)
+                    if previously_present:
+                        receiver.ingest_packet(eye_frame(), now_s=10.0)
+                    for address, args in packets:
+                        if address != stale_address:
+                            receiver.ingest_packet(message(address, args[0]), now_s=10.3)
+                    sample = receiver.eye_snapshot(now_s=10.3)
+                    self.assertFalse(sample.valid)
+                    self.assertEqual(sample.sequence, int(previously_present))
+                    if previously_present:
+                        self.assertEqual(sample.reason, "Eye tracking is stale")
+                        self.assertAlmostEqual(sample.age_s, 0.3)
+                    receiver.ingest_packet(message(stale_address, 0.9), now_s=10.31)
+                    self.assertTrue(receiver.eye_snapshot(now_s=10.31).valid)
+
+    def test_low_upper_confidence_and_backward_clock_still_reject_eye_view(self) -> None:
+        receiver = FACE.SteamLinkFaceInput(require_squint=True)
+        receiver.ingest_packet(eye_frame(), now_s=10.0)
+        self.assertFalse(receiver.eye_snapshot(now_s=9.9).valid)
+        receiver.ingest_packet(message("/sl/xrfb/facec/UpperFace", 0.1), now_s=10.0)
+        self.assertFalse(receiver.eye_snapshot(now_s=10.0).valid)
+        self.assertEqual(receiver.eye_snapshot(now_s=10.0).reason, "Upper-face tracking confidence is low")
+        with self.assertRaises(ValueError):
+            receiver.eye_snapshot(now_s=math.nan)
+
+    def test_bilateral_blink_is_a_valid_calibration_observation(self) -> None:
+        receiver = FACE.SteamLinkFaceInput(require_squint=True)
+        receiver.ingest_packet(
+            eye_frame(EyesClosedL=0.95, EyesClosedR=0.9, LidTightenerL=0.8, LidTightenerR=0.7), now_s=10.0
+        )
+        sample = receiver.eye_snapshot(now_s=10.0)
+        self.assertTrue(sample.valid)
+        self.assertAlmostEqual(sample.weights["EyesClosedL"], 0.95)
+        self.assertAlmostEqual(sample.weights["EyesClosedR"], 0.9)
+
+    def test_malformed_packets_and_close_clear_eye_view_and_pending_cycle(self) -> None:
+        for reset in ("malformed", "close"):
+            with self.subTest(reset=reset):
+                receiver = FACE.SteamLinkFaceInput(require_squint=True)
+                receiver.ingest_packet(eye_frame(), now_s=10.0)
+                receiver.ingest_packet(message("/sl/xrfb/facew/EyesClosedL", 0.9), now_s=10.01)
+                if reset == "malformed":
+                    receiver.ingest_packet(bundle(eye_frame(), b"bad\0"), now_s=10.02)
+                else:
+                    receiver.close()
+                sample = receiver.eye_snapshot(now_s=10.02)
+                self.assertFalse(sample.valid)
+                self.assertEqual(sample.weights, {})
+                full = receiver.snapshot(now_s=10.02)
+                self.assertIs(receiver.movement_snapshot(full, now_s=10.02), full)
+                self.assertFalse(full.valid)
+                self.assertIn("Malformed" if reset == "malformed" else "closed", full.reason)
+                for address, args in FACE.decode_osc_packet(eye_frame()):
+                    if not address.endswith("EyesClosedL"):
+                        receiver.ingest_packet(message(address, args[0]), now_s=10.03)
+                self.assertFalse(receiver.eye_snapshot(now_s=10.03).valid)
+                self.assertEqual(receiver.eye_snapshot(now_s=10.03).sequence, 1)
+                receiver.ingest_packet(message("/sl/xrfb/facew/EyesClosedL", 0.0), now_s=10.04)
+                self.assertEqual(receiver.eye_snapshot(now_s=10.04).sequence, 2)
+
+    def test_eye_snapshot_does_not_drain_socket_and_shares_stall_backlog_invalidation(self) -> None:
+        for interruption in ("stall", "backlog"):
+            with self.subTest(interruption=interruption):
+                receiver = FACE.SteamLinkFaceInput(require_squint=True, max_packets_per_poll=2)
+                receiver.ingest_packet(eye_frame(), now_s=10.0)
+                receiver._last_poll_s = 10.0
+                receiver._socket = Mock()
+                pending = [(eye_frame(), ("127.0.0.1", 1234))]
+                if interruption == "backlog":
+                    pending *= 2
+                receiver._socket.recvfrom.side_effect = [*pending, BlockingIOError()]
+                now_s = 10.3 if interruption == "stall" else 10.1
+                full = receiver.poll(now_s=now_s)
+                drained = receiver._socket.recvfrom.call_count
+                sample = receiver.eye_snapshot(now_s=now_s)
+                self.assertFalse(sample.valid)
+                self.assertEqual(sample.weights, {})
+                self.assertIs(receiver.movement_snapshot(full, now_s=now_s), full)
+                self.assertFalse(full.valid)
+                self.assertIn("callback interruption" if interruption == "stall" else "backlog", full.reason)
+                self.assertEqual(receiver._socket.recvfrom.call_count, drained)
+                if interruption == "backlog":
+                    receiver.poll(now_s=now_s + 0.01)
+                receiver._socket.recvfrom.side_effect = [(eye_frame(), ("127.0.0.1", 1234)), BlockingIOError()]
+                receiver.poll(now_s=now_s + 0.02)
+                self.assertTrue(receiver.eye_snapshot(now_s=now_s + 0.02).valid)
+
+    def test_legacy_jaw_mode_keeps_its_existing_protocol(self) -> None:
+        receiver = FACE.SteamLinkFaceInput()
+        receiver.ingest_packet(frame(), now_s=10.0)
+        receiver.ingest_packet(eye_frame(), now_s=10.01)
+        self.assertTrue(receiver.snapshot(now_s=10.01).valid)
+        self.assertEqual(set(receiver.snapshot(now_s=10.01).weights), set(FACE.EXPRESSION_NAMES))
+        self.assertFalse(receiver.eye_snapshot(now_s=10.01).valid)
+        self.assertEqual(receiver.eye_snapshot(now_s=10.01).sequence, 0)
 
 
 class TestFaceInputSocket(unittest.TestCase):

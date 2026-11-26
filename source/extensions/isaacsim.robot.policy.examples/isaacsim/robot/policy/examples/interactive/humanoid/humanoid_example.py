@@ -284,11 +284,14 @@ class HumanoidExample(BaseSample):
         # Keep the stereo controls in front of a normally carried box while
         # retaining their angular layout and actual geometry-based hit tests.
         self._gaze_hud_distance_m = float(os.environ.get("G1_GAZE_HUD_DISTANCE_M", "0.45"))
-        self._gaze_controls = (FacialControlsScene if self._face_feature_enabled else GazeControlsScene)(
+        controls_options = dict(
             backwards_enabled=self._gaze_locomotion.config.backward_speed > 0.0,
             preview=self._gaze_locomotion.config.preview,
             display_distance_m=self._gaze_hud_distance_m,
         )
+        if self._face_feature_enabled:
+            controls_options["eye_display_distance_m"] = float(os.environ.get("G1_FACE_EYE_HUD_DISTANCE_M", "1.8"))
+        self._gaze_controls = (FacialControlsScene if self._face_feature_enabled else GazeControlsScene)(**controls_options)
         self._facial_input = FacialLocomotionIntegration(self) if self._face_feature_enabled else None
         self._gaze_eye_valid = False
         if self._gaze_walking_enabled:
@@ -2304,7 +2307,9 @@ class HumanoidExample(BaseSample):
         events = import_module("omni.timeline").TimelineEventType
         if event.type not in (int(events.STOP), int(events.PAUSE)):
             return
-        self._reset_gesture_locomotion()
+        self._reset_gesture_locomotion(
+            reason="timeline_pause" if event.type == int(events.PAUSE) else "timeline_stop"
+        )
         if event.type == int(events.PAUSE):
             return
         self._timeline_stopped = True
@@ -2398,7 +2403,7 @@ class HumanoidExample(BaseSample):
         except Exception as error:
             reason = f"could not validate walking balance: {type(error).__name__}: {error}"
         self._articulation_health_fault = reason
-        self._reset_gesture_locomotion()
+        self._reset_gesture_locomotion(reason="articulation_fault")
         self._log_physics_step_error("walking balance", RuntimeError(reason + ". Use Reset to rebuild the scene."))
         self._pause_faulted_articulation()
         return False
@@ -2702,7 +2707,7 @@ class HumanoidExample(BaseSample):
             # Optional diagnostic fields cannot prevent command reset and pause.
             snapshot["diagnostic_error"] = f"{type(error).__name__}: {error}"
         self._articulation_health_fault = reason
-        self._reset_gesture_locomotion()
+        self._reset_gesture_locomotion(reason="articulation_fault")
         self._log_physics_step_error("walking velocity", RuntimeError(reason + ". Use Reset before continuing."))
         self._pause_faulted_articulation()
         return False
@@ -2711,7 +2716,7 @@ class HumanoidExample(BaseSample):
         """Release constraints and discard input, calibration, and cached physics handles."""
         self._teleop_step_hand_samples = None
         self._reset_webcam_tracking(close_receiver=True)
-        self._reset_gesture_locomotion()
+        self._reset_gesture_locomotion(reason="scene_reset")
         self._articulation_health_fault = None
         self._articulation_health_limits = None
         self._articulation_health_names = None
@@ -3565,7 +3570,7 @@ class HumanoidExample(BaseSample):
 
     def _request_xr_recenter(self) -> None:
         """Recenter heading without baking in head tilt, or recalibrate legacy modes, on B."""
-        self._reset_gesture_locomotion()
+        self._reset_gesture_locomotion(reason="recentered")
         self._invalidate_webcam_calibration("Headset recentered; press C to align the webcam again")
         if self._g1_locomotion == "stationary" or self._xr_camera_mode == "robot_head":
             reference = compute_level_head_reference(self._read_physical_head_pose())
@@ -4266,6 +4271,7 @@ class HumanoidExample(BaseSample):
             support_pose=support_pose,
             yaw=yaw,
             ready=self._physics_ready and self._articulation_health_fault is None,
+            guard_anchor=self._walking_support_anchor,
         )
 
     def _get_xr_input_device(self, handle: str):
@@ -7853,10 +7859,10 @@ class HumanoidExample(BaseSample):
         yaw = stick_yaw if abs(stick_yaw) > abs(button_yaw) else button_yaw
         return forward, yaw
 
-    def _reset_gesture_locomotion(self) -> None:
+    def _reset_gesture_locomotion(self, *, reason: str = "control_reset") -> None:
         """Require a new deliberate gesture after resets, recentering, or faults."""
         if self._facial_input is not None:
-            self._facial_input.reset()
+            self._facial_input.reset(reason=reason)
         # Stopping must precede optional visual/scene updates, which can fail
         # during stage teardown without leaving a previous command alive.
         if self._gesture_locomotion_enabled or self._gaze_walking_enabled:
@@ -8559,6 +8565,18 @@ class HumanoidExample(BaseSample):
             return {"available": False, "enabled": False}
         return self._facial_input.status()
 
+    def start_facial_eye_calibration(self) -> dict:
+        """Start all five eye-calibration steps after an explicit operator request."""
+        if self._facial_input is None:
+            raise RuntimeError("Launch with tools/launch_facial_walking.bat to calibrate facial controls")
+        return self._facial_input.start_calibration()
+
+    def cancel_facial_eye_calibration(self) -> dict:
+        """Cancel the guided sequence and leave body commands stopped."""
+        if self._facial_input is None:
+            raise RuntimeError("Facial controls are not available in this launch profile")
+        return self._facial_input.cancel_calibration()
+
     def _update_controller_command(self, dt: float) -> None:
         """Poll XR actions and recording inputs, optionally allowing locomotion.
 
@@ -8584,7 +8602,7 @@ class HumanoidExample(BaseSample):
                 self._articulation_health_fault = f"gaze walking input failed: {error}"
                 self._log_physics_step_error("gaze walking input", error)
                 try:
-                    self._reset_gesture_locomotion()
+                    self._reset_gesture_locomotion(reason="input_fault")
                 except Exception as reset_error:
                     self._log_physics_step_error("gaze fault reset", reset_error)
                 self._pause_faulted_articulation()
@@ -8599,7 +8617,7 @@ class HumanoidExample(BaseSample):
             try:
                 self._update_gesture_locomotion()
             except Exception as error:
-                self._reset_gesture_locomotion()
+                self._reset_gesture_locomotion(reason="input_fault")
                 self._controller_command[:] = 0.0
                 self._keyboard_command[:] = 0.0
                 self._base_command[:] = 0.0

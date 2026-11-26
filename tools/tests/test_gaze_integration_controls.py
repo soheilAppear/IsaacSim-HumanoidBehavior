@@ -683,6 +683,19 @@ class TestGazeIntegrationControls(unittest.TestCase):
         self.ex._reset_gesture_locomotion()
         self.assertFalse(self.ex._walking_stop_regulator.status["active"])
 
+    def test_stop_feedback_uses_the_same_fixed_stance_as_the_motion_guard(self) -> None:
+        self.ex._walking_stop_feedback_enabled = True
+        self.ex._read_walking_support_pose = Mock()
+        zero = self.ex._controller_command
+        for x in [0.12] * 20 + [0.0] * 10 + [0.06] * 35:
+            self.ex._read_walking_support_pose.return_value = (x, 0.0, 0.0)
+            self.assertTrue(self.ex._check_gesture_motion(0.05, zero))
+            actor = self.ex._walking_stop_command(0.05, zero)
+        self.assertEqual(self.ex._walking_support_anchor, (0.0, 0.0, 0.0))
+        self.assertEqual(self.ex._walking_stop_regulator.status["support_anchor"], self.ex._walking_support_anchor)
+        self.assertLess(actor[0], 0.0)
+        np.testing.assert_array_equal(zero.numpy(), (0, 0, 0))
+
     def test_nonzero_braking_correction_cannot_reset_zero_intent_motion_guard(self) -> None:
         hold = self.make_example(G1_GAZE_MODE="hold")
         self.ex._gaze_locomotion = hold._gaze_locomotion

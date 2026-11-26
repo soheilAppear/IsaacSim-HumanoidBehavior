@@ -368,6 +368,10 @@ async def _validate(example: object, report: dict, output: Path, run_id: str) ->
                 # channels fluctuate just above the strict starting gate. This
                 # must preserve intent, heading, and the single activation.
                 fixture["expression"] = dict(expressions[action], EyesClosedL=0.16, EyesClosedR=0.16)
+                if action == "forward" and squint_forward:
+                    # Carrying can tense the lips. A clear bilateral squint owns
+                    # Forward even when these mouth channels become expressive.
+                    fixture["expression"].update(MouthRight=0.8, MouthLeft=0.4, LipPuckerL=0.5, LipPuckerR=0.5)
             await wait_sim(duration)
             entry["held"] = snapshot()
             _require(face.controller.command.activation_count == baseline + 1, "Held expression repeated activation")
@@ -375,6 +379,7 @@ async def _validate(example: object, report: dict, output: Path, run_id: str) ->
             if not action.startswith("turn"):
                 if action == "forward" and squint_forward:
                     entry["held_squint_passed"] = True
+                    entry["squint_mouth_overlap_passed"] = True
                 else:
                     entry["held_mouth_eye_hysteresis_passed"] = True
             _require(counts["arm_updates"] > counts_before["arm_updates"], "Arm updater stopped during locomotion")
@@ -400,6 +405,10 @@ async def _validate(example: object, report: dict, output: Path, run_id: str) ->
                 ambiguous["EyesClosedR" if action == "turn_left" else "EyesClosedL"] = (
                     0.25 if action == "turn_left" else 0.21
                 )
+            elif action == "forward" and squint_forward:
+                # Reject an uneven partial eye closure that meets neither the
+                # bilateral squint gate nor either unilateral wink predicate.
+                ambiguous.update(EyesClosedL=0.54, EyesClosedR=0.24)
             else:
                 ambiguous.update(EyesClosedL=0.20, EyesClosedR=0.20)
                 ambiguous["LipPuckerL" if action.startswith("strafe") else "MouthRight"] = 0.36
@@ -675,6 +684,7 @@ def main() -> int:
             "G1_FACE_PREVIEW": preview,
             "G1_FACE_MODE": "hold",
             "G1_FACE_FORWARD_GESTURE": args.forward_gesture,
+            "G1_FACE_CALIBRATION_FILE": "",
             "G1_FACE_SQUINT_THRESHOLD": "0.55",
             "G1_FACE_SQUINT_RELEASE_THRESHOLD": "0.30",
             "G1_FACE_SQUINT_CONFIRM_S": "0.50",

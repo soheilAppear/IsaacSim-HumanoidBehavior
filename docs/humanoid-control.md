@@ -247,6 +247,12 @@ Paths in this table are relative to
 | `interactive/humanoid/controller_locomotion.py` | Joystick deadzones, signs, diagonal cap and neutral/reconnect interlock |
 | `interactive/humanoid/gaze_locomotion.py` | Immediate or delayed eye selection, hold-to-move and optional bounded steps/turns, preview, step settling and look-away interlock |
 | `interactive/humanoid/gaze_controls_scene.py` | Camera-following button panels, dwell/command feedback and eye-ray hit geometry |
+| `interactive/humanoid/face_tracking_input.py` | Bounded Steam Link OSC reception, full-face and eye-only movement samples, eye calibration snapshots, validity and freshness checks |
+| `interactive/humanoid/facial_locomotion.py` | Wink, squint and mouth recognition, gesture priority, confirmation, release and body velocity requests |
+| `interactive/humanoid/facial_locomotion_integration.py` | FACE ownership switch, controller override, calibration inhibition, saved profiles and spoken cue dispatch |
+| `interactive/humanoid/facial_controls_scene.py` | Stereo FACE switch, eye signal bars and thresholds, left-side calibration button and guidance |
+| `interactive/humanoid/eye_calibration.py` | Five-stage eye calibration, measured threshold fitting, bounded blink filtering and aggregate profile adjustment |
+| `interactive/humanoid/calibration_audio.py` | Short spoken calibration cues on a background worker using the repository's Windows speech backend |
 | `interactive/humanoid/comfort_camera.py` | Wall-time filtering of robot XY/yaw, idle hold, and fixed neutral eye-height calibration; no HMD filtering |
 | `interactive/humanoid/tall_packages.py` | Three lightweight compound cartons with collision-open handles |
 | `interactive/humanoid/package_shelves.py` | Twelve free handle-free cartons on three static two-level racks |
@@ -271,6 +277,8 @@ relative to the repository root:
 | [`tools/validate_gesture_walking_live.py`](../tools/validate_gesture_walking_live.py) | Host CLI for reproducible real-PhysX baseline and right-arm replays |
 | [`tools/validate_controller_walking_live.py`](../tools/validate_controller_walking_live.py) | Bounded synthetic-stick physical replay: directions, release, loss, and neutral rearm |
 | [`tools/validate_gaze_walking.py`](../tools/validate_gaze_walking.py) | Separate headless preview/movement checks in the real warehouse with synthetic eyes and camera captures |
+| [`tools/launch_facial_walking.bat`](../tools/launch_facial_walking.bat) | Facial/gaze preview or movement profile with optical/controller hand input |
+| [`tools/validate_facial_walking.py`](../tools/validate_facial_walking.py) | Synthetic expressions through native walking physics, including release, ambiguity recovery and simultaneous arm/finger updates |
 | [`source/standalone_examples/api/isaacsim.robot.policy.examples/g1_grasp_env.py`](../source/standalone_examples/api/isaacsim.robot.policy.examples/g1_grasp_env.py) | Retained cloned-scene throughput benchmark; no action/reward interface, episode reset, or training loop |
 | [`source/standalone_examples/api/isaacsim.robot.policy.examples/g1_standalone.py`](../source/standalone_examples/api/isaacsim.robot.policy.examples/g1_standalone.py) | Retained keyboard/scripted assisted walking and hand demo; separate from the current strict physical VR profile and recorder |
 
@@ -285,6 +293,69 @@ application. The main path is the project launcher, the modified
 and the `HumanoidExample` scene/controller. The standard launcher uses an installed
 Isaac Sim runtime; it does not build or replace that runtime. NVIDIA's pretrained
 balance/walk actors remain upstream assets executed by the G1 wrapper.
+
+The facial launcher also enables gaze locomotion. FACE OFF assigns eye-button
+requests to the body, while FACE ON selects expression recognition. Deliberate
+joystick input can take control. These choices feed the existing body command
+path while hand and arm updates continue. Eye calibration temporarily clears body
+requests and ends with FACE OFF. Every calibration uses five labeled stages over
+47 seconds: neutral, blink, left wink, right wink, and gentle squint. The integration
+always requests a full fit, so a saved profile neither skips winks nor constrains
+fresh neutral measurements to an old eye-open threshold.
+`EX.start_facial_eye_calibration()` starts that sequence. Starting it through
+`tools/kit_exec.py` requires the wearer's agreement to that fresh collection.
+The gaze button is visible and accepts a 0.7-second start fixation in FACE OFF.
+Switching FACE mode clears any pending calibration dwell. Each run
+discards any pending start fixation. Gaze cancellation requires 0.3 seconds of
+valid gaze off the button followed by a fresh 1.5-second fixation on CANCEL.
+After the usual receiver poll, `eye_snapshot()` provides the four eye channels
+(`EyesClosedL/R`, `LidTightenerL/R`) with upper-face confidence and independent
+freshness/sequence checks for calibration. It reads the existing receiver buffer.
+Movement prefers the valid full-face sample. With squint Forward configured,
+`movement_snapshot()` can return four validated eye weights tagged `eye_only`
+when the lower-face region is unavailable. These samples support the two winks
+and squint Forward. The Steam Link receiver reports a shared eye-frame counter
+in both modes. In hold mode, a wink or squint can finish confirmation and keep
+running through changes in mouth confidence while the eye stream stays fresh.
+Losing valid eyes stops the command. Mouth commands require full-face tracking
+and a fresh neutral interval after recovery. The jaw mapping requires full-face tracking.
+
+Squint fitting uses each lid-tightener channel's relaxed 95th percentile and held
+20th percentile. Their gap must reach 0.06. Activation is the relaxed value plus
+`max(0.04, 0.15 * gap)`, floored at 0.05. Release is the relaxed value plus
+`max(0.015, 0.06 * gap)`, subject to the controller's release limit. Eligible saved
+aggregate summaries can be refitted on load. Wink fitting uses its 60% activation
+and 25% release fractions. Both lid tighteners must sustain their activation
+thresholds throughout a new Forward confirmation. Small differences between
+relaxed eyelids are allowed within the calibrated wink release and closure
+limits. Stronger partial closures still undergo the squint symmetry check.
+A confirmed hold uses the lower release thresholds.
+
+The saved profile contains thresholds and aggregate statistics. A rejected fit
+retains the previous valid profile and reports its actual failing gesture, even
+when fitting happens after the final capture. Aggregate failure statistics remain
+in memory as `last_failure` through retries and cancellation. Raw capture rows are
+discarded on every terminal path.
+If both medians in a completed neutral capture reach their respective activation
+thresholds, or both 5th percentiles exceed their respective release thresholds,
+the integration latches `calibration_required` and disables squint Forward in
+the recognizer. FACE can still arm from relaxed eye closure and any available
+mouth signals. Wink turns keep their closure and contrast requirements, and
+mouth commands require full tracking. The HUD marks the Forward restriction.
+The saved profile retains its thresholds plus `requires_recalibration=true`.
+That marker survives reload and clears only after a successful new full fit.
+Incomplete measurements can invalidate an obsolete profile once the neutral
+phase has completed, while fitting new thresholds requires the full sequence.
+
+Lifecycle interruptions use distinct cancellation reasons for timeline pause/stop,
+Reset, recentering, input or articulation faults, headset loss, and operator/gaze
+cancellation. `last_cancellation` retains the phase, duration, reason, and completed
+phase aggregates across subsequent attempts. Raw rows are discarded. This lets
+the HUD and speech report the actual interruption and keeps a failed fit distinct
+from a cancelled collection.
+Spoken cues run on a background worker, and the headset panel displays recognition
+and audio errors. The squint cue asks for the minimum comfortable narrowing the
+wearer wants to sustain during movement.
 
 For an initialized robot, `on_physics_step()` creates a hand-input snapshot for one
 callback, then `_advance_physics_step()` runs this sequence:
@@ -1059,7 +1130,14 @@ unintended movement in hold mode.
 
 Physical hold mode also enables `G1_GAZE_STOP_FEEDBACK=1`; `0` disables it for
 diagnostics. After one simulation second of normal braking, `WalkingStopRegulator`
-captures a fixed foot-centroid/mean-sole-heading reference. It combines support
+begins correcting against the measured foot centroid and mean sole heading. At
+1.5 seconds the motion guard captures its fixed stance. The regulator then uses
+that same position and heading for the rest of the stop. In a retained live
+fault the two earlier references differed by 12 cm. With that offset, a
+synthetic return through the guard's 15 cm boundary reproduced an outward
+correction. Sharing the reference directed the correction back toward the
+guarded stance. Sustained balance during live hand tracking still needs
+verification. The regulator combines support
 displacement and signed support-motion feedback with deadbands and smoothing,
 capping the correction at 0.20 m/s planar and 0.30 rad/s yaw. The correction goes
 through the walking actor, without setting root pose, applying external forces,

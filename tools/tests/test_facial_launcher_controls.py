@@ -64,6 +64,7 @@ class TestFacialLauncherControls(unittest.TestCase):
         self.assertEqual(values["G1_LOCOMOTION_INPUT"], "gaze")
         self.assertEqual(values["G1_OPTICAL_HANDS_ONLY"], "0")
         self.assertEqual(values["G1_GAZE_CONTROLLER_OVERRIDE"], "1")
+        self.assertTrue(values["G1_FACE_CALIBRATION_FILE"].endswith("output\\eye_calibration_profile.json"))
 
     def test_first_move_enables_both_profiles_and_preserves_quoted_arguments(self) -> None:
         result, values, forwarded = self._run_launcher("--MOVE", "--xr-verbose", "--/app/title=two words")
@@ -90,8 +91,8 @@ class TestFacialLauncherControls(unittest.TestCase):
         for key, value in {
             "G1_FACE_OSC_PORT": "9015",
             "G1_FACE_FORWARD_GESTURE": "squint",
-            "G1_FACE_SQUINT_THRESHOLD": "0.55",
-            "G1_FACE_SQUINT_RELEASE_THRESHOLD": "0.30",
+            "G1_FACE_SQUINT_THRESHOLD": "0.30",
+            "G1_FACE_SQUINT_RELEASE_THRESHOLD": "0.15",
             "G1_FACE_SQUINT_CONFIRM_S": "0.50",
             "G1_FACE_SQUINT_MAX_EYE_CLOSURE": "0.55",
             "G1_FACE_SQUINT_MAX_EYE_DIFFERENCE": "0.20",
@@ -128,6 +129,7 @@ class TestFacialLauncherControls(unittest.TestCase):
             "G1_FACE_TURN_DEG": "5",
             "G1_FACE_FORWARD_SPEED": "0.12",
             "G1_FACE_FORWARD_GESTURE": "jaw",
+            "G1_FACE_CALIBRATION_FILE": "C:\\calibration test\\eyes.json",
             "G1_FACE_SQUINT_THRESHOLD": "0.60",
             "G1_FACE_SQUINT_RELEASE_THRESHOLD": "0.25",
             "G1_FACE_SQUINT_CONFIRM_S": "0.60",

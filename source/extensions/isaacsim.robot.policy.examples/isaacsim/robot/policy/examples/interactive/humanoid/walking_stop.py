@@ -208,11 +208,15 @@ class WalkingStopRegulator:
         support_pose: object,
         yaw: float,
         ready: bool = True,
+        guard_anchor: tuple[float, float, float] | None = None,
     ) -> tuple[float, float, float]:
         """Return actor input while leaving operator buffers and motion guards intact.
 
         Support pose is world foot-centroid x/y plus mean sole yaw in radians;
         yaw is the measured root heading used only to rotate the correction.
+        When supplied, `guard_anchor` is the fixed foot pose measured by the
+        motion guard at the end of braking. Use that same pose for correction
+        so that the actor returns toward the stance the guard is supervising.
         Not-ready input returns zero. Invalid required input resets and raises
         ValueError for the caller's fault latch. A new operator movement does not
         depend on support measurements. The filtered command must be ordinary
@@ -244,7 +248,9 @@ class WalkingStopRegulator:
                 return self._publish("command_tail", requested, filtered, effective=filtered)
             if self._elapsed_s + 1e-9 < self.braking_s:
                 return self._publish("braking", requested, filtered, effective=filtered)
-            if self._anchor is None:
+            if guard_anchor is not None:
+                self._anchor = _vector(guard_anchor, 3, "guard_anchor")
+            elif self._anchor is None:
                 self._anchor = self._support_pose
             if not window_ready:
                 return self._publish("measuring_support", requested, filtered, effective=filtered)

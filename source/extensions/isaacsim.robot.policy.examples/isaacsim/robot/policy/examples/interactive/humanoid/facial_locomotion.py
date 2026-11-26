@@ -33,6 +33,7 @@ __all__ = ["FacialLocomotion", "FacialLocomotionCommand", "FacialLocomotionConfi
 
 REQUIRED_WEIGHTS = ("EyesClosedL", "EyesClosedR", "JawDrop", "MouthLeft", "MouthRight", "LipPuckerL", "LipPuckerR")
 SQUINT_WEIGHTS = ("LidTightenerL", "LidTightenerR")
+EYE_WEIGHTS = ("EyesClosedL", "EyesClosedR") + SQUINT_WEIGHTS
 ZERO_VELOCITY = (0.0, 0.0, 0.0)
 
 
@@ -64,13 +65,21 @@ class FacialLocomotionConfig:
         heading_filter_s: Heading-error filter time constant, from 0.02 to 1 simulation second.
         activation_threshold: Minimum expression weight to begin confirmation.
         wink_threshold: Optional eye-closure activation threshold; None uses the shared threshold.
+        left_wink_release_threshold: Optional left-eye release override; None uses release_threshold.
         right_wink_threshold: Optional right-eye activation override; a lower calibration requires the left eye clearly open to start.
         right_wink_release_threshold: Optional right-eye release override; None uses release_threshold.
         right_wink_confirm_s: Optional right-wink confirmation duration; None uses confirm_s.
+        left_wink_opposite_threshold: Optional calibrated right-eye limit when starting a left wink.
+        right_wink_opposite_threshold: Optional calibrated left-eye limit when starting a right wink.
+        wink_eye_difference: Minimum closure difference between the winked and opposite eye.
         jaw_threshold: Optional jaw-opening activation threshold; None uses the shared threshold.
         forward_gesture: ``jaw`` uses mouth opening; ``squint`` uses both lid-tightener signals.
+        squint_enabled: Allow the configured squint to request Forward. A contradicted
+            calibration disables that gesture while eyelid closure still controls winks.
         squint_threshold: Minimum tightening in both eyelids to begin Forward confirmation.
         squint_release_threshold: Relaxing either eyelid to this value stops held Forward.
+        right_squint_threshold: Optional right-lid activation override; None uses squint_threshold.
+        right_squint_release_threshold: Optional right-lid release override; None uses squint_release_threshold.
         squint_confirm_s: Sustained bilateral squint confirmation, excluding short blink transients.
         squint_max_eye_closure: Maximum eye-closure weight permitted during a squint.
         squint_max_eye_difference: Maximum left/right eye-closure difference during a squint.
@@ -81,7 +90,8 @@ class FacialLocomotionConfig:
         eye_open_threshold: Maximum eye closure to start/resume mouth motion; active holds tolerate release-band noise.
         confirm_s: Sustained wall-time confirmation on distinct input samples.
         post_blink_wink_confirm_s: Longer hold confirmation for a unilateral wink following a bilateral blink.
-        neutral_s: Sustained neutral interval required before a new gesture.
+        neutral_s: Sustained neutral interval for initial arming and recovery after tracking loss.
+            Step mode rearms between commands. Armed hold mode supports direct confirmed gesture changes.
         max_sample_age_s: Maximum accepted receive age and update interruption.
         max_gesture_s: Maximum duration for completing a unilateral wink.
 
@@ -103,13 +113,19 @@ class FacialLocomotionConfig:
     heading_filter_s: float = 0.15
     activation_threshold: float = 0.65
     wink_threshold: float | None = None
+    left_wink_release_threshold: float | None = None
     right_wink_threshold: float | None = None
     right_wink_release_threshold: float | None = None
     right_wink_confirm_s: float | None = None
+    left_wink_opposite_threshold: float | None = None
+    right_wink_opposite_threshold: float | None = None
+    wink_eye_difference: float = 0.0
     jaw_threshold: float | None = None
     forward_gesture: str = "jaw"
     squint_threshold: float = 0.55
     squint_release_threshold: float = 0.30
+    right_squint_threshold: float | None = None
+    right_squint_release_threshold: float | None = None
     squint_confirm_s: float = 0.50
     squint_max_eye_closure: float = 0.55
     squint_max_eye_difference: float = 0.20
@@ -123,6 +139,7 @@ class FacialLocomotionConfig:
     neutral_s: float = 0.25
     max_sample_age_s: float = 0.25
     max_gesture_s: float = 2.0
+    squint_enabled: bool = True
 
     def __post_init__(self) -> None:
         """Validate settings before any gesture can request movement."""
@@ -130,6 +147,8 @@ class FacialLocomotionConfig:
             raise ValueError("preview must be a boolean")
         if type(self.heading_hold) is not bool:
             raise ValueError("heading_hold must be a boolean")
+        if type(self.squint_enabled) is not bool:
+            raise ValueError("squint_enabled must be a boolean")
         if self.control_mode not in ("hold", "step"):
             raise ValueError("control_mode must be hold or step")
         if self.forward_gesture not in ("jaw", "squint"):
@@ -147,11 +166,12 @@ class FacialLocomotionConfig:
             ("activation_threshold", 0.40, 1.0),
             ("release_threshold", 0.0, 0.50),
             ("eye_open_threshold", 0.0, 0.35),
-            ("squint_threshold", 0.40, 1.0),
+            ("squint_threshold", 0.05, 1.0),
             ("squint_release_threshold", 0.0, 0.50),
             ("squint_confirm_s", 0.30, 1.0),
             ("squint_max_eye_closure", 0.10, 0.80),
             ("squint_max_eye_difference", 0.0, 0.50),
+            ("wink_eye_difference", 0.0, 1.0),
             ("confirm_s", 0.08, 1.0),
             ("post_blink_wink_confirm_s", 0.08, 5.0),
             ("neutral_s", 0.10, 1.0),
@@ -165,7 +185,7 @@ class FacialLocomotionConfig:
             raise ValueError("release_threshold must be smaller than activation_threshold")
         if self.squint_release_threshold >= self.squint_threshold:
             raise ValueError("squint_release_threshold must be smaller than squint_threshold")
-        for name in ("wink_threshold", "jaw_threshold", "pucker_threshold", "mouth_side_threshold"):
+        for name in ("jaw_threshold", "pucker_threshold", "mouth_side_threshold"):
             value = getattr(self, name)
             if value is None:
                 continue
@@ -174,14 +194,26 @@ class FacialLocomotionConfig:
             if self.release_threshold >= value:
                 raise ValueError(f"release_threshold must be smaller than {name}")
         for name, lower, upper in (
-            ("right_wink_threshold", 0.25, 1.0),
+            ("wink_threshold", 0.05, 1.0),
+            ("left_wink_release_threshold", 0.0, 0.50),
+            ("right_wink_threshold", 0.05, 1.0),
             ("right_wink_release_threshold", 0.0, 0.50),
             ("right_wink_confirm_s", 0.08, 1.0),
+            ("left_wink_opposite_threshold", 0.0, 0.98),
+            ("right_wink_opposite_threshold", 0.0, 0.98),
+            ("right_squint_threshold", 0.05, 1.0),
+            ("right_squint_release_threshold", 0.0, 0.50),
             ("right_mouth_threshold", 0.40, 1.0),
         ):
             value = getattr(self, name)
             if value is not None and (not _finite(value) or not lower <= value <= upper):
                 raise ValueError(f"{name} must be None or finite and in [{lower}, {upper}]")
+        left_activation = self.wink_threshold if self.wink_threshold is not None else self.activation_threshold
+        left_release = (
+            self.left_wink_release_threshold if self.left_wink_release_threshold is not None else self.release_threshold
+        )
+        if left_release >= left_activation:
+            raise ValueError("Effective left-eye release must be smaller than its activation threshold")
         right_activation = self.right_wink_threshold
         if right_activation is None:
             right_activation = self.wink_threshold if self.wink_threshold is not None else self.activation_threshold
@@ -192,6 +224,23 @@ class FacialLocomotionConfig:
         )
         if right_release >= right_activation:
             raise ValueError("Effective right-eye release must be smaller than its activation threshold")
+        for name, opposite_activation in (
+            ("left_wink_opposite_threshold", right_activation),
+            ("right_wink_opposite_threshold", left_activation),
+        ):
+            value = getattr(self, name)
+            if value is not None and value > opposite_activation - 0.02 + 1e-12:
+                raise ValueError(f"{name} must stay at least 0.02 below opposite-eye activation")
+        right_squint_activation = (
+            self.right_squint_threshold if self.right_squint_threshold is not None else self.squint_threshold
+        )
+        right_squint_release = (
+            self.right_squint_release_threshold
+            if self.right_squint_release_threshold is not None
+            else self.squint_release_threshold
+        )
+        if right_squint_release >= right_squint_activation:
+            raise ValueError("Effective right-squint release must be smaller than its activation threshold")
         if self.right_mouth_threshold is not None and self.release_threshold >= self.right_mouth_threshold:
             raise ValueError("release_threshold must be smaller than right_mouth_threshold")
         if self.max_gesture_s <= self.confirm_s:
@@ -235,6 +284,10 @@ class FacialLocomotion:
     held beyond the longer post-blink interval can deliberately start a turn. A held
     mouth command pauses during eye closure and resumes after open-eye confirmation.
     Clean direction changes reconfirm without requiring the entire face to relax.
+    With the squint profile, a validated upper-face sample supports Forward and
+    both turns. In hold mode their confirmations continue across mouth dropouts
+    when the transport can verify eye continuity. Mouth controls resume after
+    a fresh full-face neutral interval.
     The caller must explicitly enable this controller before expressions create intent.
 
     Args:
@@ -272,6 +325,8 @@ class FacialLocomotion:
         self._activation_count = 0
         self._last_time_s: float | None = None
         self._last_sequence: int | None = None
+        self._last_eye_sequence: int | None = None
+        self._eye_only = False
         self._fault: str | None = None
         self._clear_recognition()
         self.command = FacialLocomotionCommand()
@@ -309,6 +364,7 @@ class FacialLocomotion:
         self._hold_paused_heading_yaw: float | None = None
         self._mouth_armed = False
         self._squint_armed = False
+        self._full_neutral_start: tuple[float, int] | None = None
 
     def _clear_hold_candidate(self) -> None:
         """Restart confirmation without discarding the preceding neutral arming."""
@@ -370,10 +426,21 @@ class FacialLocomotion:
         values = getattr(sample, "weights", None)
         if not isinstance(values, dict):
             return None
-        required = REQUIRED_WEIGHTS + (SQUINT_WEIGHTS if self.config.forward_gesture == "squint" else ())
+        eye_only = getattr(sample, "eye_only", False)
+        if type(eye_only) is not bool:
+            return None
+        if eye_only:
+            confidence = getattr(sample, "confidence_upper", None)
+            if self.config.forward_gesture != "squint" or not _finite(confidence) or not 0 < confidence <= 1:
+                return None
+            required = EYE_WEIGHTS
+        else:
+            required = REQUIRED_WEIGHTS + (SQUINT_WEIGHTS if self.config.forward_gesture == "squint" else ())
         if any(not _finite(values.get(name)) or not 0 <= values[name] <= 1 for name in required):
             return None
-        return values
+        # Only the named region passed freshness and confidence checks. Ignore
+        # any extra fields so stale lower-face values cannot enter recognition.
+        return {name: values[name] for name in required} if eye_only else values
 
     @property
     def _mouth_weights(self) -> tuple[str, ...]:
@@ -401,7 +468,11 @@ class FacialLocomotion:
     def _release_for(self, name: str) -> float:
         """Apply right-eye hysteresis consistently to holding, neutral and conflicts."""
         if name in SQUINT_WEIGHTS:
+            if name == "LidTightenerR" and self.config.right_squint_release_threshold is not None:
+                return self.config.right_squint_release_threshold
             return self.config.squint_release_threshold
+        if name == "EyesClosedL" and self.config.left_wink_release_threshold is not None:
+            return self.config.left_wink_release_threshold
         if name == "EyesClosedR" and self.config.right_wink_release_threshold is not None:
             return self.config.right_wink_release_threshold
         return self.config.release_threshold
@@ -424,6 +495,16 @@ class FacialLocomotion:
         calibrated release band; that hysteresis never authorizes a new wink.
         """
         opposite = "EyesClosedR" if action == "turn_left" else "EyesClosedL"
+        override = (
+            self.config.left_wink_opposite_threshold
+            if action == "turn_left"
+            else self.config.right_wink_opposite_threshold
+        )
+        if override is not None:
+            if continuing:
+                opposite_action = "turn_right" if action == "turn_left" else "turn_left"
+                return min(override + 0.05, self._threshold_for(opposite_action) - 0.02)
+            return override
         limit = self._release_for(opposite)
         if (
             action == "turn_right"
@@ -455,46 +536,206 @@ class FacialLocomotion:
         common_limit = max(self.config.eye_open_threshold, min(self._release_for(name) for name in names))
         return all(values[name] <= min(common_limit, self._release_for(name)) for name in names)
 
+    @property
+    def _squint_can_move(self) -> bool:
+        """Return whether the selected Forward mapping has usable squint thresholds."""
+        return self.config.forward_gesture == "squint" and self.config.squint_enabled
+
     def _squint_relaxed(self, values: dict[str, float]) -> bool:
-        """Require relaxed lid tighteners for neutral and independent mouth commands."""
-        return self.config.forward_gesture != "squint" or all(
-            values[name] <= self.config.squint_release_threshold for name in SQUINT_WEIGHTS
+        """Check the lid-tightener release gate only when squint can request motion."""
+        return not self._squint_can_move or all(
+            values[name] <= self._release_for(name) for name in SQUINT_WEIGHTS
+        )
+
+    def _squint_threshold_for(self, name: str) -> float:
+        """Read the activation threshold for the named eyelid's calibrated range."""
+        if name == "LidTightenerR" and self.config.right_squint_threshold is not None:
+            return self.config.right_squint_threshold
+        return self.config.squint_threshold
+
+    def _eyes_open_for_squint(self, values: dict[str, float]) -> bool:
+        """Allow small eye-closure offsets inside the wearer's released wink ranges."""
+        if self._eyes_clearly_open(values):
+            return True
+        config = self.config
+        if (
+            not self._squint_can_move
+            or config.left_wink_release_threshold is None
+            or config.right_wink_release_threshold is None
+        ):
+            return False
+        left, right = values["EyesClosedL"], values["EyesClosedR"]
+        # A near-zero reading in the relaxed calibration can leave the mouth's
+        # open-eye gate at 0.02. For eye control we also know where each wink
+        # has released. Keep a margin from the fitted unilateral wink difference.
+        return (
+            left <= config.left_wink_release_threshold
+            and right <= config.right_wink_release_threshold
+            and max(left, right) <= config.squint_max_eye_closure
+            and abs(left - right) <= 0.5 * config.wink_eye_difference
         )
 
     def _squint_eyes_allowed(self, values: dict[str, float]) -> bool:
-        """Reject closed eyes and asymmetric closure while preserving partial squints."""
+        """Reject excessive or wink-like closure while allowing a squint with open eyes."""
         left, right = values["EyesClosedL"], values["EyesClosedR"]
+        # Tightening the lids does not require closing them. Two distinctly open
+        # eyes may have different sensor offsets, even with a narrow fitted
+        # squint symmetry range. Once either starts closing, enforce that range.
         return (
             max(left, right) <= self.config.squint_max_eye_closure
-            and abs(left - right) <= self.config.squint_max_eye_difference
+            and (self._eyes_open_for_squint(values) or abs(left - right) <= self.config.squint_max_eye_difference)
         )
 
     def _hold_squint(self, values: dict[str, float], *, established: bool = False) -> bool:
-        """Require bilateral lid tightening with open enough eyes and no mouth conflict."""
-        if self.config.forward_gesture != "squint" or not self._squint_eyes_allowed(values):
+        """Check both lid tighteners against the thresholds for this stage of Forward.
+
+        Args:
+            values: Current validated expression weights.
+            established: True for a confirmed hold, including one paused by a blink.
+                A new gesture must meet both activation thresholds throughout confirmation.
+
+        Returns:
+            Whether this sample qualifies. A confirmed hold ends when either lid
+            reaches its release threshold.
+        """
+        if not self._squint_can_move or not self._squint_eyes_allowed(values):
             return False
-        if any(values[name] > self.config.release_threshold for name in self._mouth_weights):
-            return False
-        weight = min(values[name] for name in SQUINT_WEIGHTS)
-        return weight > self.config.squint_release_threshold if established else weight >= self.config.squint_threshold
+        if established:
+            return all(values[name] > self._release_for(name) for name in SQUINT_WEIGHTS)
+        return all(values[name] >= self._squint_threshold_for(name) for name in SQUINT_WEIGHTS)
+
+    def recognition_diagnostics(self, sample: FaceTrackingSample, *, now_s: float | None = None) -> dict:
+        """Describe the same recognition gates used for movement without advancing them.
+
+        The gesture describes this sample. The action and state come from the
+        most recent controller update, so the HUD can distinguish a momentary
+        squint reading from a confirmed Forward command. Each closure bar also
+        shows the maximum closure permitted during a wink with the opposite eye.
+
+        Args:
+            sample: Most recently polled facial sample.
+            now_s: Current monotonic time for the freshness check. Pass the poll
+                time while FACE is off. None uses the time reported by the sample.
+
+        Returns:
+            Normalized bar values, per-eye thresholds, gesture, and controller status.
+        """
+        if now_s is None:
+            received = getattr(sample, "received_at", None)
+            age = getattr(sample, "age_s", None)
+            now_s = received + age if _finite(received) and _finite(age) else math.nan
+        values = self._read_sample(sample, now_s) if _finite(now_s) else None
+        valid = values is not None
+        weights = dict(values) if valid else {}
+        opposite_limits = {
+            action: self._opposite_eye_limit(action, continuing=self._action == action)
+            for action in ("turn_left", "turn_right")
+        }
+        bars = {}
+        for name, action in (("EyesClosedL", "turn_left"), ("EyesClosedR", "turn_right")):
+            other_action = "turn_right" if action == "turn_left" else "turn_left"
+            bars[name] = {
+                "value": weights.get(name, 0.0),
+                "activation": self._threshold_for(action),
+                "release": self._release_for(name),
+                "opposite_limit": opposite_limits[other_action],
+            }
+        for name in SQUINT_WEIGHTS:
+            bars[name] = {
+                "value": weights.get(name, 0.0),
+                "activation": self._squint_threshold_for(name),
+                "release": self._release_for(name),
+            }
+        diagnostic = {
+            "valid": valid,
+            "weights": weights,
+            "bars": bars,
+            "gesture": "ambiguous",
+            "blocker": "tracking" if not valid else "none",
+            "progress": self.command.progress,
+            "state": self.command.state,
+            "action": self.command.target,
+            "opposite_limits": opposite_limits,
+            "wink_eye_difference": self.config.wink_eye_difference,
+        }
+        if not valid:
+            return diagnostic
+        current = self._action or self._hold_paused_action
+        wink = self._hold_wink(values, continuing=self._action, resuming=self._hold_paused_action)
+        squint = self._hold_squint(values, established=self.config.control_mode == "hold" and current == "forward")
+        left, right = values["EyesClosedL"], values["EyesClosedR"]
+        neutral = (
+            self._eyes_open_for_squint(values)
+            and self._squint_relaxed(values)
+            and (
+                getattr(sample, "eye_only", False)
+                or all(values[name] <= self.config.release_threshold for name in self._mouth_weights)
+            )
+        )
+        if wink is not None:
+            diagnostic["gesture"] = "left_wink" if wink == "turn_left" else "right_wink"
+        elif squint:
+            diagnostic["gesture"] = "squint"
+        elif left >= self._threshold_for("turn_left") and right >= self._threshold_for("turn_right"):
+            diagnostic["gesture"] = "blink"
+        elif neutral:
+            diagnostic["gesture"] = "neutral"
+        elif not self._squint_relaxed(values) and self._squint_eyes_allowed(values):
+            diagnostic["gesture"] = "partial_squint"
+
+        if not self._neutral_ready:
+            diagnostic["blocker"] = "neutral"
+        elif squint and wink is None and self.config.control_mode == "hold" and not self._squint_armed:
+            diagnostic["blocker"] = "release_lids"
+        elif wink is not None or squint:
+            diagnostic["blocker"] = "confirming" if self.command.state == "confirming" else "none"
+        elif diagnostic["gesture"] == "blink":
+            diagnostic["blocker"] = "eye_closure"
+        elif left > right and left >= self._threshold_for("turn_left"):
+            diagnostic["blocker"] = "right_eye" if right > opposite_limits["turn_left"] else "asymmetry"
+        elif right > left and right >= self._threshold_for("turn_right"):
+            diagnostic["blocker"] = "left_eye" if left > opposite_limits["turn_right"] else "asymmetry"
+        elif max(left, right) > self.config.squint_max_eye_closure:
+            diagnostic["blocker"] = "eye_closure"
+        elif self.config.forward_gesture == "squint" and not self._squint_relaxed(values):
+            if not self._squint_eyes_allowed(values):
+                diagnostic["blocker"] = "asymmetry"
+            elif self.config.control_mode == "hold" and not self._squint_armed:
+                diagnostic["blocker"] = "release_lids"
+            else:
+                left_low = values["LidTightenerL"] < self._squint_threshold_for("LidTightenerL")
+                right_low = values["LidTightenerR"] < self._squint_threshold_for("LidTightenerR")
+                if left_low == right_low:
+                    diagnostic["blocker"] = "squint_strength"
+                else:
+                    diagnostic["blocker"] = "left_squint_strength" if left_low else "right_squint_strength"
+        return diagnostic
 
     def _classify(self, values: dict[str, float]) -> tuple[str | None, bool]:
         """Return one unambiguous gesture or neutral, blocking all partial conflicts."""
         low = self.config.release_threshold
         left_low, right_low = self._release_for("EyesClosedL"), self._release_for("EyesClosedR")
         left, right = values["EyesClosedL"], values["EyesClosedR"]
-        mouth = tuple(values[name] for name in self._mouth_weights)
+        mouth_clear = self._eye_only or all(values[name] <= low for name in self._mouth_weights)
         squint_relaxed = self._squint_relaxed(values)
-        if left <= left_low and right <= right_low and max(mouth) <= low and squint_relaxed:
+        if left <= left_low and right <= right_low and mouth_clear and squint_relaxed:
             return None, True
-        if max(mouth) <= low:
-            if left >= self._threshold_for("turn_left") and right <= self._opposite_eye_limit("turn_left"):
+        if mouth_clear or self.config.forward_gesture == "squint":
+            if (
+                left >= self._threshold_for("turn_left")
+                and right <= self._opposite_eye_limit("turn_left")
+                and left - right >= self.config.wink_eye_difference
+            ):
                 return "turn_left", False
-            if right >= self._threshold_for("turn_right") and left <= self._opposite_eye_limit("turn_right"):
+            if (
+                right >= self._threshold_for("turn_right")
+                and left <= self._opposite_eye_limit("turn_right")
+                and right - left >= self.config.wink_eye_difference
+            ):
                 return "turn_right", False
-        if self._hold_squint(values, established=self._candidate == "forward"):
+        if self._hold_squint(values):
             return "forward", False
-        if not squint_relaxed:
+        if self._eye_only or not squint_relaxed:
             return None, False
         if left <= left_low and right <= right_low:
             for name, action in (("JawDrop", "forward"), ("MouthLeft", "strafe_left"), ("MouthRight", "strafe_right")):
@@ -524,8 +765,9 @@ class FacialLocomotion:
             # Check the opposite eye even in the closing/opening threshold band.
             # A staggered bilateral blink must not become a wink on reopening.
             opposite = "EyesClosedR" if candidate == "turn_left" else "EyesClosedL"
-            conflicts = values[opposite] > self._opposite_eye_limit(candidate) or any(
-                values[name] > self.config.release_threshold for name in self._mouth_weights
+            conflicts = values[opposite] > self._opposite_eye_limit(candidate) or (
+                self.config.forward_gesture != "squint"
+                and any(values[name] > self.config.release_threshold for name in self._mouth_weights)
             )
             if conflicts:
                 self._clear_recognition()
@@ -601,7 +843,6 @@ class FacialLocomotion:
             self.config.forward_gesture == "squint"
             and not self._squint_relaxed(values)
             and self._squint_eyes_allowed(values)
-            and all(values[name] <= self.config.release_threshold for name in self._mouth_weights)
         ):
             return "forward"
         for action, names in (
@@ -612,6 +853,8 @@ class FacialLocomotion:
             ("strafe_left", ("MouthLeft",)),
             ("strafe_right", ("MouthRight",)),
         ):
+            if names[0] not in values:
+                continue
             if action == "forward" and self.config.forward_gesture == "squint":
                 continue
             if action in ("turn_left", "turn_right"):
@@ -619,7 +862,9 @@ class FacialLocomotion:
                 if values[opposite] > self._opposite_eye_limit(action):
                     continue
             relevant = REQUIRED_WEIGHTS[:2] + self._mouth_weights
-            if self.config.forward_gesture == "squint":
+            if action.startswith("turn") and self.config.forward_gesture == "squint":
+                relevant = REQUIRED_WEIGHTS[:2]
+            elif self._squint_can_move:
                 relevant += SQUINT_WEIGHTS
             if any(values[name] > self._release_for(name) for name in names) and all(
                 values[name] <= self._release_for(name) for name in relevant if name not in names
@@ -658,7 +903,11 @@ class FacialLocomotion:
             established = action in (continuing, resuming, self._candidate)
             threshold = self._release_for(closed) if established else self._threshold_for(action)
             closed_enough = values[closed] > threshold if established else values[closed] >= threshold
-            if closed_enough and values[opened] <= self._opposite_eye_limit(action, continuing=continuing == action):
+            if (
+                closed_enough
+                and values[opened] <= self._opposite_eye_limit(action, continuing=continuing == action)
+                and values[closed] - values[opened] >= self.config.wink_eye_difference
+            ):
                 return action
         return None
 
@@ -684,7 +933,7 @@ class FacialLocomotion:
 
     def _hold_mouth(self, values: dict[str, float], *, continuing: str | None = None) -> str | None:
         """Require one mouth command while ignoring eye channels for blink-paused intent."""
-        if not self._squint_relaxed(values):
+        if self._eye_only or not self._squint_relaxed(values):
             return None
         low = self.config.release_threshold
         for action, names in (
@@ -726,8 +975,11 @@ class FacialLocomotion:
         # its release threshold here misreads a weak wink plus cheek motion as a
         # sidestep, even though the wink never reaches its activation threshold.
         eyes_open = self._eyes_clearly_open(values)
-        mouth_neutral = max(values[name] for name in self._mouth_weights) <= low
-        neutral = eyes_open and mouth_neutral and self._squint_relaxed(values)
+        mouth_neutral = not self._eye_only and all(values[name] <= low for name in self._mouth_weights)
+        # Eyes-only arming uses observable eyes. The mouth stays disarmed
+        # until full coverage returns and a new facial neutral interval passes.
+        no_mouth_conflict = self._eye_only or mouth_neutral
+        neutral = self._eyes_open_for_squint(values) and no_mouth_conflict and self._squint_relaxed(values)
         if fresh:
             self._update_blink_latch(values)
             if mouth_neutral:
@@ -754,7 +1006,9 @@ class FacialLocomotion:
         current = self._action or self._hold_paused_action
         still_held = self._expression_still_held(values, current)
         wink = self._hold_wink(values, continuing=self._action, resuming=self._hold_paused_action)
-        squint = self._hold_squint(values, established="forward" in (current, self._candidate))
+        # Only a confirmed hold (including one paused by a blink) can use the
+        # lower release thresholds. A spike must not seed confirmation at rest.
+        squint = self._hold_squint(values, established=current == "forward")
         mouth = self._hold_mouth(values, continuing=current)
         preserve_mouth = still_held and not current.startswith("turn")
         if not eyes_open and not mouth_neutral and not preserve_mouth:
@@ -807,17 +1061,20 @@ class FacialLocomotion:
         resuming = desired is not None and desired == self._hold_paused_action
         if desired is None:
             self._clear_hold_candidate()
-            state = "idle" if eyes_open and mouth_neutral else "confirming"
-            detail = (
-                "Ready for another expression" if eyes_open and mouth_neutral else "Waiting for one clear expression"
-            )
+            ready_for_expression = neutral or (eyes_open and no_mouth_conflict)
+            state = "idle" if ready_for_expression else "confirming"
+            detail = "Ready for another expression" if ready_for_expression else "Waiting for one clear expression"
             if self._blink_blocked:
                 state = "blink_pause"
                 detail = "Open both eyes once after a blink before another wink"
-            elif not eyes_open and self._hold_paused_action is None:
+            elif not eyes_open and not neutral and self._hold_paused_action is None:
                 state = "blink_pause"
-                detail = "Open both eyes before a new mouth command, or make one clear wink"
-            elif eyes_open and not self._mouth_armed:
+                detail = (
+                    "Open both eyes or make one clear wink"
+                    if self._eye_only
+                    else "Open both eyes before a new mouth command, or make one clear wink"
+                )
+            elif eyes_open and not self._eye_only and not self._mouth_armed:
                 detail = "Relax your mouth after eye closure before a new mouth command"
             if self._hold_paused_action is not None:
                 if not eyes_open:
@@ -828,7 +1085,7 @@ class FacialLocomotion:
                 detail,
                 target=self._hold_paused_action,
                 stop_immediately=self._hold_paused_action is not None
-                or (old_action is not None and not (eyes_open and mouth_neutral)),
+                or (old_action is not None and not (eyes_open and no_mouth_conflict)),
             )
         if not fresh:
             return self._publish("confirming", "Waiting for a fresh expression sample", target=desired)
@@ -964,6 +1221,24 @@ class FacialLocomotion:
             stop_immediately=result.stop_immediately,
         )
 
+    def _hold_uses_eyes_only(self, sample: FaceTrackingSample, values: dict[str, float], now_s: float) -> bool:
+        """Restore mouth input only after a neutral interval with fresh full-face samples."""
+        eye_only = getattr(sample, "eye_only", False)
+        if eye_only or not self._eye_only:
+            self._full_neutral_start = None
+            return eye_only
+        if not (
+            self._eyes_clearly_open(values)
+            and self._squint_relaxed(values)
+            and all(values[name] <= self.config.release_threshold for name in self._mouth_weights)
+        ):
+            self._full_neutral_start = None
+            return True
+        if self._full_neutral_start is None or sample.sequence < self._full_neutral_start[1]:
+            self._full_neutral_start = now_s, sample.sequence
+        start, sequence = self._full_neutral_start
+        return sample.sequence == sequence or now_s - start + 1e-12 < self.config.neutral_s
+
     def update(
         self,
         *,
@@ -1008,10 +1283,41 @@ class FacialLocomotion:
         if values is None:
             return self._inhibit("Fresh valid face tracking is required; return to neutral after recovery")
         sequence = sample.sequence
-        if self._last_sequence is not None and sequence < self._last_sequence:
+        eye_only = getattr(sample, "eye_only", False)
+        # Full snapshots and upper-only snapshots have different sequence clocks.
+        # Only the receiver's shared eye counter can prove upper-face continuity
+        # across a coverage change. Older callers retain the conservative handoff.
+        eye_sequence = getattr(sample, "eye_sequence", None)
+        previous_eye_sequence = self._last_eye_sequence
+        if type(eye_sequence) is not int or eye_sequence < 0:
+            eye_sequence = None
+        self._last_eye_sequence = eye_sequence
+        shared_eyes = (
+            self.config.control_mode == "hold" and self.config.forward_gesture == "squint" and eye_sequence is not None
+        )
+        if shared_eyes:
+            if previous_eye_sequence is not None and eye_sequence < previous_eye_sequence:
+                self._last_sequence = None
+                return self._inhibit("Eye stream sequence restarted; return to neutral")
+            eye_only = self._hold_uses_eyes_only(sample, values, now_s)
+            if eye_only:
+                sequence = eye_sequence
+        fresh = sequence != self._last_sequence
+        if eye_only != self._eye_only:
+            self._eye_only = eye_only
+            if self._last_sequence is not None:
+                mouth_in_progress = any(
+                    action in ("strafe_left", "strafe_right", "back")
+                    for action in (self._action, self._candidate, self._hold_paused_action)
+                )
+                if not shared_eyes or previous_eye_sequence is None or mouth_in_progress:
+                    self._last_sequence = sequence
+                    return self._inhibit("Face tracking coverage changed; return to neutral")
+                self._mouth_armed = False
+                fresh = eye_sequence != previous_eye_sequence
+        elif self._last_sequence is not None and sequence < self._last_sequence:
             self._last_sequence = sequence
             return self._inhibit("Face stream sequence restarted; return to neutral")
-        fresh = sequence != self._last_sequence
         self._last_sequence = sequence
         arguments = dict(
             now_s=now_s,

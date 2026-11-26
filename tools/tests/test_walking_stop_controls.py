@@ -103,6 +103,27 @@ class TestWalkingStopControls(unittest.TestCase):
         self.assertAlmostEqual(status["filtered_yaw_rate"], 0.2)
         self.assertLess(len(self.regulator._samples), 8)
 
+    def test_return_at_drift_boundary_targets_guard_stance(self):
+        # Repeat the measured 12 cm separation between early and guarded stances.
+        # The isolated trace tests corrective commands, without moving a robot.
+        for tick in range(1, 426):
+            elapsed = tick * 0.01
+            if elapsed <= 1.0:
+                x = 0.12
+            elif elapsed <= 1.5:
+                x = 0.12 * (1.5 - elapsed) / 0.5
+            elif elapsed <= 2.5:
+                x = 0.36 * (elapsed - 1.5)
+            else:
+                x = 0.36 - 0.12 * (elapsed - 2.5)
+            guarded = (0.0, 0.0, 0.0) if elapsed >= 1.5 else None
+            actor = self.tick(dt=0.01, support_pose=(x, 0.0, 0.0), guard_anchor=guarded)
+        self.assertAlmostEqual(x, 0.15)
+        self.assertEqual(self.regulator.status["support_anchor"], guarded)
+        self.assertAlmostEqual(self.regulator.status["filtered_world_velocity"][0], -0.12)
+        self.assertLess(actor[0], 0.0)
+        self.assertEqual(self.regulator.status["requested"], (0.0, 0.0, 0.0))
+
     def test_correction_rotates_world_support_error_into_body_axes(self):
         for yaw, expected in ((0, (-0.2, 0)), (math.pi / 2, (0, 0.2)), (-math.pi / 2, (0, -0.2)), (math.pi, (0.2, 0))):
             with self.subTest(yaw=yaw):
@@ -132,6 +153,16 @@ class TestWalkingStopControls(unittest.TestCase):
         self.assertLess(result[2], 0.0)
         self.assertGreater(result[2], -0.3)
 
+    def test_guard_heading_across_wrap_and_reference_release_on_new_intent(self):
+        self.prime()
+        guard = (0.0, 0.0, math.radians(-173))
+        actor = self.hold((0.0, 0.0, math.radians(177)), guard_anchor=guard)
+        self.assertAlmostEqual(self.regulator.status["heading_error_rad"], math.radians(10))
+        self.assertGreater(actor[2], 0.0)
+        self.assertLessEqual(actor[2], self.regulator.max_yaw_speed)
+        self.tick(operator_command=(0.4, 0, 0), guard_anchor=guard)
+        self.assertIsNone(self.regulator.status["support_anchor"])
+
     def test_slow_small_support_changes_stay_inside_continuous_deadbands(self):
         self.prime()
         for index in range(1, 21):
@@ -152,6 +183,7 @@ class TestWalkingStopControls(unittest.TestCase):
             {"support_pose": None},
             {"support_pose": (0, 0)},
             {"support_pose": (0, 0, math.inf)},
+            {"guard_anchor": (0, math.nan, 0)},
             {"yaw": True},
             {"ready": 1},
         )

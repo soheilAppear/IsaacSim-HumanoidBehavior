@@ -87,6 +87,28 @@ For implementation details, coordinate frames, lifecycle behavior, and test cove
 
 ## Screenshots and videos
 
+### Recording gaze and facial locomotion
+
+A short showcase can demonstrate the intended use while keeping the active input
+visible to the viewer. Use the facial launcher's `--move` mode for physical walking.
+The following clips exercise complementary parts of the same scene.
+
+| Clip | Action to capture | Feedback to keep visible |
+| --- | --- | --- |
+| Gaze locomotion | With FACE OFF, look at Forward, look away to stop, then select a turn | Direction buttons and movement status |
+| Facial locomotion | With FACE ON, use a gentle squint, each wink, and relaxation | Eye bars, recognized expression, and movement status |
+| Box handling during locomotion | Pick up a box with optical hands, move and turn while holding it, then place it | Robot hands, box, and active control mode |
+
+An uninterrupted pickup-to-placement attempt shows simultaneous manipulation and
+locomotion. A brief view of the calibration prompts can explain personalized eye
+thresholds. Caption the active input mode and playback speed, and identify cuts
+when editing a reel. Keep the original capture for timing comparisons.
+
+When publishing, identify the recorded code revision and any local modifications,
+the headset and runtime, and the selected grasp mode. Describe the observed trial
+and its outcome. The feature and validation sections record the implementation
+and the broader checks still pending.
+
 ### 20 September — webcam and robot demonstration
 
 The [current README gallery](README.md#20-september--robot-and-operator-views) uses
@@ -792,13 +814,112 @@ recognition. The status should show usable tracking before expressions can selec
 movement. In preview, expressions report commands while the robot's base stays
 anchored. Hands and arms remain usable.
 
-Forward now uses a **two-eye squint** with fixed defaults. Hold a deliberate squint
+**EYES ONLY. LIPS OFF** means Steam Link is delivering usable eye signals
+while mouth signals are unavailable. With the default squint mapping, both winks
+and squint Forward remain usable. Sidesteps and pucker Back resume after valid
+mouth tracking returns and you relax for 0.25 seconds. The five calibration
+prompts measure eyes. Test lip movements separately in preview.
+
+Forward uses a **two-eye squint** with starter thresholds or a saved local eye
+profile. Hold a deliberate squint
 for **0.50 seconds** and watch the Forward confirmation and running status. Relax
 the squint to stop. This profile can be started directly with the commands above.
 The squint thresholds are initial values whose comfort and recognition need a
 wearer check in preview. To use the previous jaw-opening Forward mapping, set
 `$env:G1_FACE_FORWARD_GESTURE='jaw'` before launching. Set it to `squint` for the new
 default mapping.
+
+The eye panel in the headset shows four bars for **left closure**, **right closure**,
+**left squint**, and **right squint**. Read each value as normalized tracker signal
+strength on a **0–1** scale. Gold markers indicate activation and blue markers
+indicate release. A red marker on a closure bar shows the allowed closure of that
+eye during a wink of the other eye. The panel reports the current wink, blink,
+squint, or neutral observation and the gate currently blocking recognition.
+**DEFAULT** or **CALIBRATED** identifies the active threshold source. The bars
+remain available while facial movement is off.
+The panel and left-side calibration button sit **1.8 m** forward of the camera.
+The button sits beside the readout in the vertical gap between Forward and Back.
+Looking at the eye bars or central prompts cannot select it.
+Set `$env:G1_FACE_EYE_HUD_DISTANCE_M='1.8'` before launch to choose a depth from
+**0.35–2.0 m**. Physical width and height stay fixed, so moving the panel farther
+away makes it smaller in the view.
+Gaze movement buttons and FACE keep their separate `G1_GAZE_HUD_DISTANCE_M` setting.
+
+Switch FACE off to make the left-side **CALIBRATE** button available. Look
+away and then at the button for **0.7 seconds**. During FACE ON, the eye
+panel stays visible and the calibration button is hidden. Selecting the button
+in FACE OFF starts the **47-second** guided sequence. Each capture has
+a **5-second preparation countdown**, followed by **4 seconds** of measurement,
+with **6 seconds** for ordinary blinks. Follow the prompts in order.
+
+1. Relax both eyes.
+2. Blink normally several times when prompted.
+3. Hold a left wink.
+4. Hold a right wink.
+5. Hold the smallest comfortable bilateral squint you want to use, keeping the eyes partly open.
+
+Every run includes all five steps and measures a fresh relaxed-eye baseline,
+including when a saved profile is loaded. Use a comfortable level of effort
+throughout the squint capture. After the wearer explicitly agrees to a fresh
+collection, a desktop operator can also start it with
+`python tools/kit_exec.py "EX.start_facial_eye_calibration()"` from the repository root.
+Calibration uses the four eye channels and upper-face confidence. Missing or stale
+mouth channels alone can therefore coexist with a valid eye-calibration sample.
+Facial movement requires the complete valid face stream.
+
+Each preparation and measurement phase has an automatic spoken cue, followed by
+completion, cancellation, or failure feedback. Audio uses the existing offline
+Windows speech backend through **Speakers (Steam Streaming Speakers)**. Set
+`G1_FACE_CALIBRATION_AUDIO_DEVICE` to another exact output name or ID if needed.
+The speech worker keeps simulator updates responsive and replaces queued stale
+cues. A short utterance already playing can finish after cancellation.
+**CHECK HEADSET AUDIO** reports an output failure during calibration. The visual
+sequence continues, so follow the displayed prompts if audio becomes unavailable.
+
+Calibration clears locomotion requests throughout the sequence while hand and arm
+tracking continues. To cancel in the headset, look away from the calibration
+button for **0.3 seconds**, then fixate on **CANCEL** for **1.5 seconds**. Losing
+valid gaze during that fixation restarts the cancel timer. Completion, cancellation, or a
+tracking interruption leaves **FACE OFF**, requiring deliberate re-enabling before
+facial locomotion resumes.
+Simulation pause/stop, Reset, recentering, control faults, headset loss, and a
+deliberate CANCEL selection have specific panel and spoken explanations. The last
+cancellation retains its reason, phase, elapsed time, and aggregates from completed
+phases for diagnosis. Raw capture rows are discarded.
+
+A successful full fit learns each eye's closure and squint activation/release thresholds,
+the opposite-eye limits for winks, and permitted squint closure/asymmetry. It checks
+neutral and deliberate signal separation. For squint, the gap between the relaxed
+95th percentile and the held squint's 20th percentile must be at least **0.06**.
+Activation adds the larger of **15%** of that gap or **0.04** to the relaxed value,
+with an absolute activation floor of **0.05**. Release adds the larger of **6%** of
+the gap or **0.015**, subject to the controller's release limit. Wink fitting uses
+**60% / 25%** fractions. Prior saved profiles with valid aggregate
+measurements are refitted on load and saved atomically. Profiles whose summaries
+cannot support that adjustment retain their validated thresholds.
+Successful thresholds and aggregate quantiles/counts are saved locally to
+`output/eye_calibration_profile.json`. `G1_FACE_CALIBRATION_FILE` selects that file.
+The launcher loads the saved profile on subsequent starts and uses its eye values
+in place of the corresponding starter settings. Current-session capture
+rows are discarded when the sequence ends. Overlapping gesture ranges or insufficient
+fresh tracking produce a failure message and preserve the previous valid profile.
+The panel and spoken failure cue identify the gesture whose fit failed, including
+an earlier wink phase rejected after the final squint capture. The last failure's
+aggregate statistics remain in memory through retries and cancellation for diagnosis.
+Captured rows are discarded.
+When both median lid-tightener values in a completed neutral phase reach their
+respective activation markers, relaxed eyes can trigger Forward. If even the
+5th percentile for each eye stays above its respective release marker, relaxing
+may keep the robot moving. Either result disables squint Forward. The panel shows
+**CALIBRATE FWD**. Enable FACE to use wink turns and, when the lower face is tracked,
+lip sidesteps and pucker Back. A new full calibration restores squint Forward. An existing
+profile file retains its thresholds together with
+`requires_recalibration=true`, so restarting preserves the requirement. A new
+successful full fit clears it. Partial measurements support this validity check,
+and new movement thresholds require a completed fit.
+Read the displayed blocker, adjust headset fit if needed, look away, and select
+the calibration button again to retry. The reported carrying and right-turn failures still
+need wearer calibration to establish their actual causes.
 
 After checking the mappings in preview, exit Isaac and relaunch with:
 
@@ -838,6 +959,9 @@ invalid/stale tracking still require a neutral face with both eyes open for
 instantaneous halt.
 
 A deliberate unilateral wink takes priority over squint and accompanying mouth movement.
+After wink resolution, a clear bilateral squint takes priority over mouth movement.
+This removes the earlier gate that cancelled squint Forward when incidental lip
+tension crossed the mouth-release threshold while holding a box.
 The remaining mouth movement cannot become a sidestep or other mouth command after
 the wink until the mouth returns to neutral. Closing both eyes requests zero movement.
 Afterward, clearly holding only one eye closed can select its turn after **0.5 seconds**
@@ -878,12 +1002,19 @@ the mouth relaxes; reopening the eyes while keeping the mouth displaced does not
 select a sidestep. This catches weak winks whose mouth motion is stronger than their
 eye signal. It does not turn a weak wink into a recognized turn. An already active
 mouth command retains the blink pause/resume behavior described above. The strict
-clear-eye threshold also applies to initial hold-mode arming and blink recovery.
+clear-eye threshold also applies to blink recovery. With a saved eye calibration,
+the controller can arm with relaxed lids at slightly unequal closure readings.
+Each eye must be within its wink release range, the higher reading must be within
+the squint closure limit, and their difference can be at most half the fitted
+wink difference. The same tolerance applies while confirming a squint.
 
-Two-eye squint starts when both `LidTightenerL` and `LidTightenerR` reach **0.55**
-and remain deliberate for **0.50 seconds** across fresh samples. A confirmed hold
-continues while both remain above **0.30**. Each eye-closure weight must be at most
-**0.55**, and the difference between left/right closure must be at most **0.20**.
+With the starter profile, two-eye squint starts when both `LidTightenerL` and
+`LidTightenerR` stay at or above **0.30** for **0.50 seconds** across fresh
+samples. If either falls below its activation marker before confirmation, the
+timer starts over. A confirmed hold
+continues while both remain above **0.15**. Each eye-closure weight must be at most
+**0.55**. When either eye leaves its clearly open range, the difference between
+left and right closure must also be at most **0.20** with the starter settings.
 These limits distinguish a bilateral squint from full closure and strongly uneven
 eye closure. The confirmation interval filters brief squints during ordinary blinks.
 Releasing either lid-tightener signal stops and cancels the held request. A bilateral
@@ -893,11 +1024,13 @@ Forward command for **0.50 seconds** before resuming. A wink takes priority over
 simultaneous lid tightening. After the wink, relax both eyelids before a fresh
 squint can select Forward, clearing the tightening that accompanied the turn.
 Fresh tracking and the
-normal initial neutral interval are required. These fixed starting values need a
-wearer check. Steam Link provides both lid-tightener channels in its face-weight
+normal initial neutral interval are required. A saved eye profile supplies separate
+left/right thresholds learned by the guided sequence. Steam Link provides both
+lid-tightener channels in its face-weight
 messages. [Steam Link expression protocol](https://github.com/danwillm/VRCFT-SteamLink#about-osc-data-from-steamlink).
 
-The launcher uses individual activation thresholds of **0.45 for the left wink,
+Before loading a saved eye profile, the launcher uses individual activation
+thresholds of **0.45 for the left wink,
 0.30 for the right wink, 0.40 for puckering, 0.45 for left lips, and 0.55 for right
 lips**. The optional `jaw` Forward mapping uses **0.45 for jaw opening**. The
 general release threshold is **0.35**; the right eye has its own **0.20** release.
@@ -917,8 +1050,9 @@ ambiguous partial closure of both eyes still cannot select one. Genuine eye reop
 invalid tracking and loss of the unilateral wink still stop the turn.
 Resuming a retained right wink after a conflicting signal again requires the left
 eye clearly open and the calibrated **0.50-second** confirmation.
-This continuation limit is bounded by the configured right-eye release threshold;
-it remains below the right-wink activation threshold.
+With a saved profile, opposite-eye start limits are learned independently. Their
+continuation limit adds at most **0.05**, bounded below the opposite eye's activation
+threshold. The fitted closure-difference requirement also keeps the wink unilateral.
 
 The in-headset status identifies what recognition needs:
 
@@ -995,10 +1129,13 @@ exposes the heading target, measured error and requested correction;
 | Environment setting | Default | Meaning |
 |---|---:|---|
 | `G1_FACE_OSC_PORT` | `9015` | Local Steam Link face-data destination |
+| `G1_FACE_CALIBRATION_FILE` | `output/eye_calibration_profile.json` in the launcher | Local eye thresholds and aggregate calibration statistics; successful fits persist here and load on later starts |
+| `G1_FACE_CALIBRATION_AUDIO_DEVICE` | `Speakers (Steam Streaming Speakers)` | Exact Windows speech output name or token ID for automatic calibration cues |
+| `G1_FACE_EYE_HUD_DISTANCE_M` | `1.8` | Eye diagnostics and calibration-button depth in meters, finite range 0.35–2.0; fixed physical dimensions make greater depth appear smaller |
 | `G1_FACE_MODE` | `hold` | Move while the expression remains deliberate |
 | `G1_FACE_FORWARD_GESTURE` | `squint` in the launcher | Both-eye squint selects Forward; `jaw` selects the previous mouth-opening mapping |
-| `G1_FACE_SQUINT_THRESHOLD` | `0.55` | Minimum weight on both lid tighteners to start Forward |
-| `G1_FACE_SQUINT_RELEASE_THRESHOLD` | `0.30` | Relaxing either lid tightener to this value stops Forward |
+| `G1_FACE_SQUINT_THRESHOLD` | `0.30` | Starter weight on both lid tighteners to start Forward before a saved eye profile applies |
+| `G1_FACE_SQUINT_RELEASE_THRESHOLD` | `0.15` | Starter release weight before a saved eye profile applies |
 | `G1_FACE_SQUINT_CONFIRM_S` | `0.50` | Sustained bilateral-squint confirmation in seconds |
 | `G1_FACE_SQUINT_MAX_EYE_CLOSURE` | `0.55` | Maximum closure on each eye during a squint command |
 | `G1_FACE_SQUINT_MAX_EYE_DIFFERENCE` | `0.20` | Maximum difference between left/right eye closure during a squint command |
@@ -1032,13 +1169,15 @@ not a verified trained-policy envelope. The launcher defaults to preview even
 if an earlier terminal session set a movement environment variable. Only its first
 `--move` argument enables physical motion.
 
-Expression thresholds may need individual tuning. The launcher supplies the starter
-values above. When constructing the controller directly, an expression threshold
+The guided sequence supplies independent eye thresholds from the wearer's samples.
+The launcher supplies the starter values above before a saved profile is loaded.
+When constructing the controller directly, an expression threshold
 of `None` falls back to `G1_FACE_ACTIVATION_THRESHOLD`. Do not put the literal string
-`None` in an environment variable. Set a numeric value from **0.40 to 1.0**, above
-the release threshold.
-The separate right-wink activation accepts **0.25 to 1.0** and must exceed its own
-release threshold; right release accepts **0 to 0.50**. Right-wink confirmation accepts
+`None` in an environment variable. Mouth activation values accept **0.40 to 1.0**,
+above their release threshold. Eye-closure and squint activation values accept
+**0.05 to 1.0**, above each eye's own release threshold.
+The separate right-wink activation must exceed its own release threshold.
+Right release accepts **0 to 0.50**. Right-wink confirmation accepts
 **0.08 to 1.0 seconds**. Right-mouth activation accepts **0.40 to 1.0**, above the
 shared release threshold. These overrides avoid lowering the other side's threshold.
 `G1_FACE_EYE_OPEN_THRESHOLD` is a separate clear-eye limit with an allowed range of
@@ -1078,7 +1217,74 @@ motion and a box-handling attempt during short movements. Software tests and
 simulated inputs do not establish the wearer's tracking quality, comfort, or successful
 pickup/carry/place performance. Live facial tracking acceptance remains pending.
 
-**15 November 2026 — squint Forward validation.** The complete offline suite passed
+**18 November 2026 relaxed-eye and calibration-stream correction.** The saved
+report `output/eye_calibration_tracking_failure_existing.json` records lost fresh
+tracking during the blink phase at **18.672 seconds**. Its completed neutral phase
+contains **71 qualifying samples**, with median lid-tightener values of about
+**0.1117 left / 0.094 right**. Both exceeded the old profile's activation thresholds
+of **0.05000 / 0.05054**, allowing relaxed eyes to meet the squint threshold.
+XR was observed disabled later. These observations establish the threshold
+mismatch and reported interruption. The cause of the headset tracking loss still
+needs live verification.
+
+The integration now latches a recalibration requirement from a qualifying neutral
+capture and persists it with the old threshold file. It clears after a successful
+new full fit. Calibration accepts fresh eye channels with upper-face confidence
+independently of mouth-channel validity. That revision required full-face
+validity for all movement. Cancellation feedback identifies the actual event and retains its phase
+and elapsed time. Baseline and eye-stream validation passed 1,373 offline tests in 38.250 seconds. In that revision the scene showed RECALIBRATE/CALIBRATE EYES with FACE OFF after detecting the saved neutral mismatch. The interrupted capture did not produce replacement thresholds.
+
+**Earlier 18 November 2026 calibration correction.** Every run included neutral,
+blinks, left wink, right wink, and gentle squint over approximately 47 seconds.
+A saved profile is kept as a fallback; its old eye-open limit does not constrain
+new baseline measurements. Adding five ordinary blink observations to 80 otherwise
+valid synthetic observations reproduced false neutral, wink, and squint rejections.
+The fitter now excludes a bounded set of bilateral blink outliers when fitting
+held phases, and preserves aggregate diagnostics plus the last failed outcome
+across retries and cancellation.
+
+That earlier saved wearer profile contained squint activation **0.05000 left /
+0.05054 right** and release **0.01502 / 0.02554**. Its held-squint 20th percentiles
+were **0.23363 / 0.23149**. The later completed neutral capture contradicted those
+activation values. This earlier revision passed **1,353 offline tests in 39.621
+seconds**, followed by **59 focused tests** for calibration feedback. Both wink
+steps and fresh neutral fitting were verified with simulated input.
+
+**Historical 16 November 2026 eye diagnostics and guided calibration.** The complete offline
+suite passed **1,332 tests in 30.090 seconds**, covering independent eye fitting,
+blink rejection, incomplete/stale calibration data, atomic profile persistence,
+body-input inhibition with hand control available, and live diagnostic rendering
+attributes. Native physics validation passed all six directions at speed scale 3
+over **55.28 simulated seconds**. Squint Forward remained active with simultaneous
+mouth-side and lip-pucker signals. Arm and finger updaters each ran **11,120 times**.
+The local native report is
+`output/eye_diagnostics_native/face-move-20261116T061556Z-44e4e47d.json`.
+
+The latest panel check verified its 1.8 m camera-forward depth and fixed 0.70 m
+width in the running scene, with calibration-button hits from both eye offsets.
+The five eye-only calibration phases total 47 seconds and are loaded for explicit
+start. Movement controls retain their 0.45 m depth. Regression checks cover
+world-distance occlusion and saved profiles containing older aggregate summaries.
+The revised left-side CALIBRATE/CANCEL geometry was checked in both-eye hit tests
+and a native rendered view at `output/left_calibration_panel.png`. The operator
+confirmed hearing the Steam Streaming Speakers audio check. An earlier wearer
+attempt ended with overlapping left-squint/neutral ranges. After the starter
+thresholds were lowered to 0.30/0.15 and gentler fitting was installed, a local
+five-stage profile was saved on **16 November 2026 at 02:30 EST**. Its summary
+records **47.016 seconds** and squint activation/release values of approximately
+**0.206/0.088 left** and **0.223/0.096 right**, using the **35%/15%** fit fractions.
+This confirms a completed fit and local persistence. Recognition repeatability
+and successful loaded manipulation still require the live task checks.
+
+Six historical native rendered views under `output/eye_panel_render/` were visually
+reviewed with synthetic signals and paused physics. They cover neutral bars, a blocked
+right wink, accepted bilateral squint, preparation and box-holding prompts, and
+calibration completion. These captures preceded the 1.8 m fixed-size panel and
+five-stage calibration revision. The GUI scene was restored with XR enabled and FACE OFF.
+Those rendered checks used synthetic inputs. Comfort, recognition repeatability,
+and successful pickup/carry/place while squinting still need live task checks.
+
+**15 November 2026 — historical starter-threshold squint validation.** The complete offline suite passed
 **1,265 tests in 16.717 seconds**, including the required lid-tightener transport
 fields, ordinary-blink rejection, wink priority, release/recovery, preview and step
 behavior, and the `HOLD SQUINT` headset label. The native physical replay passed all
@@ -1125,8 +1331,8 @@ median in that trace. This does not establish reliable right-wink operation.
 The receiver's bounded budget is now **128 datagrams per poll**, allowing short
 bursts inside the existing **250 ms** callback window to drain without necessarily
 being rejected at the old 64-packet limit. Longer interruptions still discard queued
-data, and fresh complete fields plus both confidence checks remain required before
-movement can rearm. A full budget or sustained backlog still rejects input. The
+data. Full-face movement requires fresh complete fields and both confidence
+checks to rearm. A full budget or sustained backlog still rejects input. The
 recording did not retain the exact queue size, so this change does not prove that
 its particular interruption is fixed. After **NO FACE DATA**, relax with both eyes
 open to rearm, then repeat the intended expression.
