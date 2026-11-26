@@ -27,13 +27,36 @@ operating the project does not require building the whole simulator.
 [Performance](docs/humanoid-control.md#performance-and-cpu-physics) ·
 [Learning pipeline](learning/README.md) ·
 [Optional EEG development](#eeg-teleoperation-development) ·
-[Facial locomotion](#facial-expression-locomotion)
+[Facial locomotion](#facial-expression-locomotion) ·
+[Warehouse delivery challenge](#warehouse-delivery-challenge)
 
 [![G1 carton lift beside the operator's webcam view](docs/readme/g1-carton-lift-webcam.png)](docs/readme/g1-quest-webcam-highlights.mp4?raw=true)
 
 **[Watch the 43.5-second demonstration](docs/readme/g1-quest-webcam-highlights.mp4?raw=true)**
 — selected moments from **20 September 2026**, with the robot view and operator webcam
 side by side. Silent, **1× wall-clock speed**; cuts separate the four demonstrations.
+
+## Warehouse delivery challenge
+
+Pick up one marked carton with both hands, carry it to the left rack, and set it down inside the cyan bay. The same route works as a repeatable shelf-replenishment task for gaze, face, or joystick locomotion. Timing starts when the carton lifts clear of the pickup shelf.
+
+![Spectator view of a scripted delivery showing the G1 and the marked route around the workbench](docs/readme/warehouse-delivery.png)
+
+From PowerShell in the repository root, start the walking scene:
+
+```powershell
+.\tools\launch_warehouse_delivery.bat --move
+```
+
+Connect the Quest Pro with Steam Link. In Isaac, open **Window → Examples → Robotics Examples → Policy → Humanoid**, select **LOAD**, and press **Play**. If needed, start **Virtual Reality Experience** from **Window → Rendering → XR**. Use the gaze buttons or enable **FACE** as usual. If the G1 shelf scene is already playing, `python tools/warehouse_delivery.py start` adds the same challenge immediately.
+
+1. On the center rack's upper deck, lift the carton above the amber **LIFT BOX** sign at least **5 cm**.
+2. Back away from the pickup shelf and follow the **cyan floor arrows** around the workbench to **DELIVER HERE** on the left rack. If you keep facing the shelves, the marked route runs **2.85 m backward**, **3.67 m left**, then **4.99 m forward**. Approach the upper deck from the open front and keep the carton inside the cyan corners.
+3. Set the carton down upright and release both hands. After it stays still for **0.6 simulated seconds**, the receiving sign shows your time and the pickup sign shows your best.
+
+Use the Humanoid example's **Reset** for another attempt. It returns the props to their starting positions and keeps the best time for this scene. `python tools/warehouse_delivery.py status` prints the phase, completed deliveries, best time, and the last placement's distance from the center of the bay in centimeters. `python tools/warehouse_delivery.py off` removes the signs and ends the scoring session.
+
+The scorer reads the designated carton's physics pose and grip evidence from the existing hand controls. In two scripted Isaac trials, the test supplied carry velocity and grip evidence, released the carton under gravity, and scored each settled placement once. The trials took **10.11** and **12.07 simulated seconds**. Reset retained the faster time. A separate PhysX check found **81 cm** of body clearance along the marked route in the starting layout. A full hand-tracked delivery through that aisle still needs a wearer trial. [Scored placement](docs/readme/warehouse-delivery-result.png) · [Native validation script](tools/validate_warehouse_delivery.py)
 
 ## Current behavior
 

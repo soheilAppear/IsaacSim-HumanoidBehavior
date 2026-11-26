@@ -729,6 +729,7 @@ class HumanoidExample(BaseSample):
         }
         self._arm_rig_target_ops = {}
         self._sample_box_root_path = "/World/G1_SampleBoxes"
+        self._delivery_challenge = None
         self._sample_box_count = 10  # configured historical assisted-scene count
         self._spawned_sample_box_paths = []  # actual roots in the current fixture
         self._sample_box_seed = 12
@@ -1802,10 +1803,24 @@ class HumanoidExample(BaseSample):
             self._physics_callback_id = SimulationManager.register_callback(
                 self.on_physics_step, IsaacEvents.POST_PHYSICS_STEP
             )
+        if os.environ.get("G1_DELIVERY_CHALLENGE") == "1":
+            try:
+                from .warehouse_delivery import enable_delivery
+
+                enable_delivery(self)
+            except Exception as error:
+                carb.log_warn(f"Warehouse delivery could not start: {error}")
+
+    def delivery_challenge_status(self) -> dict:
+        """Return the optional delivery round without polling new sensor data."""
+        delivery = getattr(self, "_delivery_challenge", None)
+        return delivery.status() if delivery is not None else {"enabled": False, "available": False, "phase": "off"}
 
     async def setup_pre_reset(self):
         """Release constraints and clear episode faults before physics is rebuilt."""
         self._timeline_stopped = True
+        if getattr(self, "_delivery_challenge", None) is not None:
+            self._delivery_challenge.reset()
         # Remove live constraints before physics destroys their body handles.
         self._reset_teleoperation_state()
         # Explicit Reset starts a new attempt. A repeated failure must be logged
@@ -1832,6 +1847,8 @@ class HumanoidExample(BaseSample):
         This also runs after stage replacement, so cleanup helpers must tolerate
         invalid native handles and an already closed recording session.
         """
+        if getattr(self, "_delivery_challenge", None) is not None:
+            self._delivery_challenge.close()
         if self._facial_input is not None:
             self._facial_input.close()
         self._restore_controller_xr_tools()
@@ -8730,6 +8747,8 @@ class HumanoidExample(BaseSample):
         Clear can also invoke equivalent cleanup. Subscription removal, session
         finalization, and setting restoration therefore tolerate repeated calls.
         """
+        if getattr(self, "_delivery_challenge", None) is not None:
+            self._delivery_challenge.close()
         if self._facial_input is not None:
             self._facial_input.close()
         self._restore_controller_xr_tools()
