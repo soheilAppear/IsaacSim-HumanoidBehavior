@@ -15,6 +15,64 @@ To check timing independently of the prompts, run the [split-packet audit](split
 For gaze availability during free hands and after pickup, use the separate
 [delivery observer](carry-eye-study.md). It supplies no gesture labels or prompts.
 
+## One offline report
+
+Run the following from the repository root in standard Python 3.10 or later.
+Omit `--output-dir` for a console summary alone. The destination must be a
+new folder. The command checks all inputs in memory before creating reports.
+
+```powershell
+python -B tools/check_eye_pipeline.py --output-dir output/eye-checks
+```
+
+Open `output/eye-checks/index.html`. If you move the report, keep its files
+together so the relative links still work. The index separates three questions.
+
+| Page | What a passing check means |
+| --- | --- |
+| [Eye and mouth timing](split-timing.md) | All 768 input schedules produced the expected confirmation, action timing, direction and zero preview velocity. |
+| [Calibration and holds](hold-audit.md) | All 96 acceptance or rejection decisions agreed with an ordinary preview on the same inputs. A correctly rejected capture counts as agreement. |
+| [Gaze during tightening](carry-eye-study.md) | All four matched pairs had the programmed hand label, sample counts, gaze losses and Forward response, without a competing action. |
+
+The checks are deliberately separate. Combining the numerators would let
+the much larger timing grid obscure a failed hand condition. A failed check
+returns exit code 1 and keeps the detailed report for investigation. An invalid
+file, an existing folder or an output error returns 2. A successful check
+returns 0. No local profile search, socket, browser launch or Isaac startup
+is part of this command.
+
+### Include existing simulator results
+
+You can add any of these optional inputs. Replace the example filenames with
+the JSON files from the respective validators. The command never picks the
+newest file automatically. A guided exercise may intentionally contain a
+miss, so these native observations stay outside the three software scores.
+
+```powershell
+python -B tools/check_eye_pipeline.py --output-dir output/eye-checks-with-sim `
+    --study-validation output/guided/face-preview-example.json `
+    --split-validation output/split/face-preview-example.json `
+    --carry-validation output/carry/delivery.json
+```
+
+The guided page keeps the original ten prompts separate from repeat trials.
+The [native timing page](split-timing.md#check-in-isaac-sim) checks the six
+planned eye intervals and the measured movement of the anchored base.
+The [two delivery pages](carry-eye-study.md#reproduce-the-two-simulated-deliveries)
+retain the opposite gaze loss assignments. No raw archive or workstation
+path is copied into the report.
+
+Read the [scripted expectations](../tools/check_eye_pipeline.py#L22-L39),
+[page assembly](../tools/check_eye_pipeline.py#L42-L114) and
+[command handling](../tools/check_eye_pipeline.py#L117-L143) in order.
+The [regression tests](../tools/tests/test_gesture_pipeline_controls.py) perturb
+the missing-ray count and Forward result independently, guard against socket
+use and confirm that existing directories survive an invalid request.
+The [native renderer](../tools/gesture_lab/native_split_report.py) selects
+only the verified timing, motion and decision fields. Its [tests](../tools/tests/test_gesture_native_split_report_controls.py)
+reject a missing command, mislabeled controls, inconsistent counts or a root movement
+above the native tolerance.
+
 ## Try it
 
 | Goal | Command from the repository root |

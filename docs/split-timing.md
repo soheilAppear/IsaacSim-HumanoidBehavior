@@ -112,6 +112,11 @@ The maximum observed delay was 20 ms. The extra 12 polls were six eye
 updates preceding the full face and six cached polls. The validator then
 reset the controller and ran the ordinary direction checks.
 
+To review a completed run alongside the offline audit, supply this JSON to
+[the combined report](gesture-study.md#include-existing-simulator-results)
+with `--split-validation`. The reader checks the six timings and the four
+motion maxima before presenting the results.
+
 ## Read the same measurements in a headset session
 
 Run the [guided stationary exercise](gesture-study.md#in-the-headset). The

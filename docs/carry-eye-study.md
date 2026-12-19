@@ -47,8 +47,8 @@ input. Its purpose is to check whether the measurement can recover a known patte
    The reader requests only `EX.delivery_challenge_status().get('carry_eyes')` once.
    The [ordinary headset study](gesture-study.md) remains the better place to practice
    specified gestures and compare them with their intended labels.
-4. The anchored base starts away from the pickup shelf. A comparison with two loaded
-   palms generally requires a separate simulated walking session. Only after checking
+4. The anchored base starts away from the pickup shelf. A comparison with both hands
+   supporting the carton generally requires a separate simulated walking session. Only after checking
    the controls in preview, relaunch with `.\tools\launch_carry_check.bat --move`.
    This enables movement commands in the simulation. One squint can move G1.
    Repeat the free-hand observations **in that same walking session** before pickup.
@@ -74,8 +74,10 @@ motion mode starts a fresh comparison on the next eligible input.
 - **Free** requires the pickup phase, usable hand evidence and empty contact lists
   for both hands. Contact with a different object also excludes this reference.
 - **Supported** requires the carry phase and the physical grasp monitor reporting
-  two-palm support on the designated task carton. A scripted joint or a single
-  hand around the box is insufficient.
+  opposing contacts from both hands on the designated task carton. Palms or
+  fingers can qualify. A [two-index-finger test](../tools/tests/test_gesture_carry_integration_controls.py#L227-L241)
+  checks this distinction. A scripted joint or a single hand around the box
+  is insufficient.
 - The neutral reference needs at least 500 ms of fresh, idle, armed FACE readings
   classified as neutral. The observer retains the closest sample spanning that
   boundary. A continuous rise through partial squint may last up to 250 ms.

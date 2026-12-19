@@ -50,6 +50,8 @@ class TestCarryReport(unittest.TestCase):
         text, page = render_carry(_study(), "validation")  # Compare two hand conditions in one delivery.
         for output in (text, page):
             self.assertIn("Scripted Isaac Sim validation", output)  # No claim of a real headset.
+            self.assertIn("Two-hand support", output)  # The physical classifier also accepts finger contacts.
+            self.assertNotIn("Two-palm support", output)  # The live monitor cannot establish exclusive palm use.
             self.assertIn("Moving simulation", output)  # Preserve the actual motion mode.
             self.assertNotIn("Anchored preview", output)  # Replace the default page footer too.
             self.assertIn("-5.0 pp", output)  # Mean of the two free changes, independent of their sample counts.

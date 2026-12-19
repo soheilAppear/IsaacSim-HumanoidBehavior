@@ -41,6 +41,18 @@ operating the project does not require building the whole simulator.
 
 ## Current G1 checks
 
+**[Run all three offline checks together](docs/gesture-study.md#one-offline-report)** on
+standard Python 3.10 or later. This takes no headset, Isaac session or personal
+profile. Use a new output directory and open its `index.html`.
+
+```powershell
+python -B tools/check_eye_pipeline.py --output-dir output/eye-checks
+```
+
+The report links the eye and mouth timing audit, calibration replay and
+gaze comparison. Each check has its own denominator. You can also include
+existing Isaac Sim validation files in the same folder.
+
 **Try the [ten-cue eye check](docs/gesture-study.md)** to see whether a
 missed squint coincides with losing the gaze ray or previewing a different
 command. It compares each prompt with the relaxed interval immediately
@@ -121,7 +133,7 @@ and older profiles that could trigger Forward or a turn at carrying rest.
 On direction changes, the old gaze or FACE command now brakes to zero
 before the opposite direction accelerates. An eye update that conflicts
 with an active facial command stops it even when the mouth update arrives later.
-**1,769 offline humanoid tests and 119 EEG tests passed locally.**
+**1,776 offline humanoid tests and 119 EEG tests passed locally.**
 Scripted Isaac Sim 6.1 checks covered the guided study, six facial walking
 directions, four gaze directions, six [split-packet checks](docs/split-timing.md#check-in-isaac-sim)
 and two carton deliveries. Headset fit,
@@ -160,7 +172,7 @@ side by side. Silent, **1× wall-clock speed**; cuts separate the four demonstra
 
 The optional [delivery eye check](docs/carry-eye-study.md) compares gaze
 availability during relaxed and tightened eyes, first with clear hands and
-then with confirmed two-palm support. Run `.\tools\launch_carry_check.bat`
+then with confirmed two-hand support. Run `.\tools\launch_carry_check.bat`
 for an anchored input check. The ordinary delivery launcher keeps the observer
 off. In two scripted Isaac Sim rounds the observer recovered the programmed
 loss in opposite hand conditions. All four squints previewed Forward, including

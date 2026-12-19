@@ -85,18 +85,19 @@ class TestCarryEyeIntegration(unittest.TestCase):
         host.g1.set_finger_curls = Mock()  # Stop at the actuator boundary.
         host._physical_object_masses = {self.path: 0.15}  # Match the authored mass in kilograms.
         self.sides = ()  # Both hands start clear of the carton.
+        self.role = "palm"  # Individual cases can move the same opposing contacts onto the index fingers.
         self.object_path = self.path  # Swap only the contacted body for wrong-carton control cases.
         host._contact_reader = SimpleNamespace(read=Mock(side_effect=self._contacts))  # One read per physics tick.
 
     def _contacts(self, dt: float) -> tuple[dict, str]:
-        """Supply measured palm forces only, leaving both grasp decisions to the production monitors."""
+        """Supply measured contact forces, leaving both grasp decisions to the production monitors."""
         self.assertEqual(dt, _DT)  # A reused wall-clock interval would manufacture an earlier grasp.
-        x, y, z = self.xyz  # Keep palms at the current observed carton height.
+        x, y, z = self.xyz  # Keep both contact points at the current observed carton height.
         hands = {"left": [], "right": []}  # Empty lists represent a healthy, unloaded measurement.
         for side, sign in (("left", 1), ("right", -1)):  # Opposing normals across the 24 cm wide box.
-            if side in self.sides:  # A single palm can interrupt a free baseline without supporting the box.
+            if side in self.sides:  # One loaded hand interrupts a free baseline without qualifying a two-hand grip.
                 hands[side].append(
-                    GRASP.ContactSample(self.object_path, "palm", (x, y + sign * 0.12, z), (0, sign, 0), 2.0)
+                    GRASP.ContactSample(self.object_path, self.role, (x, y + sign * 0.12, z), (0, sign, 0), 2.0)
                 )  # Two newtons on each side exceed the opposing-contact threshold.
         return hands, "ok"  # No tracked input or release verdict is invented here.
 
@@ -109,7 +110,7 @@ class TestCarryEyeIntegration(unittest.TestCase):
         trace = []  # Compare the actual decisions and velocities with an entirely disabled study.
         for _ in range(count):
             command = self.face.tick(elapsed=0.04, **weights)  # Dispatch a fresh FACE sample before reading hands.
-            host._update_g1_fingers()  # Refresh the host's single-hand and two-palm classifiers.
+            host._update_g1_fingers()  # Refresh the host's single-hand and two-hand classifiers.
             self.delivery.update(_DT)  # Consume exactly that offered decision after the current hand measurement.
             host.delivery_challenge_status()  # Reading the summary must not touch any sensor again.
             velocity = tuple(host._controller_command.tolist())  # Capture the buffer sent to the base controller.
@@ -122,7 +123,7 @@ class TestCarryEyeIntegration(unittest.TestCase):
         return trace  # Return only command evidence for the on/off comparison.
 
     def _lift(self) -> None:
-        self.sides = ("left", "right")  # Load both opposing palms on the nominated carton.
+        self.sides = ("left", "right")  # Load both opposing contacts on the nominated carton.
         self._steps(24)  # Earn 60 ms of contact dwell and at least one supported pickup observation.
         self.assertTrue(self.host._bimanual_grasp_result.contact_supported)  # Verify the real monitor qualified.
         self.xyz = (*self.xyz[:2], self.xyz[2] + 0.08)  # Lift above 5 cm without teleporting.
@@ -136,7 +137,7 @@ class TestCarryEyeIntegration(unittest.TestCase):
         return trace  # Include all pending, active and release decisions.
 
     def _finish_delivery(self) -> None:
-        """Use measured poses and the current two-palm grip to complete the production score."""
+        """Use measured poses and the current two-hand grip to complete the production score."""
         target = self.delivery.task.target_center  # Follow the actual authored destination rather than a stub phase.
         for end in ((*target[:2], self.xyz[2]), target):  # Approach over the receiving deck, then lower by hand.
             start = self.xyz  # Interpolate each leg from its own initial position.
@@ -144,7 +145,7 @@ class TestCarryEyeIntegration(unittest.TestCase):
             for step in range(1, intervals + 1):
                 self.xyz = tuple(a + (b - a) * step / intervals for a, b in zip(start, end))  # Include the endpoint.
                 self._steps(7)  # Seven physics ticks supply a complete observed pose window.
-        self.sides = ()  # Both palms actually leave the designated box.
+        self.sides = ()  # Both hands leave the designated box.
         self._steps(140)  # Allow a complete 600 ms clear placement after the first released pose sample.
         self.assertEqual(self.delivery.status()["phase"], "delivered")  # The research path never controls scoring.
 
@@ -205,7 +206,7 @@ class TestCarryEyeIntegration(unittest.TestCase):
             self.assertEqual(check["rows"], [])  # A lost interval cannot become a complete pair.
             self.assertGreater(check["excluded"][reason], 0)  # Record the correct interruption cause.
 
-    def test_supported_phase_requires_both_palms_on_the_selected_carton(self) -> None:
+    def test_supported_phase_requires_both_hands_on_the_selected_carton(self) -> None:
         self._start()  # Keep the same physical scene and active FACE controller throughout.
         self._steps(18)  # A complete free baseline must expire when the grasp starts.
         self._lift()  # Establish an authentic carry before removing target support.
@@ -213,7 +214,7 @@ class TestCarryEyeIntegration(unittest.TestCase):
         check = self.delivery.status()["carry_eyes"]  # A quiet pre-lift window cannot qualify a loaded effort.
         self.assertEqual(check["excluded"]["baseline"], 1)  # Exclude the prolonged effort only once.
         self.assertEqual(check["rows"], [])  # Never mix hands-free and supported samples in one pair.
-        self.sides = ("right",)  # The carry phase alone must not substitute for opposing palms.
+        self.sides = ("right",)  # The carry phase alone must not substitute for opposing hand contacts.
         self._pair()  # Attempt a recording with only one loaded palm.
         self.sides = ("left", "right")  # Reestablish two-handed support on the wrong object.
         self.object_path = self.host._sample_box_root_path + "/Box_21"  # Distinct neighboring carton.
@@ -222,6 +223,23 @@ class TestCarryEyeIntegration(unittest.TestCase):
         self.assertTrue(grip.contact_supported)  # The grasp detector did recognize support.
         self.assertEqual(grip.object_path, self.object_path)  # Verify the supporting contacts' actual identity.
         self.assertEqual(self.delivery.status()["carry_eyes"]["rows"], [])  # Reject both ineligible conditions.
+
+    def test_opposing_index_fingers_qualify_but_one_hand_cannot_add_a_pair(self) -> None:
+        self._start(preview=False)  # Check real movement requests without attaching a walking actor.
+        self.role = "index"  # Neither palm contacts the designated carton.
+        self._lift()  # Require the normal two-hand dwell and the scorer's supported lift.
+        grip = self.host._bimanual_grasp_result  # Inspect the actual production classification.
+        self.assertEqual(grip.contact_count_by_side, {"left": 1, "right": 1})  # Exactly one finger per hand.
+        self.assertEqual(grip.normal_force_n_by_side, {"left": 2.0, "right": 2.0})  # Both contacts are loaded.
+        self.assertFalse(any(g.contact_supported for g in self.host._physical_grasp_results.values()))
+        supported = self._pair()  # Supply the ordinary neutral and squint intervals during this grip.
+        self.assertTrue(any(target == "forward" and v[0] > 0 for _, target, _, v in supported))  # Real command.
+        rows = self.delivery.status()["carry_eyes"]["rows"]  # The measured pair must retain this hand context.
+        self.assertEqual([(row["support"], row["forward"]) for row in rows], [("supported", True)])
+        self.sides = ("left",)  # The right index finger lets go while the mission remains in carry.
+        self.assertEqual(self._pair(), supported)  # Losing support alone cannot change the FACE command trace.
+        self.assertFalse(self.host._bimanual_grasp_result.contact_supported)  # Verify the single-hand control.
+        self.assertEqual(self.delivery.status()["carry_eyes"]["rows"], rows)  # No second supported observation.
 
     def test_blink_and_mouth_only_refreshes_cannot_count_as_sustained_tightening(self) -> None:
         self._start()  # Feed the same validated controller used for ordinary squint recognition.

@@ -104,7 +104,7 @@ class WarehouseDelivery:
             raise
 
     def _is_held(self) -> bool:
-        """Identify support on this specific carton from either hand, both palms, or an assisted joint."""
+        """Identify support on this specific carton from either hand alone, opposing hands or an assisted joint."""
         path = self.task.carton_path
         if path in self.host._grabbed_objects_by_side.values():
             return True
@@ -146,16 +146,16 @@ class WarehouseDelivery:
         return "hand_contact" if loaded else "clear"  # A hand near another carton cannot block this one.
 
     def _observe_eyes(self, gate: str) -> None:
-        """Join the FACE result with confirmed two-palm support or a completely clear pre-lift reference."""
+        """Join the FACE result with confirmed two-hand support or a completely clear pre-lift reference."""
         context = None  # A single loaded finger or missing coverage is neither reference condition.
-        if self.host._grasp_mode == "physical":  # An assisted joint cannot demonstrate two loaded palms.
+        if self.host._grasp_mode == "physical":  # An assisted joint cannot demonstrate measured two-hand support.
             if gate == "clear" and self.task.phase == "pickup":
                 if not any(self.host._latest_hand_contacts.values()):  # Exclude even contact with a different box.
                     context = "free"  # No measured contacts on either hand before the scored lift.
             elif gate == "held" and self.task.phase == "carry":  # Require the designated carton's actual lift.
                 palms = self.host._bimanual_grasp_result  # Do not infer two-hand support from a single-hand wrap.
                 if palms.contact_supported and palms.object_path == self.task.carton_path:
-                    context = "supported"  # A valid two-palm observation on this carton only.
+                    context = "supported"  # A valid two-hand observation on this carton only.
         self.eye_study.consume(context)  # Consume every tick, including invalid support and missing eye samples.
 
     def _placement_hint(self, position: Sequence[float] | None, upright: bool, fits: bool) -> str | None:

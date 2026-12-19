@@ -17,7 +17,7 @@ _SOURCES = {  # Never display an arbitrary source argument, file path or session
     "validation_2": "Scripted Isaac Sim validation, round 2",
 }
 _MODES = {"preview": "Anchored preview", "move": "Moving simulation", None: "No eligible mode"}
-_GROUPS = {"free": "Hands free", "supported": "Two-palm support"}  # Use this order in both outputs.
+_GROUPS = {"free": "Hands free", "supported": "Two-hand support"}  # Use this order in both outputs.
 _EXCLUDED = {  # These counts never enter a gaze-loss denominator.
     "short": "Short effort",
     "coverage": "Coverage interrupted",
@@ -234,8 +234,8 @@ def render_carry(study: dict, source: str) -> tuple[str, str]:
     body = (
         f'<p style="margin-top:18px"><b>{escape(state)}</b></p>'
         f"<h2>Missing gaze rays by hand condition</h2><p>{escape(method)} "
-        "Hands free means before lift with both hands clear. Two-palm support means both hands "
-        "supported the task carton after lift. Each bar shows mean ray loss on a 0–100% scale.</p>"
+        "Hands free means before lift with both hands clear. Two-hand support means both hands "
+        "supported the lifted carton with palms or fingers. Each bar shows mean ray loss on a 0–100% scale.</p>"
         '<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,415px),1fr));gap:14px">'
         f'{"".join(cards)}</div><p style="margin-top:12px">{escape(outcomes)}</p>'
         "<h2>Excluded attempts</h2><p>These attempts did not enter either mean.</p>"

@@ -17,7 +17,7 @@ REM Use a fixed mode token instead of forwarding user input to another batch fil
 set "CARRY_MODE=--move"
 
 :configure
-REM Use contact-based grasping so two palms must support the carton.
+REM Request contact-based grasping. The host uses physical contacts from both hands.
 set "G1_GRASP_MODE=physical"
 REM Request the delivery observer only for this process tree.
 set "G1_DELIVERY_EYE_CHECK=1"
