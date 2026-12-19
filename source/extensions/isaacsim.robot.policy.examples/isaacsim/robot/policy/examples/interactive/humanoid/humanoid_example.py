@@ -13,7 +13,21 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Interactive humanoid simulation example: Unitree G1 with dexterous hands, VR teleoperated."""
+"""Coordinate the G1 scene, operator input, robot control, and behavioral recording.
+
+Scene construction authors assets and contact configuration before physics views
+exist. The first valid post-physics callback initializes the robot; subsequent
+callbacks read operator input, update locomotion, fingers and arms, then record
+the completed state. The application-update camera callback also runs while
+physics is paused and has its own stage-lifetime guards.
+
+The default scene anchors the pelvis for manipulation. Physical walking is a
+separate load-time configuration with pointing, controller, or eye-gaze input. Live arm IK,
+contact-based grasping, and optional calibrated webcam fallback are independent
+of the selected base input. Legacy avatar controls remain available explicitly.
+
+See ``docs/humanoid-control.md`` and ``HUMANOID_VR_CONTROL.md`` for setup and use.
+"""
 
 from __future__ import annotations
 
@@ -22,6 +36,7 @@ import math
 import os
 import random
 import time
+from copy import deepcopy
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -44,7 +59,14 @@ from isaacsim.robot.policy.examples.interactive.humanoid.bimanual_grasp import B
 from isaacsim.robot.policy.examples.interactive.humanoid.comfort_camera import ComfortCameraFilter
 from isaacsim.robot.policy.examples.interactive.humanoid.controller_locomotion import ControllerLocomotion
 from isaacsim.robot.policy.examples.interactive.humanoid.factory_route import FactoryRoutePlanner
+from isaacsim.robot.policy.examples.interactive.humanoid.facial_controls_scene import FacialControlsScene
+from isaacsim.robot.policy.examples.interactive.humanoid.facial_locomotion_integration import (
+    FacialLocomotionIntegration,
+)
+from isaacsim.robot.policy.examples.interactive.humanoid.gaze_controls_scene import GazeControlsScene
+from isaacsim.robot.policy.examples.interactive.humanoid.gaze_locomotion import GazeLocomotion, GazeLocomotionConfig
 from isaacsim.robot.policy.examples.interactive.humanoid.grasp_controller import ContactGraspController
+from isaacsim.robot.policy.examples.interactive.humanoid.hybrid_locomotion import HybridLocomotion
 from isaacsim.robot.policy.examples.interactive.humanoid.material_highlights import MaterialHighlights
 from isaacsim.robot.policy.examples.interactive.humanoid.operator_head import (
     RobotHeadVisual,
@@ -55,6 +77,7 @@ from isaacsim.robot.policy.examples.interactive.humanoid.point_gaze_navigation i
 from isaacsim.robot.policy.examples.interactive.humanoid.point_navigation_scene import PointNavigationScene
 from isaacsim.robot.policy.examples.interactive.humanoid.point_ray import PointRayFilter
 from isaacsim.robot.policy.examples.interactive.humanoid.tall_packages import create_tall_packages
+from isaacsim.robot.policy.examples.interactive.humanoid.walking_stop import WalkingStopRegulator
 from isaacsim.robot.policy.examples.interactive.humanoid.webcam_tracking import WebcamCalibration, WebcamReceiver
 from isaacsim.robot.policy.examples.interactive.humanoid.xr_pose import read_world_pose, smoothing_alpha
 from isaacsim.robot.policy.examples.interactive.utils import (
@@ -65,34 +88,15 @@ from isaacsim.robot.policy.examples.robots import G1TeleopRobot
 from isaacsim.storage.native import get_assets_root_path
 from pxr import Gf, Sdf, Usd, UsdGeom, UsdLux, UsdPhysics, UsdShade
 
-#: Arm teleoperation inverse kinematics, measured rather than hand-tuned.
-#:
-#: The previous mapping was four hand-written gain rows, and measured against the real
-#: hand link it was wrong in ways no amount of re-tuning would have found by feel:
-#: commanded "up" moved the hand DOWN (correlation -0.92 over 24 cm of travel),
-#: commanded "outward" saturated after 2 cm, and "forward" was doing most of the vertical
-#: motion. That is what "the hand does not go where my hand goes" actually was.
-#:
-#: These come from a measured Jacobian of hand position against the four driven arm
-#: joints, taken around ARM_IK_NEUTRAL on the right arm (condition number 7.4, so the
-#: inverse is well behaved). ARM_IK_PINV is its damped least-squares pseudo-inverse:
-#:
-#:     dq = ARM_IK_PINV @ (target_body - ARM_IK_REFERENCE)
-#:
-#: Left-arm values mirror about the sagittal plane: negate the target's y, then negate
-#: the resulting roll and yaw deltas.
-#:
-#: Re-measure with scratchpad/measure_arm_jacobian.py if the asset or the neutral pose
-#: changes -- do not re-tune these by hand.
+#: Four-joint linear IK fallback, used when live seven-joint IK is disabled or
+#: unavailable. The measured right-arm model is local to `ARM_IK_NEUTRAL`:
+#: `dq = ARM_IK_PINV @ (target_body - ARM_IK_REFERENCE)`. The left arm mirrors
+#: target Y and the shoulder roll/yaw deltas about the sagittal plane.
+#: Re-measure the complete Jacobian after asset/pose changes; changing individual
+#: coefficients would invalidate the measured mapping.
 ARM_IK_JOINT_ORDER = ("shoulder_pitch", "shoulder_roll", "shoulder_yaw", "elbow")
-#: The neutral pose is deliberately an ARM-RAISED one. A linear inverse is only good near
-#: the pose it was measured at, and the first version was taken with the arm hanging (hand
-#: at 0.79 m), so its +/-0.30 m band spanned 0.63-1.03 m -- while the work surfaces are at
-#: 0.99 and 1.08 m and the packages sit at 0.99-1.15 m. The arm itself reaches 1.40 m, so
-#: nothing was physically out of range; the linearisation was simply centred in the wrong
-#: place, and raising ARM_IK_MAX_OFFSET did not help (measured: ceiling stayed at ~1.03 m
-#: for caps of 0.30 through 0.60). Centred here the band is 0.74-1.34 m, which covers both
-#: surfaces and every package, and the Jacobian is better conditioned too (5.4 vs 7.4).
+#: Raised-arm reference pose in radians. Centering the local model near the work
+#: surfaces avoids spending its limited valid range below the manipulation area.
 ARM_IK_NEUTRAL = (-1.20, 0.0, 0.0, 0.60)  # rad, the pose the Jacobian was taken at
 ARM_IK_REFERENCE = (0.4121, -0.0890, 0.2832)  # m, right hand vs pelvis at that pose
 ARM_IK_PINV = (
@@ -101,9 +105,8 @@ ARM_IK_PINV = (
     (-0.77920, +1.23439, -0.23597),  # shoulder_yaw
     (+7.68972, +1.71222, -0.58731),  # elbow
 )
-#: m: the linear inverse is only valid near the neutral pose, so the requested offset is
-#: capped to this radius before it is applied. Beyond it the hand stops tracking rather
-#: than flinging the arm somewhere the linearisation cannot justify.
+#: Maximum fallback position offset in meters. Radial clamping preserves the
+#: requested direction while bounding extrapolation from the measured pose.
 ARM_IK_MAX_OFFSET = 0.30
 
 
@@ -116,6 +119,12 @@ class _WebcamHandDevice:
     closed knuckle. PIP/DIP bones and the thumb's real landmarks stay unchanged.
     Only translation-invariant finger angles use this adapter, never room
     position or wrist orientation.
+
+    Args:
+        landmarks: Twenty-one XYZ hand landmarks in MediaPipe anatomical order.
+
+    Raises:
+        ValueError: If the landmarks do not define a usable palm plane.
     """
 
     def __init__(self, landmarks):
@@ -154,73 +163,71 @@ class _WebcamHandDevice:
                 self.positions[f"{role}_metacarpal"] = points[offset] - reference * proximal.GetLength()
 
     def get_hand_tracking_data_source(self):
+        """Identify this landmark adapter as optical input for the curl reader."""
         return "hand"
 
     def get_pose_names(self):
+        """Return the anatomical joint names available to the curl reader."""
         return tuple(self.positions)
 
     def get_virtual_world_pose_desc(self, name=""):
+        """Wrap a landmark as a position-valid descriptor for finger-angle reads.
+
+        The coordinates stay in the sender's landmark frame. This compatibility
+        method does not transform them into a calibrated robot or XR world pose.
+
+        Args:
+            name: Anatomical joint name returned by ``get_pose_names()``.
+
+        Returns:
+            A translation-only pose descriptor with position validity set.
+
+        Raises:
+            KeyError: If the requested joint is absent.
+        """
         return SimpleNamespace(
             pose_matrix=Gf.Matrix4d().SetTranslate(Gf.Vec3d(*self.positions[name])), validity_flags=2
         )
 
 
 class HumanoidExample(BaseSample):
-    """A humanoid robot simulation example using the Unitree G1 with dexterous hands.
+    """G1 teleoperation scene with independent base, arm, finger, and camera control.
 
-    This class demonstrates a complete humanoid teleoperation setup with real-time control
-    capabilities. The default 100 Hz simulation supports VR arm and finger control
-    while the G1's pelvis remains anchored at its spawn pose.
+    The default 100 Hz stationary scene fixes the pelvis to the world and disables
+    robot-link gravity; objects remain dynamic. Physical walking instead uses
+    200 Hz physics and 50 Hz GR00T actors. Its input profile selects pointing,
+    two VR sticks, or eye-gaze buttons before loading; arms and fingers retain
+    separate targets. Gaze preview anchors the base and only reports selections.
+    These choices affect articulation topology and cannot be swapped during Play.
 
-    The robot is the 29-DOF G1 fitted with Inspire five-finger hands — the Unitree humanoid
-    that Isaac Teleop drives for dexterous manipulation. Stationary mode disables
-    walking/turning commands and the balance policy, uses a world-to-pelvis fixed
-    articulation root, and holds the standing posture with gravity off on robot links.
-    The arms and fingers remain articulated; scene objects retain their gravity.
-    Optional policy/kinematic locomotion must be selected before loading a new scene.
+    Optical hand poses take precedence over controller arm clutches. Optional
+    calibrated webcam landmarks can fill an optical-input gap independently per
+    arm; a released controller clutch deliberately holds the arm. Finger input
+    remains independent of that clutch. Physical grasping uses measured contacts;
+    the optional assisted mode creates distance-gated fixed-joint attachments.
 
-    VR extensions (this fork — see HUMANOID_VR_CONTROL.md for the full guide):
-        - Finger teleoperation: OpenXR hand-tracking joints give a per-finger curl that
-          drives the G1's real finger joints. With controllers, grip enables arm
-          movement/rotation and trigger curls all fingers for pickup.
-        - Headset gait: bob the HMD up/down (step in place) to walk forward; a
-          horizontal-motion gate suppresses false triggers from nodding on the spot.
-          Currently DISABLED by default (_headset_gait_enabled = False) while step
-          detection is tuned; stationary mode suppresses it regardless of the toggle.
-          The HMD pose is still read every step for logging.
-        - Quest Pro eye gaze (eye_gaze_tracker.py): the runtime's calibrated unified
-          gaze (its own fusion of both eyes) drawn as a red ray with a large
-          blood-red marker sphere at the gazed collider (boxes, ground), gazed box
-          tinted yellow, and live "[EyeGaze] looking at ..." terminal events on
-          every target change.
-        - First-person eye camera: the viewport/XR camera follows the G1 head at eye height.
-        - Hand-tracking / controller arm teleoperation, plus a grab system for sample boxes.
-        - Behavioral session logging: each load creates a session folder under
-          ~/BehavioralCollection/raw_sessions/ holding behavior.csv, hand_tracking.csv,
-          gaze.csv, object_states.csv, frame_timestamps.csv + eye-camera PNG frames,
-          and metadata.json — the raw input for the learning/ pipeline in this repo.
+    ``setup_scene`` authors the scene, ``setup_post_load`` installs subscriptions
+    and starts recording, and the first valid physics callback initializes native
+    views. Stop invalidates those views; Pause disarms navigation while retaining
+    them. Explicit Reset clears fault state. Clear and teardown detach callbacks,
+    close recording, and restore the application settings owned by this example.
 
-    The example automatically handles robot initialization after scene reset and manages GPU memory resources
-    through proper cleanup routines. Physics tensors are validated each step to ensure robust simulation
-    restart capabilities.
+    Physics ``dt`` drives simulation clocks and joint-speed bounds. Bounded
+    monotonic wall time drives input smoothing and freshness checks. Recording
+    uses a shared simulation-step counter, with wall timestamps stored separately.
+    Each load creates a session under ``~/BehavioralCollection/raw_sessions/``
+    containing metadata, behavioral/hand/gaze/object CSVs, and eye-camera frames.
+    CSV batches write on a worker; PNG capture remains in the physics callback.
+    Quest eye gaze is optional, with HMD-forward recording as its fallback.
     """
 
     def __init__(self):
         super().__init__()
-        # Stationary manipulation runs CPU physics at 100 Hz. The optional walking
-        # scene uses the policy's training step of 200 Hz.
-        #
-        # CUDA was inherited from the H1 sample and is simply the wrong device here. GPU
-        # PhysX is built to step thousands of environments in parallel; with a single
-        # robot you pay the kernel-launch overhead and get none of the parallelism.
-        # Measured on this scene: 23-28 ms per step on CUDA against 6.8 ms on CPU. The
-        # sim was running at 0.22x real time, which is what "terrible movement",
-        # "it never stops" and the sluggish turns actually were -- commands arriving
-        # late into a world playing back five times too slowly.
-        #
-        # 100 Hz then buys the rest: the per-step cost barely moves but the budget
-        # doubles to 10 ms, giving 1.39x real time with headroom. Control stays at 50 Hz
-        # because the walking policy's decimation is derived from dt, not hard-coded.
+        # Scene configuration is resolved before constructing any physics views.
+        # CPU physics is the measured single-robot configuration for this scene.
+        # Stationary manipulation runs at 100 Hz; physical walking preserves the
+        # controller's 200 Hz motor loop and 50 Hz actor schedule. These rates
+        # describe simulation time and do not guarantee wall-clock throughput.
         self._world_settings["stage_units_in_meters"] = 1.0
         self._gesture_locomotion_enabled = os.environ.get("G1_GESTURE_WALKING", "0").strip().lower() in (
             "1",
@@ -231,11 +238,71 @@ class HumanoidExample(BaseSample):
         # The historical walking flag selects the physical GR00T scene; input
         # ownership is separate so changing gestures never replaces the gait.
         self._locomotion_input_mode = os.environ.get("G1_LOCOMOTION_INPUT", "pointing").strip().lower()
-        if self._locomotion_input_mode not in ("pointing", "controller"):
-            raise ValueError("G1_LOCOMOTION_INPUT must be pointing or controller")
+        if self._locomotion_input_mode not in ("pointing", "controller", "gaze"):
+            raise ValueError("G1_LOCOMOTION_INPUT must be pointing, controller, or gaze")
+        self._gaze_walking_enabled = self._locomotion_input_mode == "gaze"
+        # This opt-in profile scales gaze and facial requests, not physics time,
+        # actor outputs or controller sticks. Resolve it before either input
+        # integration constructs its bounded movement controller.
+        self._teleop_speed_scale = 1.0
+        if self._gaze_walking_enabled:
+            try:
+                self._teleop_speed_scale = float(os.environ.get("G1_TELEOP_SPEED_SCALE", "1"))
+            except ValueError as error:
+                raise ValueError("G1_TELEOP_SPEED_SCALE must be finite and between 1 and 3") from error
+            if not math.isfinite(self._teleop_speed_scale) or not 1.0 <= self._teleop_speed_scale <= 3.0:
+                raise ValueError("G1_TELEOP_SPEED_SCALE must be finite and between 1 and 3")
+        self._gaze_locomotion = GazeLocomotion(self._read_gaze_locomotion_config())
+        face_enabled = os.environ.get("G1_FACE_ENABLED", "0").strip().lower()
+        if face_enabled not in ("0", "1", "false", "true", "no", "yes", "off", "on"):
+            raise ValueError("G1_FACE_ENABLED must be a boolean")
+        self._face_feature_enabled = face_enabled in ("1", "true", "yes", "on")
+        if self._face_feature_enabled and not self._gaze_walking_enabled:
+            raise ValueError("Facial controls require the gaze profile; use tools/launch_facial_walking.bat")
+        controller_override = os.environ.get("G1_GAZE_CONTROLLER_OVERRIDE", "1").strip().lower()
+        if controller_override not in ("0", "1", "true", "false", "yes", "no", "on", "off"):
+            raise ValueError("G1_GAZE_CONTROLLER_OVERRIDE must be a boolean")
+        self._gaze_controller_override_enabled = self._gaze_walking_enabled and controller_override in (
+            "1",
+            "true",
+            "yes",
+            "on",
+        )
+        self._hybrid_locomotion = HybridLocomotion()
+        self._hybrid_controller_velocity = (0.0, 0.0, 0.0)
+        self._hybrid_display_status = None
+        stop_feedback = os.environ.get("G1_GAZE_STOP_FEEDBACK", "1").strip().lower()
+        if stop_feedback not in ("0", "1", "true", "false", "yes", "no", "on", "off"):
+            raise ValueError("G1_GAZE_STOP_FEEDBACK must be a boolean")
+        self._walking_stop_feedback_enabled = (
+            self._gaze_walking_enabled
+            and not self._gaze_locomotion.config.preview
+            and self._gaze_locomotion.config.control_mode == "hold"
+            and stop_feedback in ("1", "true", "yes", "on")
+        )
+        self._walking_stop_regulator = WalkingStopRegulator()
+        # Keep the stereo controls in front of a normally carried box while
+        # retaining their angular layout and actual geometry-based hit tests.
+        self._gaze_hud_distance_m = float(os.environ.get("G1_GAZE_HUD_DISTANCE_M", "0.45"))
+        controls_options = dict(
+            backwards_enabled=self._gaze_locomotion.config.backward_speed > 0.0,
+            preview=self._gaze_locomotion.config.preview,
+            display_distance_m=self._gaze_hud_distance_m,
+        )
+        if self._face_feature_enabled:
+            controls_options["eye_display_distance_m"] = float(os.environ.get("G1_FACE_EYE_HUD_DISTANCE_M", "1.8"))
+        self._gaze_controls = (FacialControlsScene if self._face_feature_enabled else GazeControlsScene)(**controls_options)
+        self._facial_input = FacialLocomotionIntegration(self) if self._face_feature_enabled else None
+        self._gaze_eye_valid = False
+        if self._gaze_walking_enabled:
+            # Preview fixes the pelvis to the world, so a preview selection
+            # cannot move the base even if a learned balance policy drifts.
+            # Moving mode must be chosen before LOAD; it changes topology.
+            self._gesture_locomotion_enabled = not self._gaze_locomotion.config.preview
         self._controller_walking_enabled = (
             self._gesture_locomotion_enabled and self._locomotion_input_mode == "controller"
         )
+        self._direct_walking_enabled = self._controller_walking_enabled or self._gaze_walking_enabled
         # Sticks can walk while grip/trigger control manipulation. Optical input
         # remains preferred; retain an explicit opt-in for optical-only hands.
         self._optical_hands_only = os.environ.get("G1_OPTICAL_HANDS_ONLY", "0").strip().lower() in (
@@ -244,7 +311,7 @@ class HumanoidExample(BaseSample):
             "yes",
             "on",
         )
-        self._pointing_navigation_enabled = not self._controller_walking_enabled and os.environ.get(
+        self._pointing_navigation_enabled = not self._direct_walking_enabled and os.environ.get(
             "G1_POINTING_NAVIGATION", "1"
         ).strip().lower() in ("1", "true", "yes", "on")
         self._controller_locomotion = ControllerLocomotion()
@@ -276,7 +343,7 @@ class HumanoidExample(BaseSample):
         self._controller_xr_tools_setting = None
         self._xr_input_status_logged = False
         self._locomotion_input_logged = False
-        self._locomotion_brake = False  # raised by the keyboard brake: full stop
+        self._locomotion_brake = False  # suppress translation while retaining requested yaw
         self._latest_stick_lateral = 0.0
         self._keyboard_brake = False
         self._keyboard_command = None
@@ -285,23 +352,20 @@ class HumanoidExample(BaseSample):
         self._locomotion_trigger_threshold = 0.25
         self._arm_pose_enable_threshold = 0.25
         self._max_forward_speed = 1.0
-        #: m/s cap for strafing. The walking policy has always accepted a lateral
-        #: velocity (WALK_MAX_COMMAND = (0.8, 0.5, 1.57)) but nothing ever sent one, so
-        #: the left stick only ever drove one axis. Capped below forward because the
-        #: gait is less assured sideways.
+        #: Legacy/avatar lateral speed cap in m/s. The physical walking profile
+        #: replaces these caps below to match its selected input controller.
         self._max_lateral_speed = 0.5
-        # Reverse is ON/OFF at this exact value, not proportional, and the value is not a
-        # preference -- it is the only one that works. Measured achieved speed against
-        # commanded, over 5 s each: -0.80 -> -0.119 m/s (reverses), -0.60 -> +0.215,
-        # -0.40 -> +0.389, -0.20 -> +0.528. Every gentler reverse command walks the robot
-        # FORWARDS, because the policy's forward steady-state error outweighs it. So the
-        # trigger commands full reverse or nothing; there is no usable middle.
-        self._max_backward_speed = 0.8  # the only commanded reverse the policy honours
+        # Retain the legacy policy's separately tuned reverse cap. Controller
+        # walking uses proportional stick input and overrides this value below;
+        # trigger input controls fingers rather than locomotion.
+        self._max_backward_speed = 0.8  # m/s, before physical-profile overrides
         self._max_yaw_speed = 1.0
         # Command ramping, asymmetric on purpose (see _smooth_base_command). Easing INTO
         # a command stops the gait lurching; easing out of one just makes the robot feel
         # like it will not stop, so the release is nearly immediate.
-        self._command_attack_time = 0.30  # s: ramp up — smooths starts and turns
+        # A larger request takes proportionally longer to ramp up, preserving
+        # its initial acceleration. Release remains quick at every speed scale.
+        self._command_attack_time = 0.30 * self._teleop_speed_scale
         self._command_release_time = 0.06  # s: ramp down — release the stick, it stops
         self._headset_gait_enabled = (
             False  # temporarily disabled: step detection not yet stable; flip to True to restore
@@ -521,8 +585,12 @@ class HumanoidExample(BaseSample):
         self._headset_gait_min_horiz_speed = 0.025  # m/s threshold: suppress gait below this
         self._headset_gait_horiz_gate = 0.0  # 0-1 multiplier applied to gait output
         self._headset_gait_step_event = False  # True for one sample when step fires
-        # Behavioral data collection for AI/RL training
-        self._behavioral_data_enabled = True
+        # Read this before scene load so practice runs can skip the recording
+        # camera's render product, PNG encoding and behavioral CSV collection.
+        record_behavior = os.environ.get("G1_RECORD_BEHAVIOR", "1").strip().lower()
+        if record_behavior not in ("0", "1", "false", "true", "no", "yes", "off", "on"):
+            raise ValueError("G1_RECORD_BEHAVIOR must be a boolean")
+        self._behavioral_data_enabled = record_behavior in ("1", "true", "yes", "on")
         self._behavioral_data_records = []
         self._behavioral_data_step_counter = 0
         # Logging intervals are derived from the physics rate, not hard-coded, so the
@@ -578,11 +646,9 @@ class HumanoidExample(BaseSample):
         self._controller_pose_candidates = ("grip", "aim", "")
         # Names runtimes use for the thumbstick; the first that answers wins.
         self._xr_stick_input_candidates = ("thumbstick", "joystick", "trackpad")
-        # --- real IK, on the live PhysX Jacobian ---
-        # The ARM_IK_* constants below are a single Jacobian measured once at one pose;
-        # they are only right near that pose, which is what makes reaching feel like the
-        # arm is fighting you. PhysX recomputes the true Jacobian every step, so use it
-        # and solve properly. Set False to fall back to the measured constants.
+        # Live seven-joint IK uses measured articulation poses and the PhysX
+        # Jacobian. The four-joint `ARM_IK_*` model is a degraded fallback when
+        # this solver is disabled or unavailable, and is local to its reference pose.
         self._arm_ik_use_jacobian = True
         self._arm_ik_damping = 0.08  # damped-least-squares lambda; higher = smoother, slower
         self._arm_ik_gain = 0.55  # fraction of the solved step taken per control tick
@@ -667,6 +733,7 @@ class HumanoidExample(BaseSample):
         }
         self._arm_rig_target_ops = {}
         self._sample_box_root_path = "/World/G1_SampleBoxes"
+        self._delivery_challenge = None
         self._sample_box_count = 10  # configured historical assisted-scene count
         self._spawned_sample_box_paths = []  # actual roots in the current fixture
         self._sample_box_seed = 12
@@ -750,9 +817,8 @@ class HumanoidExample(BaseSample):
         # ground instead of penetrating it
         # Locomotion mode:
         #   "stationary" - fixed world anchor, no walking/turning; arms and hands stay active.
-        #   "policy"    - Unitree's pretrained G1 walking policy drives the 12 leg joints
-        #                 with real physics-based gait; waist and arms stay free for
-        #                 teleoperation. Needs robots/data/g1_unitree_motion.pt.
+        #   "policy"    - physical walking selects the GR00T balance/walk pair below;
+        #                 without that profile, use the legacy 12-leg-joint actor.
         #   "kinematic" - no policy: the posture is held and the base glides on command.
         # Choose a mode before loading the scene; the fixed anchor changes its topology.
         self._g1_locomotion = "stationary"
@@ -782,16 +848,18 @@ class HumanoidExample(BaseSample):
         self._walking_support_samples = None
         self._walking_support_anchor = None
         self._walking_runaway_time = 0.0
+        # Retain the last guard failure through Pause/Reset for later inspection.
+        self._last_walking_fault_snapshot = None
         if self._gesture_locomotion_enabled:
             self._g1_locomotion = "policy"
             # The final physics clamp must match the selected input profile.
             # Point navigation only walks forward; sticks also need reverse and
             # sidesteps. Sharing its zero caps silently discarded those inputs.
-            if self._controller_walking_enabled:
-                self._max_forward_speed = 0.65
-                self._max_backward_speed = 0.35
-                self._max_lateral_speed = 0.30
-                self._max_yaw_speed = 0.40
+            if self._direct_walking_enabled:
+                self._max_forward_speed = 0.65 * self._teleop_speed_scale
+                self._max_backward_speed = 0.35 * self._teleop_speed_scale
+                self._max_lateral_speed = max(0.30, 0.15 * self._teleop_speed_scale)
+                self._max_yaw_speed = 0.40 * self._teleop_speed_scale
             else:
                 self._max_forward_speed = self._locomotion_gesture.max_forward_speed
                 self._max_yaw_speed = self._locomotion_gesture.max_requested_yaw_speed
@@ -799,15 +867,19 @@ class HumanoidExample(BaseSample):
                 self._max_lateral_speed = 0.0
             # Leave the spawn aisle clear while retaining the practice table.
             self._work_surface_placements = ((2.0, -2.0, 90.0), *self._work_surface_placements[1:])
+        if self._gaze_walking_enabled:
+            # Preview and movement show the same shelf layout. Only the robot's
+            # fixed-base/physical-controller configuration differs.
+            self._work_surface_placements = ((2.0, -2.0, 90.0), *self._work_surface_placements[1:])
         # Finger teleoperation
         self._finger_control_enabled = True
-        self._finger_smoothing = 0.35  # low-pass on curl, per physics step
+        self._finger_smoothing = 0.35  # curl smoothing rescaled by the bounded input clock
         self._finger_curl_deadzone = 0.04  # ignore controller/tracking noise near open
         self._smoothed_finger_curls = {}  # side -> {finger role: curl}
         self._latest_finger_curls = {}  # side -> {finger role: curl}, for hand_tracking.csv
-        self._finger_curl_source = {}  # side -> "hand_tracking" | "controller" | "none"
-        self._finger_grab_threshold = 0.55  # mean curl at which a nearby box is grabbed
-        self._finger_release_threshold = 0.35  # hysteresis avoids repeated attach/detach near the threshold
+        self._finger_curl_source = {}  # side -> hand tracking, controller, webcam hand, or none
+        self._finger_grab_threshold = 0.55  # mean curl used by assisted grasp hysteresis
+        self._finger_release_threshold = 0.35  # assisted release threshold; physical contact has separate guards
         self._grab_trigger_release_threshold = 0.35
         self._grab_trigger_threshold = 0.6  # trigger pull that counts as 'take this'.
         # Deliberately high: a light touch curls the
@@ -933,9 +1005,9 @@ class HumanoidExample(BaseSample):
         stage = omni.usd.get_context().get_stage()
         if self._grasp_mode == "physical":
             self._create_contact_grasp_objects()
-            if self._gesture_locomotion_enabled:
+            if self._gesture_locomotion_enabled or self._gaze_walking_enabled:
                 self._create_floor_cartons()
-                create_packages = create_shelf_packages if self._controller_walking_enabled else create_tall_packages
+                create_packages = create_shelf_packages if self._direct_walking_enabled else create_tall_packages
                 self._spawned_sample_box_paths.extend(
                     create_packages(stage, self._sample_box_root_path, first_index=len(self._spawned_sample_box_paths))
                 )
@@ -1514,9 +1586,12 @@ class HumanoidExample(BaseSample):
 
     async def load_world_async(self) -> None:
         """Release camera stage handles before the base class replaces the stage."""
+        if self._facial_input is not None:
+            self._facial_input.close()
         self._timeline_stopped = True
         self._timeline_navigation_sub = None
         self._navigation_scene.cleanup()
+        self._gaze_controls.cleanup()
         self._reset_webcam_tracking(close_receiver=True)
         # BaseSample creates the new stage before invoking scene cleanup. Detach
         # first so application frames during that await cannot use the old stage.
@@ -1529,9 +1604,12 @@ class HumanoidExample(BaseSample):
 
     async def clear_async(self) -> None:
         """Detach the frame callback before asynchronous stage destruction starts."""
+        if self._facial_input is not None:
+            self._facial_input.close()
         self._timeline_stopped = True
         self._timeline_navigation_sub = None
         self._navigation_scene.cleanup()
+        self._gaze_controls.cleanup()
         self._reset_webcam_tracking(close_receiver=True)
         self._head_camera_update_sub = None
         # Also make an already queued frame callback return before using USD or
@@ -1600,17 +1678,23 @@ class HumanoidExample(BaseSample):
             hand_variant=self._g1_hand_variant,
             locomotion=self._g1_locomotion,
             physical_locomotion=self._gesture_locomotion_enabled,
-            arm_gravity_compensation=self._controller_walking_enabled,
+            arm_gravity_compensation=self._direct_walking_enabled and self._gesture_locomotion_enabled,
         )
         self._prepare_physical_grasping()
         self._create_arm_control_rig()
         self._create_head_camera()
         self._create_xr_anchor()
+        if self._gaze_walking_enabled:
+            self._gaze_controls.create(omni.usd.get_context().get_stage())
         if self._gesture_locomotion_enabled and self._pointing_navigation_enabled:
             self._navigation_scene.create(omni.usd.get_context().get_stage())
 
     async def setup_post_load(self):
-        """Setup keyboard input and physics callback after initial load."""
+        """Start a session and subscribe input, timeline, camera, and physics callbacks.
+
+        Physics initialization is deferred until a callback sees valid tensor
+        views. Flush any preceding session before replacing its recording buffers.
+        """
         self._unsubscribe_keyboard()
         self._reset_teleoperation_state()
         self._appwindow = omni.appwindow.get_default_app_window()
@@ -1626,6 +1710,8 @@ class HumanoidExample(BaseSample):
             self._xr_core = None
             carb.log_warn(f"HumanoidExample: XRCore unavailable for VR controller input: {e}")
         self._sync_controller_xr_tools()
+        if self._facial_input is not None:
+            self._facial_input.start()
         # Quest Pro eye-gaze tracker (optional). Imported lazily so a failure here can
         # never break example registration; gaze.csv falls back to HMD-forward gaze.
         self._eye_gaze_tracker = None
@@ -1721,10 +1807,24 @@ class HumanoidExample(BaseSample):
             self._physics_callback_id = SimulationManager.register_callback(
                 self.on_physics_step, IsaacEvents.POST_PHYSICS_STEP
             )
+        if os.environ.get("G1_DELIVERY_CHALLENGE") == "1":
+            try:
+                from .warehouse_delivery import enable_delivery
+
+                enable_delivery(self)
+            except Exception as error:
+                carb.log_warn(f"Warehouse delivery could not start: {error}")
+
+    def delivery_challenge_status(self) -> dict:
+        """Return the optional delivery round without polling new sensor data."""
+        delivery = getattr(self, "_delivery_challenge", None)
+        return delivery.status() if delivery is not None else {"enabled": False, "available": False, "phase": "off"}
 
     async def setup_pre_reset(self):
-        """Called before world reset."""
+        """Release constraints and clear episode faults before physics is rebuilt."""
         self._timeline_stopped = True
+        if getattr(self, "_delivery_challenge", None) is not None:
+            self._delivery_challenge.reset()
         # Remove live constraints before physics destroys their body handles.
         self._reset_teleoperation_state()
         # Explicit Reset starts a new attempt. A repeated failure must be logged
@@ -1746,12 +1846,21 @@ class HumanoidExample(BaseSample):
         """
 
     async def setup_post_clear(self):
-        """Called after clearing the scene."""
+        """Detach callbacks, finalize recording, and restore owned application settings.
+
+        This also runs after stage replacement, so cleanup helpers must tolerate
+        invalid native handles and an already closed recording session.
+        """
+        if getattr(self, "_delivery_challenge", None) is not None:
+            self._delivery_challenge.close()
+        if self._facial_input is not None:
+            self._facial_input.close()
         self._restore_controller_xr_tools()
         self._restore_robot_head_xr_orientation()
         self._timeline_navigation_sub = None
         self._timeline_stopped = True
         self._navigation_scene.cleanup()
+        self._gaze_controls.cleanup()
         self._head_camera_update_sub = None
         self._reset_teleoperation_state()
         self._operator_head_visual.clear()
@@ -1783,6 +1892,15 @@ class HumanoidExample(BaseSample):
         Retained for future fallback experiments. The standard webcam launcher
         is display-only and sends no landmarks. A deliberately started sender
         and paired Quest/webcam calibration are also required for robot input.
+
+        Args:
+            port: Local UDP port for the explicitly enabled landmark receiver.
+
+        Returns:
+            Current receiver and calibration status; enabling alone is not calibration.
+
+        Raises:
+            ValueError: If the port is not an integer in the supported UDP range.
         """
         if type(port) is not int or not 1 <= port <= 65535:
             raise ValueError("Webcam port must be an integer from 1 to 65535")
@@ -1792,13 +1910,21 @@ class HumanoidExample(BaseSample):
         return self.webcam_tracking_status()
 
     def disable_webcam_tracking(self) -> dict:
-        """Close the local receiver and restore ordinary Quest-only operation."""
+        """Close the local receiver and discard its calibration and cached targets.
+
+        Returns:
+            Current status after webcam fallback has been disabled.
+        """
         self._webcam_enabled = False
         self._reset_webcam_tracking(close_receiver=True)
         return self.webcam_tracking_status()
 
     def request_webcam_calibration(self) -> None:
-        """Wait for one fresh webcam frame paired with both valid Quest palms."""
+        """Request calibration from a fresh webcam frame and both valid Quest palms.
+
+        The request is asynchronous: the physics callback performs the pairing
+        before its wall-clock deadline. Disabled webcam input ignores the request.
+        """
         if self._webcam_enabled:
             self._invalidate_webcam_calibration("Waiting for both optical Quest hands and a fresh webcam pose")
             self._webcam_calibration_pending = True
@@ -1828,7 +1954,12 @@ class HumanoidExample(BaseSample):
         self._webcam_receiver_error = None
 
     def webcam_tracking_status(self) -> dict:
-        """Describe reception, calibration, confidence, and selected input sources."""
+        """Describe reception, calibration, confidence, and selected input sources.
+
+        Returns:
+            A status snapshot containing capture age in seconds, calibration
+            state, source labels, and measured robot arm lengths in metres.
+        """
         frame = self._webcam_frame
         age = frame.age_s() if frame is not None else None
         receiver = self._webcam_receiver
@@ -1978,6 +2109,14 @@ class HumanoidExample(BaseSample):
         )
 
     def _get_webcam_arm_target(self, side: str):
+        """Return the side's calibrated target only while its sender remains fresh.
+
+        Args:
+            side: ``"left"`` or ``"right"``.
+
+        Returns:
+            The cached body-frame arm target, or None when missing, stale, or uncalibrated.
+        """
         return self._webcam_arm_targets.get(side) if self._webcam_input_is_fresh() else None
 
     def _get_webcam_finger_curls(self, side: str) -> dict[str, float] | None:
@@ -2029,7 +2168,15 @@ class HumanoidExample(BaseSample):
         return self._webcam_wrist_hold_rotations.get(side)
 
     def on_physics_step(self, dt: float, context: object) -> None:
-        """Drive one completed physics step with a callback-local hand snapshot."""
+        """Process completed physics state and prepare targets for the next solve.
+
+        Hand input is shared only within this callback and discarded even when
+        initialization, validation, or a subsystem raises or returns early.
+
+        Args:
+            dt: Simulation timestep in seconds, independent of render/wall time.
+            context: Context supplied by the post-physics event dispatcher.
+        """
         # XR input is published once per application update. Navigation, fingers,
         # and both arm tasks can share it during this synchronous callback, but
         # must never reuse its validity flags or landmarks on a later callback.
@@ -2040,7 +2187,14 @@ class HumanoidExample(BaseSample):
             self._teleop_step_hand_samples = None
 
     def _advance_physics_step(self, dt: float, context: object) -> None:
-        """Physics step callback - initialize on first step, then drive the robot.
+        """Initialize a valid episode or update control and recording in dependency order.
+
+        Health guards precede commands. Locomotion writes body targets, fingers
+        supply this step's grasp evidence, and arms replace their owned targets.
+        Physical walking then writes explicit body efforts once using those
+        final targets. Camera, gaze, and recording consume the completed state.
+        Locomotion/motor faults latch and pause; optional subsystem errors are
+        contained so other updates can continue.
 
         Args:
             dt: Delta time for the physics step.
@@ -2054,7 +2208,8 @@ class HumanoidExample(BaseSample):
             self._pause_faulted_articulation()
             return
 
-        # Check if physics tensors are valid, if not, reinitialize
+        # Invalidate without reading dead tensors. Initialization waits for a
+        # later callback with valid views; Stop/Play can recreate them asynchronously.
         if not self.g1.robot.is_physics_tensor_entity_valid():
             self._physics_ready = False
             self._timeline_stopped = True
@@ -2091,12 +2246,16 @@ class HumanoidExample(BaseSample):
                 return
             self._smooth_base_command(target_command, dt)
             try:
+                # Supervise the operator's request above, never the braking
+                # correction. Otherwise correction would reset the zero-intent
+                # drift timer and conceal a controller that still cannot stop.
+                actor_command = self._walking_stop_command(dt, target_command)
                 if getattr(self.g1, "uses_explicit_body_efforts", False):
                     # Arm IK below replaces these targets before simulation. Write
                     # the complete body torque buffer once, after the arm update.
-                    self.g1.forward(dt, self._base_command, defer_body_efforts=True)
+                    self.g1.forward(dt, actor_command, defer_body_efforts=True)
                 else:
-                    self.g1.forward(dt, self._base_command)
+                    self.g1.forward(dt, actor_command)
             except Exception as error:
                 self._articulation_health_fault = f"locomotion controller failed: {error}"
                 self._log_physics_step_error("locomotion controller", error)
@@ -2169,7 +2328,9 @@ class HumanoidExample(BaseSample):
         events = import_module("omni.timeline").TimelineEventType
         if event.type not in (int(events.STOP), int(events.PAUSE)):
             return
-        self._reset_gesture_locomotion()
+        self._reset_gesture_locomotion(
+            reason="timeline_pause" if event.type == int(events.PAUSE) else "timeline_stop"
+        )
         if event.type == int(events.PAUSE):
             return
         self._timeline_stopped = True
@@ -2187,6 +2348,14 @@ class HumanoidExample(BaseSample):
 
     def _pause_faulted_articulation(self) -> None:
         """Pause invalid physics; pressing Play alone must not bypass the latch."""
+        if self._gaze_walking_enabled:
+            for command in (self._base_command, self._controller_command, self._keyboard_command):
+                if command is not None:
+                    command[:] = 0.0
+            try:
+                self._gaze_controls.update({"state": "fault"}, eye_valid=False)
+            except Exception as error:
+                self._log_physics_step_error("gaze fault display", error)
         try:
             timeline = import_module("omni.timeline").get_timeline_interface()
             if timeline.is_playing():
@@ -2255,7 +2424,7 @@ class HumanoidExample(BaseSample):
         except Exception as error:
             reason = f"could not validate walking balance: {type(error).__name__}: {error}"
         self._articulation_health_fault = reason
-        self._reset_gesture_locomotion()
+        self._reset_gesture_locomotion(reason="articulation_fault")
         self._log_physics_step_error("walking balance", RuntimeError(reason + ". Use Reset to rebuild the scene."))
         self._pause_faulted_articulation()
         return False
@@ -2377,7 +2546,7 @@ class HumanoidExample(BaseSample):
         slow/intermittent drift can remain below the speed/dwell prerequisites.
         No grasp/input-source state disables this check. The
         separate fast-runaway guard still observes instantaneous magnitudes.
-        Bounds are for this slow, flat-floor experiment and do not move the root.
+        Bounds follow the selected flat-floor profile and do not move the root.
         """
         if not self._gesture_locomotion_enabled:
             return True
@@ -2393,6 +2562,8 @@ class HumanoidExample(BaseSample):
             self._walking_support_anchor = None
             self._walking_runaway_time = 0.0
             return True
+        linear = angular = values = mean = support_motion = None
+        speed = yaw_speed = net_speed = net_yaw_speed = None
         try:
             linear, angular = self.g1.robot.get_velocities()
             linear = [float(v) for v in self._first_pose_value(linear)]
@@ -2404,7 +2575,17 @@ class HumanoidExample(BaseSample):
                 raise ValueError("nonfinite velocity or command")
             speed = math.hypot(linear[0], linear[1])
             yaw_speed = abs(angular[2])
-            self._walking_runaway_time = self._walking_runaway_time + dt if speed > 0.8 or yaw_speed > 1.2 else 0.0
+            # The experimental faster gaze/facial profile must not label its
+            # intended speed as runaway. Keep a bounded margin above that
+            # profile's caps; all original profiles retain the original limits.
+            # This does not relax the separate zero-intent support/drift checks.
+            runaway_linear, runaway_yaw = 0.8, 1.2
+            if self._gaze_walking_enabled and self._teleop_speed_scale > 1.0:
+                runaway_linear = max(runaway_linear, 1.2 * self._max_forward_speed)
+                runaway_yaw = max(runaway_yaw, 1.25 * self._max_yaw_speed + 0.1)
+            self._walking_runaway_time = (
+                self._walking_runaway_time + dt if speed > runaway_linear or yaw_speed > runaway_yaw else 0.0
+            )
             residual = False
             net_speed = net_yaw_speed = 0.0
             support_motion = None
@@ -2468,8 +2649,86 @@ class HumanoidExample(BaseSample):
                 reason += f"; stance excursion {support_motion[2]:.3f} m, {support_motion[3]:.3f} rad"
         except Exception as error:
             reason = f"could not validate walking velocity: {type(error).__name__}: {error}"
+        # Capture before resetting commands, support windows and the stop regulator.
+        # Root/support measurements describe the failing tick. Cached actor,
+        # arm and contact fields precede this tick's updates. Diagnostics never
+        # alter guards or reread physics/contact state.
+        from copy import deepcopy
+        from itertools import islice
+
+        def finite_number(value):
+            """Represent missing or invalid diagnostic numbers as JSON null."""
+            try:
+                number = float(value)
+                return number if math.isfinite(number) else None
+            except Exception:
+                return None
+
+        def finite_vector(value, limit):
+            """Copy at most the expected number of vector components."""
+            try:
+                return [finite_number(component) for component in islice(value, limit)]
+            except Exception:
+                return None
+
+        snapshot = {
+            "reason": reason,
+            "stop_elapsed_s": finite_number(self._walking_stop_elapsed),
+            "raw_command": finite_vector(command, 3),
+            "linear_velocity_world_m_s": finite_vector(linear, 3),
+            "angular_velocity_world_rad_s": finite_vector(angular, 3),
+            "root_speed_m_s": finite_number(speed),
+            "root_yaw_speed_rad_s": finite_number(yaw_speed),
+            "net_velocity_world_xy_yaw": finite_vector(mean, 3),
+            "net_speed_m_s": finite_number(net_speed) if mean is not None else None,
+            "net_yaw_speed_rad_s": finite_number(net_yaw_speed) if mean is not None else None,
+            "support_motion": finite_vector(support_motion, 4),
+            "support_anchor_world_xy_yaw": finite_vector(self._walking_support_anchor, 3),
+            "runaway_time_s": finite_number(self._walking_runaway_time),
+            "residual_motion_time_s": finite_number(self._walking_residual_motion_time),
+            "residual_window_s": finite_number(self._walking_residual_window_time),
+            "arm_sources": {},
+            "contact_health": str(getattr(self, "_contact_health", "unknown")),
+            "cached_teleop_state_phase": "previous_callback",
+            "contact_summary": {},
+            "previous_actor_status": None,
+        }
+        self._last_walking_fault_snapshot = snapshot
+        try:
+            snapshot["arm_sources"] = {
+                side: str(source)[:64]
+                for side in ("left", "right")
+                if (source := self._arm_input_sources.get(side)) is not None
+            }
+            regulator = getattr(self, "_walking_stop_regulator", None)
+            if regulator is not None:
+                snapshot["previous_actor_status"] = deepcopy(regulator.status)
+            for side in ("left", "right"):
+                contacts = self._latest_hand_contacts.get(side, ())
+                sampled = list(islice(contacts, 64))
+                forces = [finite_number(getattr(contact, "normal_force_n", None)) for contact in sampled]
+                finite_forces = [force for force in forces if force is not None]
+                snapshot["contact_summary"][side] = {
+                    "count": len(contacts),
+                    "sampled_count": len(sampled),
+                    "sampled_normal_force_sum_n": finite_number(sum(finite_forces)),
+                    "sampled_normal_force_max_n": max(finite_forces, default=None),
+                    "arm_contact_limited": bool(self._arm_contact_limited.get(side, False)),
+                    "examples": [
+                        {
+                            "object_path": str(getattr(contact, "object_path", ""))[:512],
+                            "normal_force_n": force,
+                            "normal_world": finite_vector(getattr(contact, "normal_world", None), 3),
+                            "eligible_for_grasp": bool(getattr(contact, "eligible_for_grasp", False)),
+                        }
+                        for contact, force in zip(sampled[:8], forces[:8])
+                    ],
+                }
+        except Exception as error:
+            # Optional diagnostic fields cannot prevent command reset and pause.
+            snapshot["diagnostic_error"] = f"{type(error).__name__}: {error}"
         self._articulation_health_fault = reason
-        self._reset_gesture_locomotion()
+        self._reset_gesture_locomotion(reason="articulation_fault")
         self._log_physics_step_error("walking velocity", RuntimeError(reason + ". Use Reset before continuing."))
         self._pause_faulted_articulation()
         return False
@@ -2478,7 +2737,7 @@ class HumanoidExample(BaseSample):
         """Release constraints and discard input, calibration, and cached physics handles."""
         self._teleop_step_hand_samples = None
         self._reset_webcam_tracking(close_receiver=True)
-        self._reset_gesture_locomotion()
+        self._reset_gesture_locomotion(reason="scene_reset")
         self._articulation_health_fault = None
         self._articulation_health_limits = None
         self._articulation_health_names = None
@@ -2569,7 +2828,10 @@ class HumanoidExample(BaseSample):
         stage = omni.usd.get_context().get_stage()
         camera = UsdGeom.Camera.Define(stage, self._head_camera_path)
         self._head_camera_active_near_clip_m = self._head_camera_near_clip_m
-        camera.CreateFocalLengthAttr().Set(16.0)
+        # Gaze panels need about 90 degrees of horizontal desktop coverage.
+        # Native XR retains the headset's own projection; only this USD camera
+        # and its recorded images use the wider lens in the gaze profile.
+        camera.CreateFocalLengthAttr().Set(10.5 if self._gaze_walking_enabled else 16.0)
         camera.CreateClippingRangeAttr().Set(Gf.Vec2f(self._head_camera_near_clip_m, 1000.0))
 
         xformable = UsdGeom.Xformable(camera.GetPrim())
@@ -2980,6 +3242,7 @@ class HumanoidExample(BaseSample):
         self._xr_diagnostic_done = True
 
         def describe(label, matrix):
+            """Print one diagnostic transform's translation and local forward axis."""
             if matrix is None:
                 print(f"[G1-XR]   {label:22s} None", flush=True)
                 return
@@ -3328,7 +3591,7 @@ class HumanoidExample(BaseSample):
 
     def _request_xr_recenter(self) -> None:
         """Recenter heading without baking in head tilt, or recalibrate legacy modes, on B."""
-        self._reset_gesture_locomotion()
+        self._reset_gesture_locomotion(reason="recentered")
         self._invalidate_webcam_calibration("Headset recentered; press C to align the webcam again")
         if self._g1_locomotion == "stationary" or self._xr_camera_mode == "robot_head":
             reference = compute_level_head_reference(self._read_physical_head_pose())
@@ -3763,9 +4026,10 @@ class HumanoidExample(BaseSample):
             self._restore_controller_xr_tools()
             raise RuntimeError("Cannot resolve the active XR profile's tools-layout setting")
         key = prefix.rstrip("/") + "/tools/layout"
+        owns_tools = self._controller_walking_enabled or self._gaze_walking_enabled
         saved = self._controller_xr_tools_setting
         if saved is not None and saved[1] == key and saved[0].get(key) == saved[3]:
-            if self._controller_walking_enabled and self.g1 is not None:
+            if owns_tools and self.g1 is not None:
                 return
             self._restore_controller_xr_tools()
             return
@@ -3783,7 +4047,7 @@ class HumanoidExample(BaseSample):
             else:
                 settings.set(key, recovered)
             previous = recovered
-        if not self._controller_walking_enabled or self.g1 is None:
+        if not owns_tools or self.g1 is None:
             return
         layout = self._encode_controller_xr_tools_layout(previous)
         self._controller_xr_tools_setting = (settings, key, previous, layout)
@@ -3881,6 +4145,8 @@ class HumanoidExample(BaseSample):
         # shadows retain the complete robot.
         self._operator_head_visual.set_first_person_hidden(False)
         self._head_camera_transform_op.Set(camera_pose)
+        if self._gaze_walking_enabled:
+            self._gaze_controls.set_camera_pose(camera_pose)
         camera = UsdGeom.Camera(self._head_camera_transform_op.GetAttr().GetPrim())
         clipping = camera.GetClippingRangeAttr().Get()
         if abs(float(clipping[0]) - self._head_camera_active_near_clip_m) > 1e-7:
@@ -3946,6 +4212,35 @@ class HumanoidExample(BaseSample):
             return
         attack = max(self._command_attack_time, 1e-6)
         release = max(self._command_release_time, 1e-6)
+        if self._gaze_walking_enabled and self._hybrid_locomotion.selection.source == "controller":
+            # Stick peaks remain unscaled, so their established acceleration
+            # should remain unchanged too. Facial arming resets hybrid ownership.
+            attack /= self._teleop_speed_scale
+        face = self._facial_input
+        facial_command_active = (
+            self._gaze_walking_enabled
+            and face is not None
+            and face.enabled
+            and self._hybrid_locomotion.selection.source != "controller"
+            and face.controller.command.state == "active"
+        )
+        if facial_command_active:
+            # Facial holds need a prompt onset after recognition. This setting
+            # belongs to the active facial owner, leaving gaze and sticks alone.
+            attack = face.command_attack_s
+        gaze_heading_correction = (
+            self._gaze_walking_enabled
+            and (self._facial_input is None or not self._facial_input.enabled)
+            and self._hybrid_locomotion.selection.source == "gaze"
+            and self._gaze_locomotion.command.state == "active"
+            and self._gaze_locomotion.command.target in ("forward", "back")
+            and self._gaze_locomotion.config.heading_hold
+        )
+        facial_heading_correction = (
+            facial_command_active
+            and face.controller.command.target in ("forward", "back", "strafe_left", "strafe_right")
+            and face.controller.heading_status["active"]
+        )
         if self._gesture_locomotion_enabled:
             # The wrist joystick arrives in wall time, just like arm input. Using
             # simulation time here multiplied its delay in a slow VR session.
@@ -3961,8 +4256,44 @@ class HumanoidExample(BaseSample):
             decelerating = abs(float(target_axis)) < abs(float(current[axis])) or (
                 float(target_axis) * float(current[axis]) < 0.0
             )
-            alpha = 1.0 - math.exp(-max(float(dt), 0.0) / (release if decelerating else attack))
+            # Heading feedback corrects an observed error, so its yaw component
+            # responds faster as translation requests increase. Translation and
+            # deliberate turns keep their owner's attack setting; stale gaze/face
+            # state cannot affect a different owner.
+            heading_correction = gaze_heading_correction or facial_heading_correction
+            axis_attack = 0.30 / self._teleop_speed_scale if axis == 2 and heading_correction else attack
+            alpha = 1.0 - math.exp(-max(float(dt), 0.0) / (release if decelerating else axis_attack))
             current[axis] = current[axis] + (target_axis - current[axis]) * alpha
+
+    def _walking_stop_command(self, dt: float, operator_command):
+        """Correct sustained foot drift through actor inputs, without moving the root.
+
+        Keep the operator and filtered command buffers unchanged for recording,
+        gaze release semantics and the independent motion watchdog. Balance still
+        uses the learned legs/waist actor; hands and contact-limited arms retain
+        their normal update order. Preview, step mode and other input profiles
+        bypass this. Measured feet separate stance travel from normal pelvis sway.
+        """
+        if not self._walking_stop_feedback_enabled:
+            self._walking_stop_regulator.reset()
+            return self._base_command
+        requested = tuple(float(value) for value in operator_command)
+        filtered = tuple(float(value) for value in self._base_command)
+        support_pose, yaw = (0.0, 0.0, 0.0), 0.0
+        if not any(abs(value) > 1e-6 for value in requested):
+            base = self._get_g1_base_pose_for_arms()
+            if base is None:
+                raise RuntimeError("Cannot validate walking stop feedback without a measured base pose")
+            support_pose, yaw = self._read_walking_support_pose(), float(base[1])
+        return self._walking_stop_regulator.update(
+            dt=dt,
+            operator_command=requested,
+            filtered_command=filtered,
+            support_pose=support_pose,
+            yaw=yaw,
+            ready=self._physics_ready and self._articulation_health_fault is None,
+            guard_anchor=self._walking_support_anchor,
+        )
 
     def _get_xr_input_device(self, handle: str):
         """Return an OpenXR input device such as /user/hand/left, if XR is active."""
@@ -4214,18 +4545,24 @@ class HumanoidExample(BaseSample):
         )
 
     def _start_behavioral_session(self) -> None:
-        """Open a new recording session: create its folder tree and write metadata.json.
+        """Create a unique recording directory and write its initial metadata.
 
         Layout produced under ~/BehavioralCollection/raw_sessions/:
 
             session_YYYY-MM-DD_HH-MM-SS/
-            ├── metadata.json            (written here, at session start)
-            ├── frames/eye_camera/       (PNG frames appended during the run)
-            ├── behavior.csv             ┐
-            ├── frame_timestamps.csv     │ written by _save_behavioral_data()
-            ├── hand_tracking.csv        │ when the session ends
-            ├── gaze.csv                 │
-            └── object_states.csv        ┘
+            ├── metadata.json
+            ├── frames/eye_camera/
+            ├── behavior.csv
+            ├── frame_timestamps.csv
+            ├── hand_tracking.csv
+            ├── gaze.csv
+            └── object_states.csv
+
+        CSV files are created lazily by periodic worker submissions; closing
+        drains accepted work and retains unsaved rows for inspection. PNG files
+        are written during capture. Metadata records requested settings here;
+        resolved locomotion is updated after robot initialization. A folder or
+        metadata file alone does not establish that samples were recorded.
         """
         if not self._behavioral_data_enabled:
             return
@@ -4276,6 +4613,8 @@ class HumanoidExample(BaseSample):
             "robot_locomotion": getattr(self.g1, "_locomotion", self._g1_locomotion),
             "gesture_walking_enabled": self._gesture_locomotion_enabled,
             "locomotion_input": self._locomotion_input_mode,
+            "gaze_locomotion": self.gaze_locomotion_status() if self._gaze_walking_enabled else None,
+            "facial_locomotion": self.facial_locomotion_status(),
             "optical_hands_only": self._optical_hands_only,
             "pointing_navigation_enabled": self._pointing_navigation_enabled,
             "walking_policy": getattr(self.g1, "walking_policy_name", None),
@@ -4521,9 +4860,9 @@ class HumanoidExample(BaseSample):
         Called every ~2.5 s during play and once at session close. Incremental
         appends reduce buffered data; a force-quit can lose queued/unsaved rows,
         and a stalled disk can retain more than one interval in memory.
-        (Previously the CSVs were only written at scene clear — which never runs
-        when the app window is simply closed, so whole sessions ended up with
-        camera frames but no sensor logs at all.)
+        Queue acceptance transfers ownership of copied rows to the worker;
+        buffers remain intact when a submission is rejected. Disk failures are
+        reported later through ``_collect_behavioral_csv_results``.
         """
         if self._behavioral_session_dir is None:
             return
@@ -4632,9 +4971,10 @@ class HumanoidExample(BaseSample):
     def _capture_eye_camera_frame(self) -> None:
         """Save one PNG frame from the G1 eye camera (~10 Hz) and log it for frame_timestamps.csv.
 
-        Deliberately slower than the 100 Hz sensor logs: PNG encoding is expensive, and
-        the downstream sync tool aligns each frame to the nearest behavior.csv row by
-        sim_time anyway, so a dense frame stream buys nothing.
+        Capture is decimated relative to the 100 Hz scalar logs because PNG
+        encoding runs synchronously here. The timestamp identifies the sampling
+        callback, not a hardware exposure time; the camera may supply its latest
+        rendered image. Downstream alignment uses the nearest behavioral simulation time.
         """
         if self._behavioral_session_dir is None or self._behavioral_frame_dir is None:
             return
@@ -4700,12 +5040,14 @@ class HumanoidExample(BaseSample):
 
         Unlike the arm-teleop path, poses here are logged unconditionally — not gated on
         grip being held — so the dataset always contains raw hand motion whenever
-        tracking is available. valid=0 rows mean the device was absent that sample.
+        tracking is available. ``valid=0`` means no usable pose was available,
+        including an absent device or a present device with invalid tracking.
         """
         left_xr = self._get_xr_input_device("/user/hand/left")
         right_xr = self._get_xr_input_device("/user/hand/right")
 
         def _pose_fields(device):
+            """Serialize a valid world pose as XYZ/WXYZ, or explicit missing fields."""
             pose = self._get_raw_hand_or_controller_pose(device)
             if pose is None:
                 return {
@@ -6325,6 +6667,7 @@ class HumanoidExample(BaseSample):
                 return None
 
             def damped_step(jacobian, residual):
+                """Solve the damped least-squares task correction in joint coordinates."""
                 return jacobian.T @ np.linalg.solve(
                     jacobian @ jacobian.T + damping * damping * np.eye(jacobian.shape[0]), residual
                 )
@@ -6584,12 +6927,13 @@ class HumanoidExample(BaseSample):
         *,
         physics_snapshot: dict | None = None,
     ) -> dict[int, float]:
-        """Turn a desired hand position (body frame, relative to the pelvis) into arm joint targets.
+        """Solve live arm IK, using the measured four-joint model only as fallback.
 
-        A linear inverse of the arm's MEASURED Jacobian, not a hand-tuned gain table. See
-        ARM_IK_PINV above for why: the old gains inverted the vertical axis and flattened
-        the lateral one, so the robot's hand moved down when the operator's went up and
-        barely moved sideways at all.
+        The preferred solve uses all seven arm joints and the live world-frame
+        Jacobian. If it cannot produce targets, the local linear model mirrors
+        the right-arm reference and caps its position offset. That fallback
+        supplies position targets only; it does not track wrist orientation.
+        Both paths still pass through the shared command and contact limiters.
 
         Args:
             side: ``"left"`` or ``"right"``.
@@ -7023,8 +7367,10 @@ class HumanoidExample(BaseSample):
 
         Runs every physics step, before arm/grasp decisions. Each hand independently
         prefers OpenXR hand tracking (per-finger flexion measured from the tracked hand
-        skeleton) and falls back to the controller's trigger. Thumb opposition has
-        its own target. Curls are smoothed, sent to the robot, and recorded.
+        skeleton), then the controller's trigger, then eligible fresh webcam hand
+        landmarks. Thumb opposition has its own target. Requested curls are
+        smoothed before contact limits produce the applied actuator commands;
+        recording keeps requested and applied values distinguishable.
         """
         self._latest_hand_contacts = {"left": [], "right": []}
         if not self._finger_control_enabled or not self.g1 or not self.g1.has_finger_control():
@@ -7229,6 +7575,7 @@ class HumanoidExample(BaseSample):
         positions_by_name = {}
 
         def position(name):
+            """Read each named landmark at most once during this curl measurement."""
             if name not in positions_by_name:
                 positions_by_name[name] = (
                     self._get_hand_joint_position(input_device, name) if name in pose_names else None
@@ -7533,8 +7880,32 @@ class HumanoidExample(BaseSample):
         yaw = stick_yaw if abs(stick_yaw) > abs(button_yaw) else button_yaw
         return forward, yaw
 
-    def _reset_gesture_locomotion(self) -> None:
+    def _reset_gesture_locomotion(self, *, reason: str = "control_reset") -> None:
         """Require a new deliberate gesture after resets, recentering, or faults."""
+        # Stopping must precede optional visual/scene updates, which can fail
+        # during stage teardown without leaving a previous command alive.
+        if self._gesture_locomotion_enabled or self._gaze_walking_enabled:
+            for name in ("_base_command", "_keyboard_command", "_controller_command"):
+                command = getattr(self, name, None)
+                if command is not None:
+                    command[:] = 0.0
+        if self._facial_input is not None:  # FACE reset also updates the HUD after disarming.
+            try:
+                self._facial_input.reset(reason=reason)  # Stop may already have invalidated the toggle's USD handles.
+            except Exception as error:  # Keep the original fault latched and let the walking guard pause the timeline.
+                self._log_physics_step_error("facial reset", error)
+        self._gaze_locomotion.reset()
+        self._hybrid_locomotion.reset()
+        self._hybrid_controller_velocity = (0.0, 0.0, 0.0)
+        self._hybrid_display_status = None
+        self._walking_stop_regulator.reset()
+        self._gaze_eye_valid = False
+        if self._gaze_walking_enabled:
+            status = {"state": "fault"} if self._articulation_health_fault else self._gaze_locomotion.command
+            try:
+                self._gaze_controls.update(status, eye_valid=False)
+            except Exception as error:
+                self._log_physics_step_error("gaze reset display", error)
         self._controller_locomotion.reset()
         self._controller_walking_status = self._controller_locomotion.command.detail
         self._gesture_command = self._locomotion_gesture.reset()
@@ -7557,11 +7928,6 @@ class HumanoidExample(BaseSample):
         self._walking_support_samples = None
         self._walking_support_anchor = None
         self._walking_runaway_time = 0.0
-        if self._gesture_locomotion_enabled:
-            for name in ("_base_command", "_keyboard_command", "_controller_command"):
-                command = getattr(self, name, None)
-                if command is not None:
-                    command[:] = 0.0
 
     @staticmethod
     def _read_gesture_physical_pose(device, name: str, flags: int = 2):
@@ -7930,6 +8296,309 @@ class HumanoidExample(BaseSample):
             self._base_command[:] = 0.0
         self._navigation_scene.hide()
 
+    def _update_hybrid_locomotion(self, dt: float, ray: tuple[Gf.Vec3d, Gf.Vec3d] | None) -> None:
+        """Select gaze or sticks without mixing commands or reserving either hand.
+
+        Left Y walks forward/backward, left X sidesteps and right X turns. Both
+        tracked sticks must first be centered. Diagonal intent is normalized
+        before directional speed scaling by the existing stick controller. A source
+        handoff clears the old filtered command and cancels gaze selection, but
+        never resets the physical stop watchdog. The gaze selector itself enforces
+        fresh look-away after sticks release or disconnect. Preview always emits
+        zero physical intent, including while its controller preview is active.
+        """
+        devices = tuple(self._get_xr_input_device(f"/user/hand/{side}") for side in ("left", "right"))
+        present = any(self._get_hand_input_kind(device) == "controller" for device in devices)
+        left, right = (self._read_tracked_controller_stick(device) for device in devices)
+        tracker = self._eye_gaze_tracker
+        ready = bool(
+            self._physics_ready
+            and not self._timeline_stopped
+            and self._articulation_health_fault is None
+            and tracker is not None
+            and tracker.control_session_ready()
+        )
+        command = self._controller_locomotion.update(
+            left_x=left[1],
+            left_y=left[2],
+            right_x=right[1],
+            left_valid=bool(ready and left[0]),
+            right_valid=bool(ready and right[0]),
+            now_s=time.perf_counter(),
+        )
+        sticks_deflected = bool(
+            (left[0] and max(abs(left[1]), abs(left[2])) > self._controller_locomotion.deadzone)
+            or (right[0] and abs(right[1]) > self._controller_locomotion.deadzone)
+        )
+        selection = self._hybrid_locomotion.select(
+            controller_present=present,
+            controller_valid=bool(ready and left[0] and right[0]),
+            controller_state=command.state,
+            sticks_deflected=sticks_deflected,
+        )
+        self._controller_walking_status = command.detail
+        config = self._gaze_locomotion.config
+        forward, lateral, yaw = command.velocity
+        self._hybrid_controller_velocity = (
+            forward * (config.forward_speed if forward >= 0 else config.backward_speed) / self._teleop_speed_scale,
+            lateral * 0.30,  # Same supported sidestep cap in preview and physical mode.
+            yaw * config.yaw_speed / self._teleop_speed_scale,
+        )
+        self._hybrid_display_status = None
+        if selection.reset_gaze:
+            # Do not let a previous forward command survive a stick turn, and
+            # do not let an accepted gaze step continue after controller takeover.
+            self._base_command[:] = 0.0
+        self._update_gaze_locomotion(dt, ray)
+        if self._articulation_health_fault is not None:
+            self._controller_command[:] = 0.0
+            self._base_command[:] = 0.0
+            return
+        if selection.source == "gaze":
+            return
+        requested = self._hybrid_controller_velocity if selection.source == "controller" else (0.0, 0.0, 0.0)
+        if config.preview:
+            requested = (0.0, 0.0, 0.0)
+        self._keyboard_command[:] = 0.0
+        self._locomotion_brake = False
+        for axis, value in enumerate(requested):
+            self._controller_command[axis] = value
+        if selection.stop_immediately or config.preview or not any(requested):
+            self._base_command[:] = 0.0
+        state = "controller_preview" if config.preview else "controller"
+        if selection.source != "controller":
+            state = "controller_wait" if sticks_deflected else "awaiting_release"
+        self._hybrid_display_status = {
+            "state": state,
+            "target": None,
+            "progress": 0.0,
+            "last_action": None,
+            "detail": selection.detail,
+            "stop_immediately": selection.stop_immediately,
+        }
+        self._navigation_scene.hide()
+        self._gaze_controls.update(self._hybrid_display_status, eye_valid=self._gaze_eye_valid)
+
+    def _read_gaze_locomotion_config(self) -> GazeLocomotionConfig:
+        """Validate optional gaze settings against the direct walking actor's caps."""
+        if not self._gaze_walking_enabled:
+            return GazeLocomotionConfig()
+        preview = os.environ.get("G1_GAZE_PREVIEW", "1").strip().lower()
+        if preview not in ("0", "1", "true", "false", "yes", "no", "on", "off"):
+            raise ValueError("G1_GAZE_PREVIEW must be a boolean (1 for preview, 0 for movement)")
+        heading_hold = os.environ.get("G1_GAZE_HEADING_HOLD", "1").strip().lower()
+        if heading_hold not in ("0", "1", "true", "false", "yes", "no", "on", "off"):
+            raise ValueError("G1_GAZE_HEADING_HOLD must be a boolean")
+        control_mode = os.environ.get("G1_GAZE_MODE", "hold").strip().lower()
+        heading_gain = float(os.environ.get("G1_GAZE_HEADING_GAIN", "3.0"))
+        heading_cap = float(os.environ.get("G1_GAZE_HEADING_MAX_YAW_SPEED", "0.15"))
+        # Validate baseline settings before saturation: min(limit, NaN) can hide
+        # an invalid override. Faster translation needs more heading authority,
+        # but yaw corrections retain the existing absolute velocity bound.
+        for name, value, upper in (
+            ("G1_GAZE_HEADING_GAIN", heading_gain, 5.0),
+            ("G1_GAZE_HEADING_MAX_YAW_SPEED", heading_cap, 0.4),
+        ):
+            if not math.isfinite(value) or not 0.0 <= value <= upper:
+                raise ValueError(f"{name} must be finite and between 0 and {upper}")
+        config = GazeLocomotionConfig(
+            control_mode=control_mode,
+            dwell_s=float(os.environ.get("G1_GAZE_DWELL_S", "0" if control_mode == "hold" else "0.7")),
+            distance_m=float(os.environ.get("G1_GAZE_DISTANCE_M", "0.20")),
+            turn_degrees=float(os.environ.get("G1_GAZE_TURN_DEG", "10")),
+            forward_speed=float(os.environ.get("G1_GAZE_FORWARD_SPEED", "0.60" if control_mode == "hold" else "0.20"))
+            * self._teleop_speed_scale,
+            backward_speed=float(os.environ.get("G1_GAZE_BACKWARD_SPEED", "0.35" if control_mode == "hold" else "0.15"))
+            * self._teleop_speed_scale,
+            yaw_speed=float(os.environ.get("G1_GAZE_YAW_SPEED", "0.40" if control_mode == "hold" else "0.25"))
+            * self._teleop_speed_scale,
+            preview=preview in ("1", "true", "yes", "on"),
+            max_gaze_gap_s=float(os.environ.get("G1_GAZE_MAX_GAP_S", "0.25")),
+            heading_hold=heading_hold in ("1", "true", "yes", "on"),
+            heading_gain=min(9.0, heading_gain * self._teleop_speed_scale),
+            heading_max_yaw_speed=min(0.4, heading_cap * self._teleop_speed_scale),
+            heading_filter_s=0.15 / self._teleop_speed_scale,
+        )
+        if (
+            config.forward_speed > 0.65 * self._teleop_speed_scale
+            or config.backward_speed > 0.35 * self._teleop_speed_scale
+            or config.yaw_speed > 0.40 * self._teleop_speed_scale
+        ):
+            raise ValueError(
+                "Unscaled gaze speeds exceed baseline caps: forward 0.65 m/s, back 0.35 m/s, yaw 0.40 rad/s"
+            )
+        return config
+
+    def _update_gaze_locomotion(self, dt: float, ray: tuple[Gf.Vec3d, Gf.Vec3d] | None) -> None:
+        """Select with fresh eyes and control the base independently of both hands.
+
+        The panels use the last displayed camera transform, matching their USD
+        geometry. The caller supplies this tick's tracked eye ray, independently
+        of the visualization's 50 Hz snapshot and optional head-forward fallback.
+        Motion uses live root pose and velocity; neither grip state nor a held
+        box gates it. Normal balance/contact/arm guards remain downstream.
+        """
+        inhibited = self._gaze_controller_override_enabled and self._hybrid_locomotion.selection.source != "gaze"
+        tracker = self._eye_gaze_tracker
+        target = None
+        if ray is not None:
+            target = self._gaze_controls.hit_test(*ray)
+            if target is not None:
+                visible_target = self._gaze_controls.hit_test(
+                    *ray, max_distance=tracker.control_occlusion_distance(*ray)
+                )
+                # An occluded button is not a verified look-away. Otherwise a
+                # box passing over a held button would silently rearm it.
+                target = visible_target if visible_target is not None else "occluded"
+        base = self._get_g1_base_pose_for_arms()
+        pose = (float(base[0][0]), float(base[0][1]), float(base[1])) if base is not None else None
+        linear_speed = yaw_speed = 0.0
+        if not self._gaze_locomotion.config.preview:
+            linear, angular = self.g1.robot.get_velocities()
+            linear = tuple(float(value) for value in self._first_pose_value(linear))
+            angular = tuple(float(value) for value in self._first_pose_value(angular))
+            if len(linear) != 3 or len(angular) != 3:
+                raise ValueError("Invalid gaze walking velocity dimensions")
+            linear_speed, yaw_speed = math.hypot(linear[0], linear[1]), abs(angular[2])
+        command = self._gaze_locomotion.update(
+            target=target,
+            eye_valid=self._gaze_eye_valid,
+            now_s=time.perf_counter(),
+            dt=dt,
+            pose=pose,
+            linear_speed_m_s=linear_speed,
+            yaw_speed_rad_s=yaw_speed,
+            ready=(
+                not inhibited
+                and self._physics_ready
+                and not self._timeline_stopped
+                and self._articulation_health_fault is None
+                and tracker is not None
+                and tracker.control_session_ready()
+            ),
+        )
+        if inhibited:
+            # Update selection/readiness once, but let the owning input publish
+            # buffers and HUD once. Re-zeroing the filter here on every stick tick
+            # would prevent acceleration; publishing both states would flicker.
+            if command.state == "fault":
+                self._articulation_health_fault = f"gaze walking: {command.detail}"
+                self._pause_faulted_articulation()
+            return
+        self._keyboard_command[:] = 0.0
+        self._locomotion_brake = False
+        for axis, value in enumerate(command.velocity):
+            self._controller_command[axis] = value
+        smooth_release = (
+            self._gaze_locomotion.config.control_mode == "hold"
+            and not self._gaze_locomotion.config.preview
+            and not command.stop_immediately
+        )
+        if not any(command.velocity) and not smooth_release:
+            # Ordinary hold release uses the existing fast release filter.
+            # Tracking/session failures, faults and preview
+            # clear the filter immediately. Standing still retains balance control.
+            self._base_command[:] = 0.0
+        self._navigation_scene.hide()
+        self._gaze_controls.update(command, eye_valid=self._gaze_eye_valid)
+        if command.activated_action is not None:
+            carb.log_info(f"Gaze walking: {command.detail} (selection {command.activation_count})")
+        if command.state == "fault":
+            self._articulation_health_fault = f"gaze walking: {command.detail}"
+            self._pause_faulted_articulation()
+
+    def gaze_locomotion_status(self) -> dict:
+        """Report the active body command and this tick's gaze ray availability.
+
+        Facial gestures use a separate tracking stream. While FACE owns motion,
+        its progress, history and heading accompany its velocity. The gaze HUD,
+        dwell setting and hybrid selector retain their own diagnostics.
+        """
+        face_enabled = self._facial_input is not None and self._facial_input.enabled
+        controller = self._facial_input.controller if face_enabled else self._gaze_locomotion
+        command = controller.command
+        config = controller.config
+        status = {
+            "enabled": self._gaze_walking_enabled,
+            "preview": config.preview,
+            "control_mode": config.control_mode,
+            "eye_valid": self._gaze_eye_valid,
+            "state": command.state,
+            "target": command.target,
+            "progress": command.progress,
+            "last_action": command.last_action,
+            "activation_count": command.activation_count,
+            "requested_velocity": command.velocity,
+            "stop_immediately": command.stop_immediately,
+            "detail": command.detail,
+            "last_stop": controller.stop_diagnostics,
+            "heading": controller.heading_status,
+            "stop_feedback_enabled": self._walking_stop_feedback_enabled,
+            "stop_feedback": self._walking_stop_regulator.status,
+            "last_motion_fault": deepcopy(getattr(self, "_last_walking_fault_snapshot", None)),
+            "dwell_s": self._gaze_locomotion.config.dwell_s,
+            "hud_distance_m": self._gaze_hud_distance_m,
+            "forward_speed": config.forward_speed,
+            "backward_speed": config.backward_speed,
+            "yaw_speed": config.yaw_speed,
+            "distance_m": config.distance_m,
+            "turn_degrees": config.turn_degrees,
+            "back_enabled": config.backward_speed > 0.0,
+            "robot_locomotion": self._g1_locomotion,
+            "fault": self._articulation_health_fault,
+        }
+        if self._gaze_controller_override_enabled:
+            selection = self._hybrid_locomotion.selection
+            status["hybrid"] = {
+                "source": selection.source,
+                "detail": selection.detail,
+                "reset_gaze": selection.reset_gaze,
+                "stop_immediately": selection.stop_immediately,
+            }
+            status["controller_requested_velocity"] = self._hybrid_controller_velocity
+            status["gaze_requested_velocity"] = self._gaze_locomotion.command.velocity
+            if not face_enabled:
+                if self._hybrid_display_status is not None:
+                    status.update(self._hybrid_display_status)
+                status["requested_velocity"] = (
+                    tuple(float(value) for value in self._controller_command)
+                    if self._controller_command is not None
+                    else (0.0, 0.0, 0.0)
+                )
+        else:
+            status["hybrid"] = None
+        if face_enabled:
+            status["source"] = "face"
+        return status
+
+    def set_facial_locomotion_enabled(self, enabled: bool) -> dict:
+        """Explicitly enable or disable facial body input in the facial launcher profile.
+
+        The headset's FACE ON/OFF gaze switch calls the same ownership change.
+        Enabling requires a fresh neutral face before any expression can move.
+        """
+        if self._facial_input is None:
+            raise RuntimeError("Launch with tools/launch_facial_walking.bat to use facial controls")
+        return self._facial_input.set_enabled(enabled)
+
+    def facial_locomotion_status(self) -> dict:
+        """Report face recognition and local transport health without changing control state."""
+        if self._facial_input is None:
+            return {"available": False, "enabled": False}
+        return self._facial_input.status()
+
+    def start_facial_eye_calibration(self) -> dict:
+        """Start all five eye-calibration steps after an explicit operator request."""
+        if self._facial_input is None:
+            raise RuntimeError("Launch with tools/launch_facial_walking.bat to calibrate facial controls")
+        return self._facial_input.start_calibration()
+
+    def cancel_facial_eye_calibration(self) -> dict:
+        """Cancel the guided sequence and leave body commands stopped."""
+        if self._facial_input is None:
+            raise RuntimeError("Facial controls are not available in this launch profile")
+        return self._facial_input.cancel_calibration()
+
     def _update_controller_command(self, dt: float) -> None:
         """Poll XR actions and recording inputs, optionally allowing locomotion.
 
@@ -7942,6 +8611,29 @@ class HumanoidExample(BaseSample):
 
         # Cleared before the inputs are polled; any of them may raise it this step.
         self._locomotion_brake = self._keyboard_brake
+        if self._gaze_walking_enabled:
+            self._update_headset_gait_command(dt)  # Record head motion without using it as intent.
+            try:
+                # Use one fresh eye pose for every control tested during this tick.
+                # A missing pose also applies to all buttons until the next tick.
+                tracker = self._eye_gaze_tracker
+                ray = tracker.read_control_ray() if tracker is not None else None
+                self._gaze_eye_valid = ray is not None
+                if self._facial_input is not None and self._facial_input.update(dt, ray):
+                    return
+                if self._gaze_controller_override_enabled:
+                    self._update_hybrid_locomotion(dt, ray)
+                else:
+                    self._update_gaze_locomotion(dt, ray)
+            except Exception as error:
+                self._articulation_health_fault = f"gaze walking input failed: {error}"
+                self._log_physics_step_error("gaze walking input", error)
+                try:
+                    self._reset_gesture_locomotion(reason="input_fault")
+                except Exception as reset_error:
+                    self._log_physics_step_error("gaze fault reset", reset_error)
+                self._pause_faulted_articulation()
+            return
         if self._controller_walking_enabled:
             self._update_headset_gait_command(dt)  # Preserve the recording clock, never its walking intent.
             self._update_joystick_locomotion()
@@ -7952,7 +8644,7 @@ class HumanoidExample(BaseSample):
             try:
                 self._update_gesture_locomotion()
             except Exception as error:
-                self._reset_gesture_locomotion()
+                self._reset_gesture_locomotion(reason="input_fault")
                 self._controller_command[:] = 0.0
                 self._keyboard_command[:] = 0.0
                 self._base_command[:] = 0.0
@@ -7977,11 +8669,12 @@ class HumanoidExample(BaseSample):
             # stay put, turn to face it -- do nothing at all. Turning in place is safe now
             # that a yaw-only command holds station (see g1.TURN_HOLD_ENABLED).
             forward = 0.0
-        # Reverse is capped separately: the walking policy tracks backward commands at
-        # about 40% and is less stable doing it, so full stick back is not full speed back.
+        # This branch belongs to legacy/avatar input. Physical pointing and
+        # controller profiles return above and apply their own command limits.
+        # Keep the separately configured forward and reverse speed caps.
         speed = self._max_forward_speed if forward >= 0.0 else self._max_backward_speed
         self._controller_command[0] = speed * forward
-        # Strafe. The policy has always taken this; nothing ever sent it.
+        # Convert normalized lateral input to body-frame speed in m/s.
         self._controller_command[1] = self._max_lateral_speed * float(getattr(self, "_latest_stick_lateral", 0.0))
         self._controller_command[2] = self._max_yaw_speed * yaw
 
@@ -8008,7 +8701,7 @@ class HumanoidExample(BaseSample):
             return True
         if self._keyboard_command is None:
             return True
-        if self._gesture_locomotion_enabled:
+        if self._gesture_locomotion_enabled or self._gaze_walking_enabled:
             self._keyboard_command[:] = 0.0
             self._pressed_keys.clear()
             self._keyboard_brake = False
@@ -8059,12 +8752,21 @@ class HumanoidExample(BaseSample):
             self._sub_keyboard = None
 
     def physics_cleanup(self):
-        """Clean up physics resources."""
+        """Release example-owned resources when the host tears down physics.
+
+        Clear can also invoke equivalent cleanup. Subscription removal, session
+        finalization, and setting restoration therefore tolerate repeated calls.
+        """
+        if getattr(self, "_delivery_challenge", None) is not None:
+            self._delivery_challenge.close()
+        if self._facial_input is not None:
+            self._facial_input.close()
         self._restore_controller_xr_tools()
         self._restore_robot_head_xr_orientation()
         self._timeline_navigation_sub = None
         self._timeline_stopped = True
         self._navigation_scene.cleanup()
+        self._gaze_controls.cleanup()
         self._head_camera_update_sub = None
         self._reset_teleoperation_state()
         self._operator_head_visual.clear()

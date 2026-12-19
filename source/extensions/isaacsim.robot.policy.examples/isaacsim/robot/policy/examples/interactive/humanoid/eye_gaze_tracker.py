@@ -155,6 +155,60 @@ class EyeGazeTracker:
 
     # ------------------------------------------------------------------ pose
 
+    def control_session_ready(self) -> bool:
+        """Distinguish eye loss from XR session/display teardown.
+
+        A blink may not interrupt an accepted step, but disabling the XR profile
+        or losing its display/viewport cancels locomotion through readiness.
+        """
+        try:
+            profile = self._xr_core.get_current_profile()
+            return bool(
+                profile is not None
+                and profile.get_name()
+                and profile.is_enabled()
+                and self._xr_core.is_xr_enabled()
+                and self._xr_core.is_xr_display_enabled()
+                and self._xr_core.is_xr_viewport_enabled()
+            )
+        except (AttributeError, TypeError, ValueError, RuntimeError):
+            return False
+
+    def read_control_ray(self) -> tuple[Gf.Vec3d, Gf.Vec3d] | None:
+        """Read currently tracked combined eye input for deliberate controls.
+
+        Unlike the optional visualization, this never substitutes head direction
+        or an inferred VALID-only pose. Query the device on every control tick;
+        ``latest`` is a throttled scene-raycast snapshot, not an input latch.
+        The installed XR descriptor has no capture timestamp or confidence, so
+        the caller can bound polling gaps but cannot prove hardware sample age.
+
+        Returns:
+            Stage-space origin and unit direction, or None without tracked eyes.
+        """
+        try:
+            if not self.control_session_ready():
+                return None
+            for handle in self.UNIFIED_DEVICES:
+                device = self._xr_core.get_input_device(handle)
+                for name in self.POSE_CANDIDATES:
+                    pose = read_world_pose(device, name, tracked_only=True)
+                    ray = self._matrix_to_ray(pose) if pose is not None else None
+                    if ray is not None:
+                        return ray
+        except (AttributeError, TypeError, ValueError, RuntimeError):
+            return None
+        return None
+
+    def control_occlusion_distance(self, origin: Gf.Vec3d, direction: Gf.Vec3d) -> float | None:
+        """Return the nearest non-robot collider for a control ray.
+
+        A failed query blocks selection instead of allowing a hidden button
+        through an object. Nonphysical gaze panels are absent from the query.
+        """
+        hit = self._raycast(origin, direction)  # Ask physics on every check, including after a previous error.
+        return 0.0 if hit is None else hit[1]  # Block a failed query. A successful miss has no distance limit.
+
     def _describe_input_devices(self) -> str:
         """One-line inventory of the session's XR input devices for the missing-eye-device warning.
 
@@ -290,16 +344,22 @@ class EyeGazeTracker:
 
     # --------------------------------------------------------------- raycast
 
-    def _raycast(self, origin: Gf.Vec3d, direction: Gf.Vec3d):
+    def _raycast(
+        self, origin: Gf.Vec3d, direction: Gf.Vec3d
+    ) -> tuple[Gf.Vec3d | None, float | None, str | None] | None:
         """Select the closest non-robot collider from an all-hit scene query.
 
         Cast from the eye, not 35 cm in front of it. Filtering every returned hit
         preserves nearby objects and works through multiple self-colliders without
         advancing the ray into or through a valid target. Results are not sorted.
+
+        Return None if the query fails. A successful query with no eligible
+        colliders returns (None, None, None), so a clear ray can be used again.
         """
         best = (None, None, None)
 
         def on_hit(hit):
+            """Keep the nearest finite hit after excluding known robot paths."""
             nonlocal best
             path = self._decode_hit_path(hit)
             if path and (path == self._robot_root_path or path.startswith(self._robot_root_path + "/")):
@@ -325,8 +385,9 @@ class EyeGazeTracker:
             query = get_physics_scene_query_interface()
             query.raycast_all(tuple(origin), tuple(direction), self._max_distance, on_hit, False)
         except Exception as error:
-            self._warn_raycast_broken_once(error)
-        return best
+            self._warn_raycast_broken_once(error)  # Throttle logs independently of the current query result.
+            return None  # Discard partial hits because a closer obstruction might have been missed.
+        return best  # A complete query supplies a clear ray or the closest eligible hit.
 
     def _warn_raycast_broken_once(self, error: Exception) -> None:
         """Surface a broken scene-query API once instead of failing silently forever."""
@@ -334,8 +395,8 @@ class EyeGazeTracker:
             return
         self._raycast_error_logged = True
         carb.log_warn(
-            f"EyeGazeTracker: gaze raycast failed ({error!r}) — collision info (hit marker, "
-            "box highlight, gaze_hit_* columns) is disabled until this is fixed"
+            f"EyeGazeTracker: gaze raycast failed ({error!r}). Discarding this result. "
+            "Control selection requires a successful query. Future queries will retry automatically."
         )
 
     def _decode_hit_path(self, hit) -> str | None:
@@ -433,6 +494,7 @@ class EyeGazeTracker:
         carb.log_info(f"EyeGazeTracker: created gaze-ray visuals under {self._ray_root_path}")
 
     def _set_visuals_visible(self, visible: bool) -> None:
+        """Toggle the ray root or mark removed visuals for recreation on a later update."""
         if not self._visuals_created:
             return
         stage = omni.usd.get_context().get_stage()
@@ -613,7 +675,8 @@ class EyeGazeTracker:
             self._next_update_time += periods * self._update_period
 
         origin, direction = ray
-        hit_position, hit_distance, hit_path = self._raycast(origin, direction)
+        hit = self._raycast(origin, direction)  # Rendering shares the query code with control selection.
+        hit_position, hit_distance, hit_path = hit if hit is not None else (None, None, None)  # Clear failed hits.
         hit_valid = hit_position is not None
 
         self.latest = GazeSample(

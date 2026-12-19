@@ -1,5 +1,199 @@
 # Changelog
 
+## HumanoidBehavior direct hold-gaze direction switching — 2026-11-09
+
+- Switch directly between valid gaze buttons in hold mode without an intervening
+  look-away. Zero dwell selects the new request in the same callback; a positive
+  dwell setting starts fresh on the new target. Existing physical command smoothing
+  still applies.
+- Preserve look-away rearming after startup/reset, tracking/session loss, occlusion,
+  callback gaps and controller handoff. Step-mode busy/rearm behavior is unchanged.
+- Pass 1,068 offline tests in 15.973 seconds. In the stopped Isaac scene, verify
+  all four panel hit regions and 24 isolated direction-pair checks (12 movement
+  selector, 12 preview) using synthetic pose/input. Apply no synthetic commands
+  to the robot. Dynamic-physics and headset acceptance of the new transition
+  remain unverified. Earlier entries describe preceding revisions.
+
+## HumanoidBehavior faster hybrid walking and sidestepping — 2026-11-08
+
+- Increase default hold requests to 0.60 m/s forward and 0.35 m/s backward, keeping
+  0.40 rad/s turning. Preserve explicit environment overrides and the existing
+  step-mode defaults of 0.20/0.15 m/s and 0.25 rad/s.
+- Enable hybrid left-stick X for sidestepping up to 0.30 m/s, alongside left Y
+  forward/backward and right X turning. Normalize diagonal translation input before
+  applying directional limits. Keep the separate controller profile unchanged.
+- Retain centered-stick arming, gaze/stick handover interlocks, anchored preview,
+  hand/controller fallback, stopping feedback and existing physics guards.
+- Pass 1,062 offline regressions in 13.613 seconds plus hybrid preview/movement
+  checks. Preview has zero sampled base movement and 1,348 input/arm/finger updates.
+  Movement runs 18.40 simulation seconds / 3,680 callbacks; 0.30 m/s left/right
+  requests yield 17.11/18.64 cm in 1.215 seconds. Diagonals progress along both
+  expected axes with normalized caps; neutral/tracking-loss interlocks pass.
+  Final two-second root envelope is 1.44 mm, with final native speed 0.000718 m/s
+  and zero raw/filtered requests.
+- Exercise production controller-grip arm IK and trigger-driven fingers using
+  synthetic XR devices and real simulation physics. Hardware/optical tracking,
+  real wall-time input gaps and loaded grasping remain unvalidated.
+- Pass the separate faster gaze check in all four directions with 5,967 normal
+  input/arm/finger callbacks. Mean held forward/backward speeds are 0.355/0.275 m/s
+  against 0.60/0.35 m/s requests; left/right means are 0.310/0.358 rad/s against
+  0.40 rad/s requests. Back holds for 2.530 simulation seconds, others 1.525–1.530;
+  every release is observed for five seconds, with final planar speed at most
+  0.003395 m/s. Forward eye loss clears requested/filtered commands; others use
+  look-away. Inputs are synthetic, arms neutral and no payload is carried; the
+  measured sideways offsets do not establish a perfectly straight path.
+  Earlier entries describe prior configurations.
+
+## HumanoidBehavior hybrid gaze and controller input — 2026-11-08
+
+- Keep gaze locomotion while allowing tracked controller sticks to override it:
+  left Y controls forward/backward, right X controls turning, and left X is ignored.
+  Use configured gaze speed limits; retain sidestepping in the separate controller
+  walking profile. Require both tracked sticks to center before stick movement.
+- Cancel gaze, including an accepted step, when sticks take ownership. Release or
+  controller tracking loss requests zero; gaze requires a fresh valid look outside
+  all buttons before selection resumes. Show STICKS, STICK PREVIEW or CENTER STICKS
+  in the HUD. Anchored preview never moves from stick input.
+- Default `G1_GAZE_CONTROLLER_OVERRIDE=1` and launcher `G1_OPTICAL_HANDS_ONLY=0`,
+  preserving explicit opt-outs. Each hand prefers optical tracking, with current
+  controller grip/trigger fallback for arm motion and independent finger closure.
+  Neutral mixed hand/controller input does not block gaze. Retain stopping feedback
+  and existing motion/fall guards.
+- Pass 1,058 offline regressions in 13.331 seconds and separate hybrid preview and
+  movement simulation checks. Preview has zero root translation/rotation with 686
+  normal arm and finger updates. Both modes verify grip-controlled arm IK,
+  trigger-driven fingers, gaze/stick handover interlocks and ignored left X.
+  Inputs are synthetic XR devices; simulation physics and production hand controls
+  are real. Hardware use and loaded grasping remain acceptance checks. Prior entries
+  below describe the earlier input configuration.
+
+## HumanoidBehavior support-based stopping feedback — 2026-11-08
+
+- Investigate a support-aware motion-guard pause 9.54 simulation seconds after
+  release, with the robot upright and box contact active: root/support net speeds
+  were 0.182/0.183 m/s and stance excursion was 0.151 m. Retain the fault snapshot
+  through Pause/Reset; the recording does not establish the source of the drift.
+- Add physical hold-mode feedback that captures foot-centroid position and sole
+  heading after one simulation second of normal braking. Apply deadbands and
+  smoothing, with correction caps of 0.20 m/s and 0.30 rad/s through the walking
+  actor. Preserve root pose/force behavior, hand control and operator buffers;
+  existing motion guards still see raw intent and retain their thresholds.
+  `G1_GAZE_STOP_FEEDBACK=0` disables feedback for diagnostics.
+- Pass 1,019 offline regressions in 12.521 seconds and a 68.75-simulation-second,
+  13,750-tick recorded-input replay. Final two-second root/support envelopes are
+  3.09 mm / below 0.001 mm, with final native root speed 0.00438 m/s. Early support
+  travel at 1.4 seconds after zero is 2.15 cm versus baseline 7.18 cm; both pass.
+- The replay includes earlier bimanual Box 21 support and a 1.87 cm lift, but late
+  contacts are shelf-only. It does not reproduce the original late Box 20 fault or
+  validate sustained carrying. Recorded `cmd_*` fields omit separate corrective actor input;
+  inspect `gaze_locomotion_status()['stop_feedback']` for it.
+- Pass all four faster physical directions with two-second holds and five-second
+  release observations, without faults. At requested 0.40/0.25 m/s and 0.40 rad/s,
+  mean held speeds are 0.252/0.178 m/s forward/back and 0.320/0.374 rad/s left/right;
+  final native planar speed is at most 0.0011 m/s per action. Use real gaze geometry
+  with synthetic eyes and neutral arms; Forward eye loss clears intent. Hardware
+  gaze and higher-speed loaded carrying remain unvalidated.
+
+## HumanoidBehavior faster continuous gaze movement — 2026-11-08
+
+- Increase requested hold-mode defaults to 0.40 m/s forward, 0.25 m/s backward and
+  0.40 rad/s yaw. Retain step-mode defaults of 0.20/0.15 m/s and 0.25 rad/s, and
+  preserve explicit speed overrides. Actual movement per wall second still depends
+  on simulation performance and the walking controller's physical response.
+- Pass 1,001 offline regressions, including launcher mode/default/override coverage,
+  and apply the faster configuration to the live instance without an observed
+  health fault or callback error. Dedicated higher-speed physical and carrying
+  validation remains pending; earlier physical results use the prior speed profile.
+
+## HumanoidBehavior gaze translation heading feedback — 2026-11-08
+
+- Capture robot yaw at the start of Forward/Back in both gaze modes and request
+  bounded corrective yaw through the existing walking controller while active.
+  Keep explicit turns unchanged; hold release/eye loss ends the correction with
+  the movement request. Do not pin/teleport the robot or change camera pose.
+- Default heading feedback to enabled, with gain 3.0/s and a 0.15 rad/s correction
+  cap; preserve explicit environment overrides. Filter heading error over 0.15
+  simulation seconds and apply a 0.5-degree deadband.
+- Paired physical checks pass all four actions with feedback off and gain 3.0/s,
+  observing each release for five simulation seconds without faults. Forward
+  heading error decreases from 3.20° to 1.31° right; reverse sideways drift remains
+  about 3.6 cm despite improved heading. Inputs are synthetic, arms neutral and
+  no payload is carried. Pass 999 offline regressions with the final gain-3.0
+  default, including launcher default/override coverage. Earlier results predate feedback.
+
+## HumanoidBehavior immediate gaze activation — 2026-11-08
+
+- Default hold mode to zero activation delay: the first valid tracked button hit
+  starts the request, including a quick glance, with no dwell ring. Preserve an
+  explicit dwell override; a positive value restores the delay and progress ring.
+  Step mode keeps its 0.7-second default and bounded movement behavior.
+- Remove the duplicate pelvis-settling gate and its four-second auto-pause from
+  hold mode. A valid look-away requests zero and rearms; invalid tracking requires
+  a subsequent valid look-away. Keep the existing release smoothing and independent
+  support-aware unintended-motion, balance/fall and runaway guards. Step mode
+  retains measured settling and its timeout.
+- Pass 990 offline regressions and actual-scene preview/physical checks for
+  immediate activation of all four controls with synthetic eyes. Three-second
+  holds continue past the old bounded goals; every release is observed for five
+  simulation seconds without a fault. Forward eye loss immediately clears the
+  filtered command; arm/finger updates continue. Hardware gaze and payload
+  acceptance remain separate; earlier results below apply to delayed activation.
+
+## HumanoidBehavior hold-to-move gaze controls — 2026-11-08
+
+- Default the gaze profile to `G1_GAZE_MODE=hold`: after the 0.7-second dwell,
+  continue translation or turning only while the same button remains fixated.
+  Looking away, changing buttons, or losing valid eye tracking requests a stop;
+  actual braking remains physical. Both optical hands retain manipulation control.
+- Preserve anchored preview on every launcher invocation, with physical movement
+  enabled only by a first `--move`. Preserve an explicit `G1_GAZE_MODE=step` override
+  for the previous measured 0.20 m steps and 10-degree turns. Distance and angle
+  settings apply only to step mode; continuous turns use the configured yaw speed.
+- Permit bounded balance sway with low measured drift as an alternative settling
+  criterion, retaining the existing deadline and independent physics guards.
+- Pass 981 offline regressions and actual-scene hold preview/movement checks.
+  All four physical actions continue beyond the old 20 cm/10-degree limits;
+  Back and both turns settle after look-away, and Forward settles after simulated
+  eye loss with an immediate zero command. The run has no latched fault and retains
+  arm/finger updates. Inputs are synthetic; hardware gaze and payload acceptance
+  remain separate. Earlier results below describe step mode.
+
+## HumanoidBehavior eye-gaze walking — 2026-11-08
+
+- Add four stereo scene buttons with a configurable 0.7-second dwell and progress
+  rings. Selection requires tracked combined-eye input; head-forward visualization
+  cannot activate controls. Each selection fires once and requires look-away to rearm.
+- Add anchored preview and explicit physical movement profiles through
+  `tools/launch_gaze_walking.bat`. Short measured steps/turns use the existing
+  GR00T controller, preserve independent arm/finger updates, and stop automatically.
+- Retain busy-command rejection, bounded motion/settling, and existing physics
+  health guards. XR shutdown cancels motion; eye loss cancels only unfinished dwell.
+  Occluded buttons cannot rearm, and UI failures cannot prevent stopping.
+- Add deterministic control, real-USD panel, input ownership, and launcher tests,
+  plus an isolated actual-scene validator with synthetic eye descriptors. Hardware
+  gaze usability and loaded two-hand carrying remain separate acceptance checks.
+- Pass 965 standalone humanoid regressions, including both optical hands changing
+  arm targets and finger curls during an active gaze command. Actual-scene preview
+  holds the base fixed; all four unloaded physical actions reach their measured
+  targets and stop. Side-panel rendering is checked from the robot camera.
+
+## HumanoidBehavior documentation cleanup — 2026-11-04
+
+This fork-only documentation update does not change the extension version,
+controller behavior, physics settings, policy weights, recording formats, or
+historical validation results.
+
+- Explain the custom G1 lifecycle, control ownership, coordinate/time conventions,
+  and retained fallback paths in source comments and docstrings.
+- Correct the extension overview and on-screen descriptions of physical grasping,
+  the robot-head view, and experimental pointing destinations.
+- Clarify launch profiles, local recording semantics, and the boundary between
+  implemented data collection and the planned learning pipeline.
+- Validate the cleanup with 891 standalone humanoid regressions before and after
+  the edits. Executable Python syntax trees and launcher commands match the prior
+  checkpoint, except for four corrected UI instruction strings; comments and
+  docstrings are the only other source changes.
+
 ## HumanoidBehavior fork changes — 2026-09-07
 
 This section records changes in this repository fork. It does not introduce an

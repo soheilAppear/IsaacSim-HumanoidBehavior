@@ -4,15 +4,35 @@ Control a **Unitree G1 with Inspire five-finger hands** in Isaac Sim using Quest
 controllers or optical hand tracking. The project records hand input, robot joints,
 gaze, object states, and images for later analysis and learning experiments.
 
+The gaze and facial locomotion profile is designed for box handling with both
+hands occupied. Eye fixation or a held facial expression requests body movement,
+while optical hand tracking continues to control the arms and fingers.
+Project-specific work connects these inputs to the humanoid, handles input
+switching and stopping, and provides calibration, headset feedback, and validation
+tools. NVIDIA's pretrained balance and walking policies execute the body commands.
+
+This repository is a fork of NVIDIA Isaac Sim. The custom application lives in
+the modified `isaacsim.robot.policy.examples` extension and the project host tools;
+the rest of the simulator source tree supplies the underlying platform. The VR
+launchers load this extension into an installed Isaac Sim 6.1 application, so
+operating the project does not require building the whole simulator.
+
 [![Isaac Sim 6.1 default](https://img.shields.io/badge/Isaac%20Sim-6.1.0%20default-76b900.svg)](https://github.com/isaac-sim/IsaacSim)
 [![Python 3.12](https://img.shields.io/badge/Python-3.12-blue.svg)](tools/run_humanoid_tests.py)
 [![License](https://img.shields.io/badge/License-Apache--2.0-yellow.svg)](LICENSE)
 
 [Setup and controls](HUMANOID_VR_CONTROL.md) ·
+[Gaze and squint walkthrough](docs/gaze-and-squint.md) ·
+[Squint and wink experiments](docs/gesture-lab.md) ·
+[Gesture practice and retries](docs/gesture-recovery.md) ·
+[G1 control and delivery walkthrough](docs/humanoid-system-walkthrough.md) ·
 [Recorded demos](#recorded-g1-demos) ·
 [Developer guide and validation](docs/humanoid-control.md) ·
 [Performance](docs/humanoid-control.md#performance-and-cpu-physics) ·
-[Learning pipeline](learning/README.md)
+[Learning pipeline](learning/README.md) ·
+[Optional EEG development](#eeg-teleoperation-development) ·
+[Facial locomotion](#facial-expression-locomotion) ·
+[Warehouse delivery challenge](#warehouse-delivery-challenge)
 
 [![G1 carton lift beside the operator's webcam view](docs/readme/g1-carton-lift-webcam.png)](docs/readme/g1-quest-webcam-highlights.mp4?raw=true)
 
@@ -20,7 +40,66 @@ gaze, object states, and images for later analysis and learning experiments.
 — selected moments from **20 September 2026**, with the robot view and operator webcam
 side by side. Silent, **1× wall-clock speed**; cuts separate the four demonstrations.
 
+## Warehouse delivery challenge
+
+Pick up one marked carton with both hands, carry it to the left rack, and set it down inside the cyan bay. The same route works as a repeatable shelf-replenishment task for gaze, face, or joystick locomotion. Timing starts when the carton lifts clear of the pickup shelf.
+
+![Spectator view of a scripted delivery showing the G1 and the marked route around the workbench](docs/readme/warehouse-delivery.png)
+
+From PowerShell in the repository root, start the walking scene:
+
+```powershell
+.\tools\launch_warehouse_delivery.bat --move
+```
+
+For practice, start a fresh session with the command below. It skips the extra
+dataset camera, PNG capture, and behavioral CSVs. The headset view, gaze and
+facial movement, hand controls, and delivery scoring still run. Use the command
+above when you want to record a dataset.
+
+```powershell
+.\tools\launch_warehouse_delivery.bat --move --no-recording
+```
+
+Connect the Quest Pro with Steam Link. In Isaac, open **Window → Examples → Robotics Examples → Policy → Humanoid**, select **LOAD**, and press **Play**. If needed, start **Virtual Reality Experience** from **Window → Rendering → XR**. Use the gaze buttons or enable **FACE** as usual. If the G1 shelf scene is already playing, `python tools/warehouse_delivery.py start` adds the same challenge immediately.
+
+1. On the center rack's upper deck, lift the carton above the amber **LIFT BOX** sign at least **5 cm**.
+2. Back away from the pickup shelf and follow the **cyan floor arrows** around the workbench to **DELIVER HERE** on the left rack. If you keep facing the shelves, the marked route runs **2.85 m backward**, **3.67 m left**, then **4.99 m forward**. Approach the upper deck from the open front and keep the carton inside the cyan corners.
+3. Set the carton down upright and release both hands. After it stays still for **0.6 simulated seconds**, the receiving sign shows your time and the pickup sign shows your best.
+
+The whole carton must fit inside the marked pad at its actual angle.
+Turning it 90° swaps which edge has room to move. On the current pad,
+`Box_20` fits 6 cm off center along Y at 90° but overhangs at zero yaw.
+
+Use the Humanoid example's **Reset** for another attempt. It returns the props to their starting positions and keeps the best time for this scene. `python tools/warehouse_delivery.py status` prints the phase, completed deliveries, best time, and the last placement's distance from the center of the bay in centimeters. `python tools/warehouse_delivery.py off` removes the signs and ends the scoring session.
+
+The scorer reads the designated carton's physics pose and grip evidence from the existing hand controls. In two scripted Isaac trials, the test supplied carry velocity and grip evidence, released the carton under gravity, and scored each settled placement once. The trials took **10.11** and **12.07 simulated seconds**. Reset retained the faster time. A separate PhysX check found **81 cm** of body clearance along the marked route in the starting layout. A full hand-tracked delivery through that aisle still needs a wearer trial. [Scored placement](docs/readme/warehouse-delivery-result.png) · [Native validation script](tools/validate_warehouse_delivery.py)
+
 ## Current behavior
+
+Choose the operating mode before loading a scene. The base launcher is stationary
+unless walking environment overrides are already set; the controller walking
+launcher selects physical walking. The compatibility name
+`launch_gesture_walking.bat` also selects controller walking. Optical pointing
+navigation remains available through the explicit setup below. EEG acquisition
+and the webcam preview are separate host applications and do not drive the robot.
+
+The experimental [gaze-button profile](#gaze-buttons-with-both-hands-free) leaves
+both hands available for manipulation, with optical/controller fallback and a
+controller-stick movement override. It starts with an anchored preview;
+physical walking requires a separate launch with `--move`.
+
+The [facial-expression profile](#facial-expression-locomotion) shares the
+gaze launcher's scene, joystick override and hand controls.
+Quest Pro squint, wink, and mouth signals request walking, sidestepping, and turning while
+both hands remain available. Hold an expression to move and relax to stop, with an
+explicit in-headset facial-control toggle and an anchored preview for initial checks.
+
+Use [the operating guide](HUMANOID_VR_CONTROL.md) for launch and controls,
+[the developer guide](docs/humanoid-control.md#runtime-and-data-flow) for the control
+path, and [the validation record](docs/validation/isaac-sim-6.1.md) for dated evidence.
+Results quoted below describe their recorded configuration; they are not a new
+acceptance run of every later revision.
 
 The default is **stationary manipulation**. A world constraint anchors the robot's
 pelvis while its arms and fingers remain controllable. Walking, turning, keyboard
@@ -37,14 +116,16 @@ launcher is an alias for it.
 | Pickup | Experimental physical contact grasping with bounded finger targets; objects must be held by fingers and friction, with no hand-to-object fixed joint |
 | Camera | Stabilized robot frame follows travel; HMD orientation rotates the view and its eye offset around the measured neck. Torso roll/pitch, gait bob, and real-world head translation are excluded |
 | Gaze | Existing eye-tracking and highlighting behavior is retained; recordings label real eye input separately from HMD-forward fallback |
+| Gaze buttons | Experimental gaze controls activate immediately and move while fixated; look away to stop. Controller sticks can override gaze, and optical/controller hand input remains available. Anchored preview is the default |
+| Facial locomotion | Experimental Steam Link OSC input maps a two-eye squint to Forward, winks to turns, and lip expressions to sideways/backward movement while held. Facial input starts off, with a gaze-operated on/off toggle. Anchored preview is the default; wearer acceptance is pending |
 | Physics | CPU: 100 Hz stationary / 200 Hz walking; rendering requests 90 Hz stationary / 60 Hz walking |
 | Recording | Enabled by default: sensor CSVs, metadata, and a PNG image sequence |
-| Experimental walking | Left stick moves forward/backward/sideways; right stick turns. Grip/trigger manipulation and optical hands remain available; controller face buttons/stick clicks are unused, and blue pointing navigation is disabled but retained |
+| Controller walking | Left stick moves forward/backward/sideways; right stick turns. Grip/trigger manipulation and optical hands remain available; controller face buttons/stick clicks are unused, and blue pointing navigation is disabled but retained |
 
 Inspire has six independent hand actuators. Distal knuckles are coupled, so it cannot
 reproduce every human knuckle angle or finger-splay movement separately.
 
-The latest source passed **888 offline tests**. Earlier controller replays passed all
+The recorded 20 September controller update passed **888 offline tests**. Earlier controller replays passed all
 six physical walking directions, release/loss/rearm checks, three Stop/Play cycles
 and two Pause/Play cycles. The neck-anchored head and eye-arc camera passed 25 native
 XR pose checks; ten desktop first-person views, including steep downward and
@@ -209,6 +290,9 @@ are unchanged; head-view rotation is described above.
 
 ## Recorded G1 demos
 
+The [gaze and facial recording guide](HUMANOID_VR_CONTROL.md#recording-gaze-and-facial-locomotion)
+describes short demonstrations of the current controls and simultaneous box handling.
+
 ### 20 September — robot and operator views
 
 Four curated excerpts show a carton lift, hand/finger movement, factory walking and
@@ -261,10 +345,12 @@ and the later live tracking recovery. A full
 Isaac Sim source build is optional. For Quest Pro, keep the working OpenXR runtime and gaze setup;
 the documented working connection uses SteamVR with Steam Link.
 
-1. Clone this fork's teleoperation branch and fetch its Git LFS assets:
+1. For a new checkout with warehouse delivery, facial locomotion, gaze buttons
+   and the EEG tools, clone this branch and fetch its Git LFS assets. If you already have
+   this branch checked out, continue with the installed simulator in step 2.
 
    ```powershell
-   git clone --branch TeleopG1Sim https://github.com/soheilAppear/IsaacSim-HumanoidBehavior.git
+   git clone --branch experiment/warehouse-delivery https://github.com/soheilAppear/IsaacSim-HumanoidBehavior.git
    cd IsaacSim-HumanoidBehavior
    git lfs install
    git lfs pull
@@ -274,8 +360,10 @@ the documented working connection uses SteamVR with Steam Link.
    `C:\Users\Soheil\Downloads\isaac-sim-standalone-6.1.0-windows-x86_64` by default.
    For another location, set `$env:ISAAC_DIR = "C:\path\to\isaac-sim"` in PowerShell.
    See [Installation](HUMANOID_VR_CONTROL.md#installation) for manual launch options.
-3. Save any stage changes, close the previous Isaac session, connect the headset,
-   and run:
+3. Save any stage changes, close the previous Isaac session, and connect the
+   headset. For facial or gaze locomotion, follow the [facial preview
+   instructions](#start-the-humanoid-in-preview). For stationary manipulation, run
+   the standard launcher.
 
    ```powershell
    .\tools\launch_isaac_vr.bat
@@ -379,6 +467,519 @@ before curling and opposing side contact before lift. Its live grip-only trial
 failed the palm-contact gate and stopped before curling or lifting.
 See the [validation record](docs/validation/isaac-sim-6.1.md#shelf-pickup-attempts-remain-failed).
 
+### Gaze buttons with both hands free
+
+Save your work and close Isaac, then run from this repository's root directory.
+Start with the anchored preview to check actual eye tracking and button placement:
+
+```powershell
+$env:G1_GAZE_MODE = 'hold'
+$env:G1_GAZE_DWELL_S = '0'
+$env:G1_OPTICAL_HANDS_ONLY = '0'
+$env:G1_GAZE_CONTROLLER_OVERRIDE = '1'
+.\tools\launch_gaze_walking.bat
+```
+
+Open **Window → Examples → Robotics Examples → Policy → Humanoid**, click **LOAD**,
+then **Play**. If the headset view is not already active, open **Window → Rendering
+→ XR**. Use **Virtual Reality Experience** and **OpenXR** if they are not already
+selected, preserve the working runtime settings, and click **Start XR**.
+Side panels follow the view while leaving its center free. Look
+between the buttons first to arm selection, then look at a button to activate it
+**immediately**. Even a quick glance activates it; there is no dwell ring at the
+default zero delay. Keep looking to sustain the request; look away to end it.
+In hold mode, look directly at another valid button to request its direction
+immediately, without first looking between buttons. Physical acceleration and
+braking still apply. A positive dwell setting starts a fresh delay for the new button.
+Preview shows this interaction without moving the anchored base, including when
+using sticks. Each hand prefers optical tracking; when the current input is a
+controller, hold its grip to move the arm and use its trigger to close the fingers.
+Grip release holds the arm while trigger closure remains independent. Webcam input
+does not substitute. Eye tracking must be enabled, calibrated and exposed by the
+VR runtime to select gaze buttons; a head-direction fallback cannot activate them.
+
+The panels now sit **0.45 m forward of the camera**, reduced from 1 m, with uniform
+scaling to preserve their angular size and spacing from the center eye. This puts
+them in front of more carried boxes while keeping the view center clear. To adjust
+their depth, set `$env:G1_GAZE_HUD_DISTANCE_M='0.45'` before launching; the supported
+range is **0.35–2 m**, using a finite value. The panels remain real, depth-tested
+geometry: an object in front of a panel can still hide it and block selection.
+After such an occlusion, look outside all buttons, then return to a visible button
+to rearm movement.
+
+A physics query failure also blocks selection for that query. Isaac retries
+on the next check. Once the view is clear, look away and back to rearm.
+A transient failure no longer requires restarting the tracker.
+
+After checking the preview, exit Isaac and relaunch for physical movement:
+
+```powershell
+$env:G1_GAZE_MODE = 'hold'
+$env:G1_GAZE_DWELL_S = '0'
+$env:G1_OPTICAL_HANDS_ONLY = '0'
+$env:G1_GAZE_CONTROLLER_OVERRIDE = '1'
+.\tools\launch_gaze_walking.bat --move
+```
+
+Load the scene again, click **Play**, and **Start XR** if needed. Look at
+**Forward**, **Back**, **Turn left**, or **Turn right** and keep looking to continue
+that movement. **Look away to stop.** Invalid/lost eye tracking also requests a
+stop; physical braking takes time. The launcher's experimental
+`G1_TELEOP_SPEED_SCALE=3` requests **1.80 m/s forward, 1.05 m/s backward, and 1.20 rad/s
+turning** in hold mode. It multiplies the configured baseline speeds once; it does
+not promise three times the measured movement. Actual speed per wall second depends
+on simulation performance and gait. Set `$env:G1_TELEOP_SPEED_SCALE='1'` before
+launching to restore baseline **0.60/0.35 m/s** and **0.40 rad/s** requests. Step mode
+baseline values remain **0.20/0.15 m/s** and **0.25 rad/s**, also multiplied by the
+selected scale. Startup/reset and recovery from
+tracking loss, occlusion, session loss or a callback interruption still require a
+valid look outside all buttons before gaze can activate again. Direct switching
+applies only to uninterrupted valid hold input. Both hands remain available while
+looking at a button. These are experimental
+motion requests, not guaranteed achieved speeds or stopping distances;
+physical braking, gait and contact affect the outcome. Live gaze usability, shelf
+pickup and loaded transport still require validation. See the
+[operating guide](HUMANOID_VR_CONTROL.md#gaze-buttons-with-both-hands-free) for
+configuration and the preview/movement distinction.
+
+For controller movement, first center both tracked sticks. **Left stick up/down**
+requests forward/backward motion; **left stick left/right** requests sidestepping
+up to **0.30 m/s**; **right stick left/right** turns. Diagonal translation input is
+normalized before applying the directional speed limits. Forward/backward and
+turning use the unscaled gaze settings, normally **0.60/0.35 m/s** and **0.40 rad/s**;
+joystick acceleration is unchanged. The separate controller walking profile
+keeps its existing speeds and layout. Sticks
+override/cancel gaze, including an accepted step. Release or tracking loss requests
+zero; before using gaze again, provide a fresh valid look outside all buttons and
+then return to a button. The HUD shows **STICKS**, **STICK PREVIEW**, or **CENTER
+STICKS**. Neutral mixed hand/controller input does not block gaze.
+
+The launcher defaults to `G1_OPTICAL_HANDS_ONLY=0` and
+`G1_GAZE_CONTROLLER_OVERRIDE=1`, preserving explicit overrides. Set the first to
+`1` for optical-only manipulation, or the second to `0` for eye-only locomotion.
+These switches are independent. **Native validation passed all four directions at
+the experimental 3× gaze request profile**, using synthetic gaze and real simulation
+physics. Forward ended its held interval **1.63°** from its initial heading, within
+the **3°** end-of-hold limit; peak sampled error was **3.30°**, so this does not mean
+the heading always stays within 3°. Peak sideways deviation was **3.49 cm forward /
+4.64 cm backward**, within the **5 cm** test envelope. Release/tracking-loss stopping passed. Measured
+mean held speeds were **0.463/0.690 m/s forward/backward** and **0.567/0.693 rad/s
+left/right**. These are achieved speeds in simulation time, not three times baseline
+performance. The run had no payload and does not validate live headset input or box
+carrying. The following gaze measurements predate this faster profile.
+**Direct hold switching passed 1,068 offline tests
+in 15.973 seconds.** A stopped-scene check verified all four panel hit regions and
+24 isolated direction transitions using synthetic input; no synthetic command was
+applied to the robot. Dynamic-physics and headset acceptance of this new transition
+remain unverified. **Before that change, the new speeds and hybrid sidestepping passed
+1,062 offline regressions in 13.613 seconds and hybrid preview/movement checks.**
+Preview had zero sampled base translation/rotation. Left/right 0.30 m/s requests
+produced **17.11/18.64 cm** of travel in 1.215 simulation seconds; diagonals moved
+along both expected axes with normalized input. Neutral/tracking-loss interlocks,
+controller-grip arm IK and trigger-driven fingers passed. The final two-second
+root-position envelope was **1.44 mm**. The separate faster gaze check also passed
+all four directions: mean held speeds were **0.355/0.275 m/s forward/backward**
+and **0.310/0.358 rad/s left/right**, below the nominal **0.60/0.35 m/s** and
+**0.40 rad/s** requests. Each release was observed for five simulation seconds;
+maximum final planar speed was **0.0034 m/s**. Forward eye loss cleared requested
+and filtered commands. These checks used synthetic XR devices and real simulation
+physics; the gaze run used neutral arms and no payload. They do not validate
+hardware/optical tracking, wall-time input gaps, loaded grasping or perfectly straight travel.
+The results below predate hybrid input.
+
+Physical hold mode now uses bounded foot-support feedback after a stop request:
+after one simulation second of normal braking, a fixed foot-centroid/sole-heading
+reference helps correct subsequent stance drift through the walking actor. Normal
+pelvis sway alone does not request corrective steps. Both hands remain independent,
+and the existing motion/fall guards still supervise the original operator request.
+`G1_GAZE_STOP_FEEDBACK=0` disables this experimental assistance for diagnostics.
+The latest residual-motion incident was real foot drift during a box interaction,
+not the earlier removed gaze settling timer; see the
+[pause diagnosis](HUMANOID_VR_CONTROL.md#walking-pauses-after-looking-away-near-a-box).
+
+Before hybrid input, the stopping change passed **1,019 offline regressions** and a **68.75-second
+simulation-time replay** of recorded walking/hand inputs with real physics and
+contacts. The final two-second foot-position envelope was below 0.001 mm, with a
+3.09 mm root envelope. The approximate replay did **not** reproduce the original
+late two-handed box load or pause; it is bounded-stopping coverage, not confirmation
+that the original loaded failure is resolved. Hardware box handling remains an
+acceptance check.
+
+Those earlier four gaze controls also passed physical checks at the faster **0.40/0.25 m/s and
+0.40 rad/s** requested speeds with stopping feedback enabled: two-second holds,
+five-second release observations, and simulated Forward eye loss. Final planar
+speed was at most **0.0011 m/s** after each release. These checks used synthetic
+eyes and neutral arms; carrying at these speeds remains unvalidated. The older
+heading-comparison measurements below used the earlier speed profile.
+
+Forward and Back capture the robot's heading when each movement starts and request
+bounded corrective turning while active. This uses the existing physical walking
+controller; explicit turns keep their normal behavior. With the default gain of
+3.0/s, a paired synthetic-eye run reduced Forward's heading error from 3.20° right
+to 1.31° right. Back's heading error also decreased, while its sideways drift was
+essentially unchanged. **999 offline regressions passed** before the hold-speed increase.
+Heading hold does not guarantee a straight path.
+
+The default is `G1_GAZE_MODE=hold` with `G1_GAZE_DWELL_S=0`. An explicit positive
+dwell, such as `$env:G1_GAZE_DWELL_S='0.7'`, restores the delay and progress ring.
+Set `$env:G1_GAZE_MODE='step'` and `$env:G1_GAZE_DWELL_S='0.7'` before launching
+to retain one **0.20 m movement** or **10° turn** per selection with a
+**0.7-second dwell**; in that
+optional mode, the accepted movement finishes even after looking away, unless a
+controller-stick override cancels it. Distance
+and angle settings apply only to step mode. An explicit dwell override applies
+to either mode.
+
+**Before heading feedback, 990 offline regressions passed.** The actual-scene preview passed immediate
+activation, and all four physical directions passed with synthetic eyes. Each
+release was observed for five simulation seconds without a fault; simulated eye
+loss immediately cleared Forward's command. Arm/finger updates continued. Live
+eye tracking and carrying a gripped box remain separate acceptance checks.
+
+### Facial-expression locomotion
+
+Use this mode to walk the simulated G1 while both hands carry a box. **FACE OFF**
+gives body control to the four gaze buttons. **FACE ON** hides those buttons and
+gives body control to facial expressions. In that mode you can watch the box
+throughout a turn or a step. Looking at the box, or looking farther away, has no
+bearing on facial movement. Optical hands continue to control the arms and fingers.
+A deliberate joystick input can take over body control.
+
+#### Start the humanoid in preview
+
+1. Connect the Quest Pro to the PC through **Steam Link**. Enable **Eye Tracking**
+   and **Natural Facial Expressions** on the headset and grant Steam Link access.
+   In **SteamVR → Settings → Advanced Settings → Steam Link**, enable OSC, eye
+   data sharing, and face data sharing. Set the OSC output to **9015 (ALT)**.
+   Close any other face-data receiver using that port.
+2. From PowerShell in the repository root, launch the anchored preview for practice.
+
+   ```powershell
+   .\tools\launch_facial_walking.bat --preview --no-recording
+   ```
+
+3. In Isaac, open **Window → Examples → Robotics Examples → Policy → Humanoid**.
+   Select **LOAD**, then **Play**. If the scene is missing from the headset, open
+   **Window → Rendering → XR**, choose **Virtual Reality Experience**, and select
+   **Start XR**.
+4. Check the eye panel. **DEFAULT** means the launcher settings are in use.
+   **CALIBRATED** means personalized thresholds are in use. With either, look at
+   **FACE OFF** for **0.7 seconds** to enable facial control, look away, and
+   relax your face with both eyes open for **0.25 seconds** to arm it. If the panel
+   shows **CALIBRATE FWD**, you can still enable FACE and turn with either wink.
+
+Preview keeps the base anchored and shows which command the controller would
+send. You can try the starter settings or your saved eye profile immediately.
+Leave the box on the table while checking the gestures. The practice option
+skips dataset recording. Selecting **CALIBRATE** explicitly starts a new eye fit.
+
+| Hold this expression | Body command | What to watch for |
+|---|---|---|
+| Gently narrow both eyes | Forward | Keep both eyes partly open. Hold both squint bars at or above gold for 0.35 s. |
+| Wink left or right | Turn toward the winked side | Keep the opposite eye open. With the launcher defaults, a clean left wink confirms in 0.18 s and a clean right wink in 0.25 s. If both eyes close first, hold the one-sided wink for 0.50 s. |
+| Move lips left or right | Sidestep toward that side | Start with both eyes open. A deliberate wink takes priority over lip motion. |
+| Pucker lips | Backward | Hold the pucker with both eyes open to start. |
+| Relax the active expression | Stop request | After tracking loss, open both eyes and relax for 0.25 s to rearm. |
+
+#### Check a gentle squint in preview
+
+The panel separates **eye closure** (used for winks and blinks) from **lid
+tightening** (used for Forward). Each bar is a normalized Quest signal from 0 to
+1. Gold marks activation, blue marks release, and red on a closure bar shows how
+far that eye may close during a wink of the other eye.
+
+1. Relax both eyes. The panel should show **NEUTRAL**. Blink normally with both
+   eyes. That should send no turn command.
+2. Make a short, gentle squint and release before **0.35 seconds**. **SQUINT
+   UNCONFIRMED** can appear, but Forward should stay inactive. If either eye
+   drops below its gold marker during confirmation, timing starts over. **PARTIAL
+   SQUINT** with **LEFT SQUINT BELOW GOLD** or **RIGHT SQUINT BELOW GOLD**
+   identifies which lid still needs a little more tightening. Keep both eyes
+   partly open. A small difference in closure is allowed when both eyes are
+   within their calibrated open ranges.
+3. Repeat and hold the same gentle squint. **SQUINT CONFIRMED** means the
+   controller accepted Forward. You can ease the effort and keep moving while both
+   bars stay above blue. Relax until either bar reaches blue to request a stop.
+4. Try each wink on its own. After turning, relax both eyelids before starting
+   a fresh squint. Once each direction works, pick up a box in preview and repeat.
+   A clear squint has priority over the incidental lip tension that can accompany
+   a grip. **LAST TURN RIGHT** reports an earlier request. Watch the current
+   command to tell when a turn starts and ends.
+
+A two-eye blink can pause an active Forward request. If both lid-tightener
+signals stay held, opening the eyes into the allowed squint range starts a fresh
+0.35-second confirmation to resume. After a blink, holding just one eye clearly
+closed for 0.50 seconds can select a turn. Switch **FACE OFF** before speaking
+if you want to avoid mouth-driven commands.
+
+#### Calibrate eyes in the headset
+
+Switch facial movement off to show **CALIBRATE** on the left. Look away and
+then fixate on the button for **0.7 seconds**. While **FACE ON** controls the
+robot, the eye bars stay visible and the calibration button is hidden. The
+default squint mapping, a playing timeline, and an active XR session are required.
+Calibration measures eye closure and lid tightening. Lip sidesteps and pucker
+use the live lower-face signals and the configured mouth thresholds. You can
+check those commands in preview after the five eye prompts. You can leave the box on the table.
+The robot's body receives zero movement requests while hand tracking continues.
+
+Follow the spoken cues and the countdown. Each row starts with **5 seconds to
+prepare**. The whole sequence takes about **47 seconds**.
+
+| Order | Prompt | During the measurement |
+|---|---|---|
+| 1 | Relax both eyes | Rest your face normally for 4 s to establish your baseline. |
+| 2 | Blink normally | Blink naturally several times over 6 s. |
+| 3 | Hold left wink | Close your left eye and keep the right open for 4 s. |
+| 4 | Hold right wink | Wink your right eye naturally for 4 s. Let the left eye soften as it usually does. |
+| 5 | Small easy squint | Gently narrow both eyes for 4 s at an effort you could sustain while walking. |
+
+During the blink prompt, let both eyes reopen between ordinary blinks. This
+phase accepts fresh readings at up to 120 Hz so brief closures can be captured.
+The four steady-expression phases use a 30 Hz limit.
+
+To cancel, look away from the button with valid gaze for **0.3 seconds**, then
+look at **CANCEL** for **1.5 seconds**. An interrupted fixation restarts the
+cancel timer. Completion, cancellation, and failure all leave **FACE OFF**.
+
+A successful fit sets separate left/right wink and squint thresholds and saves
+them with aggregate measurements in `output/eye_calibration_profile.json`.
+The next launch loads that file. The starter squint markers are **0.30 to
+start** and **0.15 to release**. Calibration sets the markers using the gap
+between your relaxed and deliberate signals, so the two eyes can have different
+values. A completed relaxed phase can reveal that a previous profile would start
+Forward at rest or prevent FACE from arming. The panel then shows **CALIBRATE FWD**. A
+successful full calibration restores squint Forward. Meanwhile, enable FACE to
+turn with winks or use lip controls when mouth tracking is available.
+One lid can tighten less than the other. Calibration can use that smaller rise
+if it is repeatable above rest and the other lid gives a clear signal. If only
+the squint fails and both turns passed, **WINKS READY** means you can turn
+as soon as you enable FACE. During the right wink and squint prompts, settle into a comfortable
+hold. A few relaxed readings at either end are allowed. A new fit requires one
+continuous interval with both lids above their markers and rejects a squint that
+crosses a wink activation gate. Calibration discards individual samples at the
+end of each run. Older summary-only profiles cannot prove that the two lids
+qualified at the same time. Repeat **CALIBRATE** in preview if a squint
+occasionally turns the robot or fails to start Forward. Each new fit also
+checks the original blink and relaxed samples against both turn directions.
+If a blink starts like a wink, repeat the prompt with both eyes blinking
+together. A failed fit cannot install those conflicting turn thresholds.
+
+See [the gaze and squint walkthrough](docs/gaze-and-squint.md) for the source
+lines behind each decision, reproduced failures and the next wearer test.
+
+#### Reproduce a squint that turns the G1
+
+Use Python 3.10 or newer from the repository root. This preview experiment
+uses the same recognition code as FACE. It needs no headset, Kit or extra packages.
+
+```powershell
+python tools/run_gesture_lab.py --sweep
+```
+
+Open the printed `report.html` and `sensitivity.html` paths. The first compares
+the original commands with an experimental rule that can withhold a disputed turn.
+The second shows how pulse length and sampling rate change the decision.
+At 60 Hz the guard withheld 30 unintended turns in 90 synthetic squint cues.
+It also missed ten deliberate winks with the same readings. **Every withheld
+squint turn remained a missed Forward request.** Live movement is unchanged.
+See [the experiment, timing limits and opt-in headset protocol](docs/gesture-lab.md).
+
+#### Practice a missed gesture in preview
+
+Run `.\tools\launch_gesture_practice.bat` on Windows. Load the G1, enable
+**FACE** and relax both eyes. The launcher selects anchored hold mode for
+gaze and FACE, disables dataset recording and accepts no movement flag.
+If the panel asks you to relax, wait for **REPEAT YOUR GESTURE** before
+trying once more. **CHECK TURN DIRECTION** means a turn is already active
+in preview. The advice leaves the selected direction unchanged.
+
+Without Isaac Sim, run `python -B tools/run_gesture_lab.py --recovery`.
+The [practice guide and annotated source map](docs/gesture-recovery.md)
+explain how to separate a lost gaze ray from a failed expression, inspect
+the last 24 changes and compare visible hints with silent observation.
+
+#### Enable walking in the simulation
+
+After the preview checks, exit Isaac and relaunch from the same directory.
+
+```powershell
+.\tools\launch_facial_walking.bat --move
+```
+
+Load **Policy → Humanoid**, press **Play**, start XR, and enable **FACE** again.
+The default is hold-to-move. At the default speed scale of 3, the controller
+requests **0.60 m/s forward**, **0.45 m/s backward or sideways**, and **0.75
+rad/s turning**. The facial command ramps up over **0.30 seconds** after
+recognition. Actual travel depends on the simulated gait and contacts. Select
+**FACE ON** again to turn facial control off and restore the gaze buttons.
+
+#### If the input looks wrong
+
+| What you see | What to check |
+|---|---|
+| **CALIBRATE FWD** | Resting lid tension overlaps the saved squint range. Winks and tracked lip movements remain available. Run the five-phase eye calibration to restore squint Forward. |
+| **EYES ONLY. LIPS OFF** | Winks and squint Forward use the eye stream. Sidesteps and Back require fresh mouth data. Check Natural Facial Expressions, Steam Link face sharing, and the lower-face sensors for lip commands. |
+| **WAITING FOR STEAM LINK EYE DATA** | Isaac is waiting for fresh eye packets. Keep the headset awake and connected to the PC in Steam Link. If the message persists, check SteamVR eye and face sharing and OSC output port **9015 (ALT)**. Once the eye bars respond, relax briefly to arm movement. |
+| **LOW EYE TRACKING CONFIDENCE** | Eye packets are arriving, but the headset reports a weak eye signal. Check headset fit and that the inner eye sensors are clear. |
+| **CHECK FACE TRACKING** | The receiver lacks valid input for movement. Check headset fit, Steam Link sharing, and whether another receiver is using port 9015. |
+| **LEFT ABOVE WINK LIMIT** during a right wink | The left eyelid closed past the red marker from your right-wink fit. Relax, then use your usual right wink. The two eyes have separate limits. |
+| **CHECK HEADSET AUDIO** | Check Windows output to **Speakers (Steam Streaming Speakers)**. To select another speech output, set `G1_FACE_CALIBRATION_AUDIO_DEVICE` to its exact name or ID before launch. The visual prompts continue. |
+| Calibration ends early | Read the phase and reason on the panel. Reconnect for **CONNECT HEADSET AND RETRY**, or resume Play for **SIMULATION PAUSED**, then explicitly select **CALIBRATE** again. |
+
+To change panel distance, set `$env:G1_FACE_EYE_HUD_DISTANCE_M='1.8'` before
+launch (range **0.35–2.0 m**). The four gaze buttons use a separate depth setting.
+To use mouth opening for Forward, set `$env:G1_FACE_FORWARD_GESTURE='jaw'`.
+Set it back to `squint` for guided eye calibration.
+[Operator guide and tuning options](HUMANOID_VR_CONTROL.md#facial-tuning-and-checks).
+
+#### How the code turns face data into movement
+
+| Source | Responsibility |
+|---|---|
+| [Steam Link receiver](source/extensions/isaacsim.robot.policy.examples/isaacsim/robot/policy/examples/interactive/humanoid/face_tracking_input.py) | Reads OSC on loopback. Validates full-face input and independently checks eye freshness and confidence for calibration and eye-driven controls. |
+| [Eye calibration](source/extensions/isaacsim.robot.policy.examples/isaacsim/robot/policy/examples/interactive/humanoid/eye_calibration.py) | Times the labeled phases, checks signal separation, fits per-eye thresholds, and checks whether resting eyes contradict a profile. |
+| [Facial recognizer](source/extensions/isaacsim.robot.policy.examples/isaacsim/robot/policy/examples/interactive/humanoid/facial_locomotion.py) | Resolves wink, squint, and lip priority. Confirms a new gesture, maintains a held request, and releases it. |
+| [Scene integration](source/extensions/isaacsim.robot.policy.examples/isaacsim/robot/policy/examples/interactive/humanoid/facial_locomotion_integration.py) | Connects the FACE toggle, calibration, and recognizer to the existing humanoid body controller while arm and finger updates continue. |
+| [Headset panel](source/extensions/isaacsim.robot.policy.examples/isaacsim/robot/policy/examples/interactive/humanoid/facial_controls_scene.py) | Renders eye-strength bars, threshold markers, gesture confirmation, calibration prompts, and interruption reasons. |
+
+On **25 November 2026**, **1,410 offline regression tests passed** using Isaac
+Sim's Python. The suite checks that a brief bilateral spike sends no Forward
+command, a sustained squint activates once, easing the squint maintains a
+confirmed hold, and relaxing requests a stop. It also covers ordinary blinks,
+both winks, and accidental calibration cancellation. The regional tracking
+checks send left and right wink commands with mouth confidence at zero, then
+verify both lip sidesteps after full tracking and neutral arming return. Additional
+checks cover short blinks during calibration, wink turns with squint Forward
+disabled, gentle squints with unequal open-eye readings, and continued motion
+when the operator looks where the calibration button would be in FACE OFF.
+
+In Isaac with a calibrated profile and synthetic eye signals, slightly uneven
+relaxed eyes armed the controller without requesting movement. One gentle
+squint moved the G1 **0.35 m forward**. The same hold continued as mouth
+tracking dropped out and returned. Relaxing cleared the velocity request.
+
+An isolated Isaac run also measured robot motion with synthetic face signals
+and a restricted squint profile. Eye-only winks turned the G1 **43° left** and
+**33° right**. With full tracking, lip movements produced **0.29 m left** and
+**0.33 m right**. A sustained squint sent no Forward request. The robot then
+idled for **61 simulated seconds** without tripping the motion guard. Repeated
+recognition while wearing the Quest Pro and carrying a box still needs a live
+check. To run the same [offline test suite](tools/run_humanoid_tests.py) from
+PowerShell, point `ISAAC_DIR` at your extracted installation and use its Python.
+
+```powershell
+$env:ISAAC_DIR = "$env:USERPROFILE\Downloads\isaac-sim-standalone-6.1.0-windows-x86_64"
+& "$env:ISAAC_DIR\python.bat" .\tools\run_humanoid_tests.py
+```
+
+<details>
+<summary>Earlier facial locomotion tests and headset observations</summary>
+The **18 November 2026 relaxed-eye and calibration-stream correction** follows a
+saved attempt that lost fresh tracking during the blink phase at **18.672 seconds**.
+Its completed relaxed-eye phase contained **71 samples**, with median left/right
+lid-tightener values around **0.112 / 0.094**, above the old saved activation levels
+of **0.050 / 0.05054**. Those settings could classify relaxation as a squint.
+That revision required a successful new full calibration before FACE could resume.
+Eye-only calibration validity and specific interruption feedback address the
+software handling. Live tracker reliability and movement recognition still need
+wearer verification. At that revision, 1,373 offline tests passed in 38.250
+seconds. The live scene showed **RECALIBRATE** and **CALIBRATE EYES** with
+**FACE OFF** after detecting the saved baseline mismatch. The interrupted run
+did not produce replacement thresholds.
+
+The **earlier 18 November 2026 calibration correction** retained all five steps on every
+run. A few ordinary blinks could previously contaminate the relaxed or held-gesture
+percentiles and reject otherwise separated gestures. Bounded blink filtering now
+handles those interruptions while retaining genuine overlap and tracking checks.
+Failure labels identify the rejected gesture, and the last failure's aggregate
+diagnostics survive retry and cancellation. That earlier light-squint profile
+started near **0.05** on each lid-tightener channel. The later relaxed-eye evidence
+required its replacement. This earlier revision passed **1,353 offline tests in
+39.621 seconds**, followed by **59 focused tests** for calibration feedback.
+Both wink steps and fresh neutral fitting were verified with simulated input.
+
+The historical **16 November 2026 eye-panel and calibration update** passed **1,332 offline
+tests** and native physical checks of all six directions at speed scale 3.
+Squint Forward continued with concurrent lip and pucker signals. Arm and finger
+updaters each ran **11,120 times**. Six rendered synthetic panel states were checked
+for bar/threshold readability, wink-blocker feedback, calibration prompts, and
+completion feedback. A local five-stage eye calibration completed on
+**16 November 2026** and saved personalized thresholds. Actual right-wink reliability
+and squint Forward while carrying a gripped
+box remain live acceptance checks.
+The latest panel check verified its 1.8 m depth, fixed 0.70 m width, and stereo
+calibration button hit alignment in the running scene. The five eye-only phases
+are loaded and ready for explicit calibration.
+The left-side button was visually checked in the native renderer. The operator
+confirmed hearing the Steam Streaming Speakers audio check. Gentler threshold
+fitting, older-profile adjustment, spoken cue timing/state changes, and audio
+failure feedback are covered by regressions. That November 16 profile's squint activation
+values are approximately **0.206 left / 0.223 right**. Repeatable recognition and
+loaded manipulation remain live acceptance checks.
+
+The **15 November 2026 squint update** passed **1,265 offline tests** and a native
+physical run of all six directions at the 3× request profile. Squint Forward held,
+paused during a blink, reconfirmed, and stopped through the existing controller.
+Arm and finger updaters each ran **11,117 times**. The run used synthetic facial
+signals. Wearer recognition and box carrying with squint Forward await a live check.
+
+The following recorded checks used the previous **jaw-opening Forward** mapping.
+An **11 November 2026** eight-second connection probe received valid face data on
+**755 of 758 polls**, with both reported confidence values at **1.0**. This verifies
+the connection during that interval. Guided hardware checks recognized the four
+mouth-command mappings; mouth-left was also observed with the adjusted threshold.
+A later live check observed **left-turn activation** with the new 0.5-second
+post-blink rule and valid tracking. This is one successful observation, not a
+repeatability result; reliable left/right wink operation remains unverified. Earlier
+attempts began by closing both eyes, which the previous rule blocked. Per-expression
+thresholds are available in the
+[operator tuning guide](HUMANOID_VR_CONTROL.md#facial-tuning-and-checks); the launcher
+uses starter thresholds from the local Quest Pro preview observations. Recheck them
+after headset-fit changes. The pending-wink, closer-HUD, and held-mouth eye-noise updates passed
+**1,247 offline tests** and native physical checks for **all six facial commands**
+at the 3× request profile with a **0.30-second attack**. Each direction paused on
+ambiguity and resumed the same held expression after confirmation. Arm and finger
+updaters each ran **10,914 times**. All four mouth movements continued with both eye
+closures at **0.16** after confirmation. The right-wink confirmation fixture passed;
+the right-turn route measured **0.946 radians** of right rotation. Translation
+stayed within the **3° held-end / 6° sampled peak / 5 cm cross-track** limits;
+Forward measured **1.48° / 3.02° / 3.27 cm**. The route used one-second holds and a
+2.5-second backward hold (the
+initial 1.5-second route was refused for insufficient lateral clearance beside the
+table; collision checks stayed enabled). These simulated-input checks do not
+establish a measured speed increase, repeatable wearer recognition, or box carrying.
+The live zero-command balance limitation remains unresolved; see the
+[operator validation record](HUMANOID_VR_CONTROL.md#facial-tuning-and-checks).
+The approved right-side calibration supplied separate right-eye and right-lip
+settings. A separately approved verification recording contained **2,004 valid
+samples out of 2,004**. Its offline replay, supplied with synthetic XR readiness,
+now recognizes one uninterrupted right-turn hold from **9.134 to 17.118 seconds**, then
+one right sidestep at **25.242 seconds**. The continuation margin removes the prior
+brief eye-threshold interruption without weakening the starting condition. Accompanying mouth
+movement during the wink did not trigger a sidestep, and 1,007 neutral samples sent
+no command.
+XR was off during that recording, so this verifies the calibrated recognizer against
+the recorded facial signals rather than end-to-end headset locomotion.
+A later approved **30-second anchored XR preview** received **855/855 valid and
+ready samples**. It selected one right turn and maintained it across **263 observed
+samples spanning 8.45 seconds**, despite accompanying right-lip movement. The turn
+stopped when the opposite eye closed; 334 neutral-weight samples produced no
+selection. This is one live recognition check, not a repeatability result or a
+physical walking/box-carrying check.
+An approved **14 November** preview recording contained **1,723 valid observations
+out of 1,733** and two brief right-turn previews. The wearer did not hear its spoken
+cues, so the intended prompt windows cannot support calibration; no thresholds
+were changed from it. Replaying it with the confirmation fix produced the same
+events, so the reported right-turn issue is not established as resolved. Audio was
+subsequently confirmed audible, but the wearer deferred another recording.
+In the HUD, **HOLD R WINK** means confirmation, **RUNNING** means an active movement
+request, and **LAST TURN RIGHT** is history that can remain after movement stops.
+The separately reported unsolicited Isaac GUI exits remain unresolved; see the
+[recorded exit evidence](HUMANOID_VR_CONTROL.md#isaac-window-exits-unexpectedly).
+
+</details>
+
 ### Retained pointing navigation
 
 **Walking is opt-in; the normal launcher remains stationary.** The pretrained
@@ -386,7 +987,7 @@ NVlabs GR00T-WholeBodyControl G1 balance/walk models command 15 leg/waist joints
 while both arms and fingers retain teleoperation. These are upstream models;
 this repository does not train them. This is GR00T **Whole-Body Control**, rather
 than the GR00T foundation/VLA model. The following describes the retained
-**left-hand pointing** profile, which is disabled in both walking launchers.
+**left-hand pointing** profile, which is disabled in the controller and gaze launchers.
 To select it explicitly for development, close Isaac and run:
 
 ```powershell
@@ -747,8 +1348,9 @@ time; behavior, hand, gaze, and object rows remain nominally **100 Hz in both mo
 Recording intervals adjust to the physics timestep, so 200 Hz walking physics does
 not double those log rates. Gaze queries remain 50 Hz and their latest result is reused.
 Periodic CSV flushes use one background writer with up to eight pending batches;
-disk I/O no longer runs in the physics callback. Orderly cleanup drains accepted
-writes, but an interrupted process can still lose queued or unflushed rows.
+CSV batch writes run on that worker; PNG encoding and saving still run in the
+physics callback. Orderly cleanup drains accepted writes, but an interrupted
+process can still lose queued or unflushed rows.
 
 Gaze hits record the collider intersected by the supplied ray; they are observations
 of the gaze signal, not a guarantee of human intent. Grasp mode must accompany each
@@ -764,17 +1366,169 @@ passes operator checks, the [next research phase](HUMANOID_VR_CONTROL.md#next-re
 investigate gaze and hand/finger velocity as intent cues. Velocity is not measured
 finger pressure. A new intent-training pipeline is not implemented yet.
 
+## EEG teleoperation development
+
+The `eeg-brainbit-teleoperation-dev` branch starts from `eeg-brainbit-teleop`
+(the `TeleopG1Sim` snapshot at `c5af61c3`). Its first milestone is a standalone
+**BrainBit / BrainBit 2 four-channel recorder and command-preview panel**. It does not send
+movement commands to Isaac Sim. The existing VR launchers remain the robot-control
+entry points.
+
+Set up an isolated environment using a normal 64-bit Python 3.10, 3.11, or 3.12
+installation, outside Isaac Sim's Python:
+
+```powershell
+py -3.11 tools/brainbit_setup.py
+tools\launch_brainbit_teleop.bat --source synthetic
+```
+
+The synthetic demo cycles through artificial rest/forward/left/right signals.
+It is labeled **SYNTHETIC** in both the panel and recording. To connect the real
+headband, close other applications using it and run:
+
+```powershell
+tools\launch_brainbit_teleop.bat --source brainbit
+```
+
+If several headbands are found, select one with `--address AA:BB:CC:DD:EE:FF`.
+Acquisition checks contact resistance before switching to EEG: these devices
+measure the two modes separately. BrainBit 2 channels are reordered using their
+reported channel identifiers and sample-array indices. The panel shows the age of the
+preflight resistance measurement. Live acquisition defaults to **no configured
+decoder**, so it displays signal quality while producing no command.
+
+If acquisition fails or disconnects, the preview closes on the next refresh.
+The launcher finalizes the recording with the failure reason, even when no
+duration was set.
+
+Sessions are stored locally in Git-ignored `.eeg/sessions/` directories:
+
+- `eeg.csv`: raw O1/O2/T3/T4 values in volts, packet counters, host receipt clocks,
+  estimated sample times, detected gaps, and manual task labels.
+- `events.jsonl`: connection changes, contact snapshots, labels and preview decisions.
+- `metadata.json`: source, settings, clock anchor, counters, and completion/failure state.
+
+Sample timestamps are estimates from the nominal 250 Hz packet counter and callback
+receipt time. They are not hardware timestamps or verified synchronization with
+Isaac Sim; retain both clocks when aligning recordings. Packet loss is recorded
+without interpolation. A task label describes what the operator intended and
+never changes the prediction. Recordings are local and are not uploaded.
+The native counter is preserved: modulus 2048 for the original device and the
+SDK's unsigned 32-bit counter for BrainBit 2. Device details are saved in session
+metadata. NeuroSDK also creates a local, Git-ignored `logs/sdk_log.log` file.
+
+To follow instructions while wearing VR, use the offline Windows speech helper.
+Keep the existing EEG recorder running; this helper reads its files without
+connecting to the headband or changing Isaac. First list outputs and play a test:
+
+```powershell
+.eeg\venv\Scripts\python.exe tools\brainbit_audio.py devices
+.eeg\venv\Scripts\python.exe tools\brainbit_audio.py --device "Speakers (Steam Streaming Speakers)" test
+```
+
+Use the exact output name shown on this PC (for example, the Oculus output instead
+of Steam when appropriate). Confirm the test is audible inside the headset before
+starting the spoken resting sequence:
+
+```powershell
+.eeg\venv\Scripts\python.exe tools\brainbit_audio.py --device "Speakers (Steam Streaming Speakers)" rest --seconds 30 --settle 10
+```
+
+The sequence speaks preparation/start/end cues and stays silent during the timed
+rest interval. `say "Your message"` speaks an individual instruction. Output
+selection and speech volume apply only to the helper; Windows defaults are not
+changed. This is instruction playback, not a microphone or voice-command listener.
+Separate timestamped markers are saved under `.eeg/guidance/`; raw CSV labels are
+unchanged. A marker records requested rest, not verified stillness or EEG quality.
+Timestamps are host software times, not measured audio onset or hardware synchronization.
+The helper requires a fresh real-device recording, pins that session, and aborts
+if it ends or becomes stale. Use `--session PATH` after `rest` when multiple
+recorders are active. Ctrl+C or creating an empty `cancel` file in the printed
+guidance directory cancels the sequence. This helper never commands robot motion.
+
+The optional `--target forward=12 --target left=15 --target right=20` mode previews
+an **experimental SSVEP frequency-template match** using O1/O2. It requires
+independently timed external stimuli; this tool supplies no flashing targets.
+The scores are spectral fits, not calibrated probabilities of movement intent.
+Natural rhythms and movement artifacts can resemble targets. No human decoding
+accuracy, motor-imagery control, or headset comfort has been established.
+
+Preview qualification requires a contiguous two-second window and additional
+fresh evidence. Stale, missing, duplicated, malformed, flat or gross-artifact
+input clears the candidate. Disconnection or a full callback queue ends acquisition;
+the tool does not reconnect automatically. These checks are prototype heuristics.
+
+Preview diagnostics now separate each channel's constant voltage offset, changing
+linear baseline, fitted mains component, and remaining fluctuations. A constant
+offset alone no longer triggers the former ±500 µV raw-voltage rejection. The
+full-window calculation jointly fits a linear trend and a 60 Hz sine/cosine pair;
+use `--line-frequency 50` or `--line-frequency off` when appropriate. This is a
+fixed-frequency least-squares fit, not a general band-pass filter. Raw CSV values
+and the centered raw waveform display remain unchanged.
+
+Large changing baselines, abrupt residual changes, and flat/repeated samples still
+block previews. A strong fitted mains component is reported as `interference`
+and prevents command qualification even when the remaining waveform is small.
+The display shows these measurements separately; passing prototype limits does
+not establish clean brain activity or reliable intent detection. The broad 1 V
+input sanity bound is not a validated hardware clipping limit. Target templates
+use the same conditioning and omit harmonics overlapping the removed mains
+frequency. Settings and measurements are retained with session events. Restart
+the EEG app to load these changes; editing the files does not update a running app.
+
+For a finite console run and the standalone EEG regression tests:
+
+```powershell
+tools\launch_brainbit_teleop.bat --source synthetic --headless --duration 20
+.eeg\venv\Scripts\python.exe -m unittest discover -s tools/tests -p "test_eeg*.py" -v
+```
+
+The initial milestone passed **76 standalone EEG tests**, a full synthetic command
+cycle, and desktop-panel inspection. A live BrainBit 2 check on 2 November 2026
+recorded **11,320 samples per channel at 250 Hz**, with no detected packet gaps,
+duplicates, or restarts. It exercised native channel reordering and counters beyond
+2048. O1/O2 contact readings were unavailable and the signal triggered artifact
+checks; this validates acquisition, not usable EEG quality or command decoding.
+Raw signals, device identifiers, and diagnostic sessions remain outside Git.
+
+The audio-guidance and conditioning update passes **117 standalone EEG tests**.
+An offline replay of the 7,504-sample spoken VR baseline produced no commands;
+its complete windows exceeded the changing-baseline heuristic, and fitted mains
+interference remained visible. The updated panel was checked with synthetic
+input. These checks validate software behavior, not human command accuracy.
+
+EEG work was paused on **3 November 2026** after additional spoken VR checks.
+The completed guided intervals and raw recordings are preserved locally; resume
+details are in Git-ignored `.eeg/pause_checkpoint_20261103.json`. The last long
+recording ended with a logged `[Errno 22] Invalid argument`; its 258,336 CSV rows
+match the saved count, with no detected counter gaps or malformed rows. Its
+failure status remains intact. Inspect that error before the next unattended run.
+Some live windows passed the prototype checks, but reliable intent decoding has
+not been demonstrated. The 100 microvolt baseline-trend cutoff is a prototype
+heuristic, not a manufacturer contact-quality threshold. No EEG recorder remains
+running at this checkpoint, and EEG robot actuation remains disabled.
+
+The next milestone is personal calibration and labeled evaluation, followed by
+an explicitly armed movement-input adapter with manual override and short-lived
+commands. Neither the preview nor a high match score currently enables robot motion.
+SDK references: [BrainBit acquisition](https://sdk.brainbit.com/sdk2_bb/) and
+[BrainBit 2 acquisition](https://sdk.brainbit.com/brainbit-2-devices/), plus
+[Python NeuroSDK](https://pypi.org/project/pyneurosdk2/).
+
 ## Project layout
 
 | Path | Purpose |
 |---|---|
 | [interactive/humanoid/](source/extensions/isaacsim.robot.policy.examples/isaacsim/robot/policy/examples/interactive/humanoid/) | Scene, input, IK, pickup, camera, gaze, and recording |
 | [robots/g1.py](source/extensions/isaacsim.robot.policy.examples/isaacsim/robot/policy/examples/robots/g1.py) | Stationary anchor, joint control, optional locomotion, and reset |
-| [tools/](tools/) | VR launcher, live Python helper, observers, and validation replays |
+| [tools/launch_isaac_vr.bat](tools/launch_isaac_vr.bat) and [walking launcher](tools/launch_controller_walking.bat) | Select the installed application and this checkout's complete custom extension |
+| [tools/](tools/) | Project host utilities, offline tests and live validation replays alongside upstream build tools |
+| [tools/eeg/](tools/eeg/) | Standalone acquisition, recording and non-actuating EEG preview |
 | [tools/tests/](tools/tests/) | Offline control regression suite |
 | [HUMANOID_VR_CONTROL.md](HUMANOID_VR_CONTROL.md) | Installation, operation, recording, and troubleshooting |
 | [docs/humanoid-control.md](docs/humanoid-control.md) | Implementation details, performance, and validation evidence |
 | [learning/](learning/) | Learning workflow plan and directory scaffolding |
+| [source/](source/) and [docs/](docs/) | Full upstream simulator tree and documentation, including the custom files identified above |
 
 ## Earlier captures
 

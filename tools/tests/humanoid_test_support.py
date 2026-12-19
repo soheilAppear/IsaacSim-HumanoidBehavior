@@ -18,9 +18,12 @@ import math
 import os
 import random
 import sys
+import tempfile
 import time
 import types
-from dataclasses import dataclass
+from collections import deque
+from copy import deepcopy
+from dataclasses import dataclass, replace
 from numbers import Real
 from pathlib import Path
 from unittest.mock import Mock
@@ -30,7 +33,10 @@ import torch
 from pxr import Gf, PhysxSchema, Sdf, Usd, UsdGeom, UsdLux, UsdPhysics, UsdShade
 
 ROOT = Path(__file__).resolve().parents[2]
-PACKAGE = ROOT / "source/extensions/isaacsim.robot.policy.examples/isaacsim/robot/policy/examples"
+PACKAGE = (
+    ROOT
+    / "source/extensions/isaacsim.robot.policy.examples/isaacsim/robot/policy/examples"
+)
 
 
 class Array:
@@ -56,7 +62,9 @@ CARB = install_module("carb")
 CARB.log_info = Mock()
 CARB.log_warn = Mock()
 CARB.log_error = Mock()
-CARB.input = types.SimpleNamespace(KeyboardEventType=types.SimpleNamespace(KEY_PRESS=1, KEY_RELEASE=2, KEY_REPEAT=3))
+CARB.input = types.SimpleNamespace(
+    KeyboardEventType=types.SimpleNamespace(KEY_PRESS=1, KEY_RELEASE=2, KEY_REPEAT=3)
+)
 OMNI = install_module("omni")
 USD = install_module("omni.usd")
 USD.get_context = Mock()
@@ -97,12 +105,21 @@ def load_source(relative_path, **extra):
         BaseSample=BaseSample,
         import_module=importlib.import_module,
         dataclass=dataclass,
+        deque=deque,
+        deepcopy=deepcopy,
         SimpleNamespace=types.SimpleNamespace,
         **extra,
     )
     tree = ast.parse(source.read_text(encoding="utf-8"), filename=str(source))
-    tree.body = [node for node in tree.body if not isinstance(node, (ast.Import, ast.ImportFrom))]
-    tree.body.insert(0, ast.ImportFrom(module="__future__", names=[ast.alias(name="annotations")], level=0))
+    tree.body = [
+        node for node in tree.body if not isinstance(node, (ast.Import, ast.ImportFrom))
+    ]
+    tree.body.insert(
+        0,
+        ast.ImportFrom(
+            module="__future__", names=[ast.alias(name="annotations")], level=0
+        ),
+    )
     exec(compile(ast.fix_missing_locations(tree), str(source), "exec"), module.__dict__)
     return module
 
@@ -121,13 +138,15 @@ WEBCAM = importlib.util.module_from_spec(_webcam_spec)
 sys.modules[_webcam_spec.name] = WEBCAM
 _webcam_spec.loader.exec_module(WEBCAM)
 _gesture_spec = importlib.util.spec_from_file_location(
-    "humanoid_test_locomotion_gesture", PACKAGE / "interactive/humanoid/locomotion_gesture.py"
+    "humanoid_test_locomotion_gesture",
+    PACKAGE / "interactive/humanoid/locomotion_gesture.py",
 )
 GESTURE = importlib.util.module_from_spec(_gesture_spec)
 sys.modules[_gesture_spec.name] = GESTURE
 _gesture_spec.loader.exec_module(GESTURE)
 _navigation_spec = importlib.util.spec_from_file_location(
-    "humanoid_test_point_gaze_navigation", PACKAGE / "interactive/humanoid/point_gaze_navigation.py"
+    "humanoid_test_point_gaze_navigation",
+    PACKAGE / "interactive/humanoid/point_gaze_navigation.py",
 )
 NAVIGATION = importlib.util.module_from_spec(_navigation_spec)
 sys.modules[_navigation_spec.name] = NAVIGATION
@@ -142,7 +161,62 @@ _factory_spec.loader.exec_module(FACTORY_ROUTE)
 POINT_RAY = load_source("interactive/humanoid/point_ray.py", Real=Real)
 OPERATOR_HEAD = load_source("interactive/humanoid/operator_head.py")
 COMFORT_CAMERA = load_source("interactive/humanoid/comfort_camera.py", Real=Real)
-CONTROLLER_LOCOMOTION = load_source("interactive/humanoid/controller_locomotion.py", Real=Real)
+CONTROLLER_LOCOMOTION = load_source(
+    "interactive/humanoid/controller_locomotion.py", Real=Real
+)
+HYBRID_LOCOMOTION = load_source("interactive/humanoid/hybrid_locomotion.py")
+GAZE_LOCOMOTION = load_source("interactive/humanoid/gaze_locomotion.py", Real=Real)
+WALKING_STOP = load_source("interactive/humanoid/walking_stop.py", Real=Real)
+GAZE_CONTROLS_SCENE = load_source("interactive/humanoid/gaze_controls_scene.py")
+_face_spec = importlib.util.spec_from_file_location(
+    "humanoid_test_face_tracking_input",
+    PACKAGE / "interactive/humanoid/face_tracking_input.py",
+)
+FACIAL_INPUT = importlib.util.module_from_spec(_face_spec)
+sys.modules[_face_spec.name] = FACIAL_INPUT
+_face_spec.loader.exec_module(FACIAL_INPUT)
+_eye_calibration_spec = importlib.util.spec_from_file_location(
+    "humanoid_test_eye_calibration", PACKAGE / "interactive/humanoid/eye_calibration.py"
+)
+EYE_CALIBRATION = importlib.util.module_from_spec(_eye_calibration_spec)
+sys.modules[_eye_calibration_spec.name] = EYE_CALIBRATION
+_eye_calibration_spec.loader.exec_module(EYE_CALIBRATION)
+EYE_RETRY = load_source("interactive/humanoid/eye_retry.py")  # Exercise production retry timing without XR.
+FACIAL_LOCOMOTION = load_source(
+    "interactive/humanoid/facial_locomotion.py",
+    Real=Real,
+    TYPE_CHECKING=False,
+    GazeLocomotion=GAZE_LOCOMOTION.GazeLocomotion,
+    GazeLocomotionConfig=GAZE_LOCOMOTION.GazeLocomotionConfig,
+)
+FACIAL_SCENE = load_source(
+    "interactive/humanoid/facial_controls_scene.py",
+    GazeControlsScene=GAZE_CONTROLS_SCENE.GazeControlsScene,
+)
+FACIAL_INTEGRATION = load_source(
+    "interactive/humanoid/facial_locomotion_integration.py",
+    SteamLinkFaceInput=FACIAL_INPUT.SteamLinkFaceInput,
+    FacialLocomotion=FACIAL_LOCOMOTION.FacialLocomotion,
+    FacialLocomotionConfig=FACIAL_LOCOMOTION.FacialLocomotionConfig,
+    GazeLocomotion=GAZE_LOCOMOTION.GazeLocomotion,
+    GazeLocomotionConfig=GAZE_LOCOMOTION.GazeLocomotionConfig,
+    EyeCalibration=EYE_CALIBRATION.EyeCalibration,
+    EyeRetryCoach=EYE_RETRY.EyeRetryCoach,  # Use the actual advisory observer for preview tests.
+    MIN_SAMPLES=EYE_CALIBRATION.MIN_SAMPLES,
+    PROFILE_FIELDS=EYE_CALIBRATION.PROFILE_FIELDS,
+    SQUINT_PROFILE_FIELDS=EYE_CALIBRATION.SQUINT_PROFILE_FIELDS,
+    SQUINT_ACTIVATION_FRACTION=EYE_CALIBRATION.SQUINT_ACTIVATION_FRACTION,
+    SQUINT_RELEASE_FRACTION=EYE_CALIBRATION.SQUINT_RELEASE_FRACTION,
+    ease_right_wink_calibration=EYE_CALIBRATION.ease_right_wink_calibration,
+    ease_squint_calibration=EYE_CALIBRATION.ease_squint_calibration,
+    calibration_profile_mismatch=EYE_CALIBRATION.calibration_profile_mismatch,
+    CalibrationAudio=lambda **kwargs: Mock(
+        status=Mock(return_value={"error": None, "enabled": True})
+    ),
+    json=json,
+    tempfile=tempfile,
+    replace=replace,
+)
 _bimanual_spec = importlib.util.spec_from_file_location(
     "humanoid_test_bimanual_grasp", PACKAGE / "interactive/humanoid/bimanual_grasp.py"
 )
@@ -152,7 +226,8 @@ _bimanual_spec.loader.exec_module(BIMANUAL_GRASP)
 TALL_PACKAGES = load_source("interactive/humanoid/tall_packages.py")
 PACKAGE_SHELVES = load_source("interactive/humanoid/package_shelves.py")
 _csv_writer_spec = importlib.util.spec_from_file_location(
-    "humanoid_test_behavioral_csv_writer", PACKAGE / "interactive/humanoid/behavioral_csv_writer.py"
+    "humanoid_test_behavioral_csv_writer",
+    PACKAGE / "interactive/humanoid/behavioral_csv_writer.py",
 )
 CSV_WRITER = importlib.util.module_from_spec(_csv_writer_spec)
 sys.modules[_csv_writer_spec.name] = CSV_WRITER
@@ -168,6 +243,13 @@ HUMANOID = load_source(
     RobotHeadVisual=OPERATOR_HEAD.RobotHeadVisual,
     compute_level_head_reference=OPERATOR_HEAD.compute_level_head_reference,
     ControllerLocomotion=CONTROLLER_LOCOMOTION.ControllerLocomotion,
+    HybridLocomotion=HYBRID_LOCOMOTION.HybridLocomotion,
+    GazeLocomotion=GAZE_LOCOMOTION.GazeLocomotion,
+    GazeLocomotionConfig=GAZE_LOCOMOTION.GazeLocomotionConfig,
+    WalkingStopRegulator=WALKING_STOP.WalkingStopRegulator,
+    GazeControlsScene=GAZE_CONTROLS_SCENE.GazeControlsScene,
+    FacialControlsScene=FACIAL_SCENE.FacialControlsScene,
+    FacialLocomotionIntegration=FACIAL_INTEGRATION.FacialLocomotionIntegration,
     BimanualGraspMonitor=BIMANUAL_GRASP.BimanualGraspMonitor,
     ComfortCameraFilter=COMFORT_CAMERA.ComfortCameraFilter,
     create_tall_packages=TALL_PACKAGES.create_tall_packages,

@@ -1,0 +1,149 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<!-- Everything needed to read and explore the measurements is in this file. -->
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'">
+<title>G1 gesture lab · Closure pulse experiment</title>
+<style>
+/* Align numbers across controls and response cards. */
+* { box-sizing: border-box }
+body { margin: 0; font: 1rem/1.5 "Segoe UI", sans-serif; font-variant-numeric: tabular-nums;
+       background: #f3f6f8; color: #142d42; border-top: 5px solid #08796f }
+main { max-width: 72rem; margin: auto; padding: clamp(1rem, 4vw, 3rem) }
+h1, h2, p, dl, dd { margin: 0 }
+header strong { color: #05645c; letter-spacing: .1em; text-transform: uppercase; font-size: .82rem }
+h1 { font-size: clamp(1.85rem, 4vw, 2.7rem); letter-spacing: -.035em; line-height: 1.2; margin: .25rem 0 .65rem }
+h2 { font-size: 1.14rem }
+p { margin-top: .55rem; color: #43596c; max-width: 92ch }
+section { padding: 1.3rem; margin-top: 1rem; background: white; border: 1px solid #d7e0e7; border-radius: .7rem }
+/* Match pointer controls to native keyboard controls over the same data. */
+.controls, dl { display: grid; align-items: center; grid-template-columns: 1fr 1fr 1fr; gap: 1rem }
+label { font-weight: 600; display: grid; gap: .45rem }
+select, input { width: 100%; font: inherit; color: inherit; accent-color: #08796f }
+select { padding: .4rem; border-radius: .3rem; background: white; border: 1px solid #8197a7 }
+dl { border-top: 1px solid #d7e0e7; margin-top: 1.25rem; padding-top: 1rem }
+dt { font-size: .88rem; color: #43596c }
+dd { font-size: 1.6rem; font-weight: 700 }
+#meaning { color: #142d42; background: #edf3f8; border-radius: .35rem; padding: .8rem; max-width: none }
+/* Use initials as well as color so the response remains readable in monochrome. */
+.scroll { overflow: auto; padding: .4rem 0 }
+table { width: 100%; min-width: 52rem; text-align: center; table-layout: fixed; border-spacing: 2px; font-size: .77rem }
+th:first-child { width: 3rem }
+td { height: 2rem; font-weight: 600; border-radius: 3px; cursor: pointer }
+.Right { background: #f9ddce; color: #873111 }
+.Silent { background: #dfe9f2; color: #254468 }
+.Forward { background: #c5eee2; color: #095449 }
+td:hover, td.selected { outline: 2px solid #142d42; outline-offset: -2px }
+.key span { padding: .1rem .45rem; font-size: .9rem; display: inline-block; border-radius: .2rem }
+@media (max-width: 42rem) {
+  .controls { grid-template-columns: 1fr }
+  dd { font-size: 1.15rem }
+  section { padding: .85rem }
+}
+@media print {
+  body { background: white }
+  main { padding: 0 }
+  section { break-inside: avoid }
+  table { min-width: 0; font-size: 7pt }
+  td { height: 1.55rem }
+}
+</style>
+</head>
+<body>
+<main>
+<header>
+<strong>G1 gesture lab &nbsp; / &nbsp; Synthetic input</strong>
+<h1>When does a squint become a turn?</h1>
+<p>Both lids tighten. Right eye closure briefly rises to 0.32, above the 0.30 wink marker, then settles at 0.24.
+The controller can finish confirming a wink above its 0.20 release marker. Explore how much of the pulse it saw.</p>
+</header>
+<!-- Changing intent only changes the interpretation. The controller never receives the answer. -->
+<section id="explore" hidden>
+<div class="controls">
+<label>Intended gesture
+<select id="intent"><option>Squint</option><option>Right wink</option></select>
+</label>
+<label>Polling rate<select id="rate"></select></label>
+<label><span>Closure pulse &nbsp; <output id="width" for="pulse"></output></span>
+<input id="pulse" type="range" min="0" max="300" step="10" value="100"></label>
+</div>
+<div aria-live="polite">
+<dl>
+<div><dt>High samples</dt><dd id="count"></dd></div>
+<div><dt>Baseline</dt><dd id="before"></dd></div>
+<div><dt>Guarded</dt><dd id="after"></dd></div>
+</dl>
+<p id="meaning"></p>
+</div>
+</section>
+<!-- The full decision matrix also works in print and with scripting disabled. -->
+<section>
+<h2>Guarded response by pulse duration in milliseconds</h2>
+<p class="key"><span class="Forward">F &nbsp; Forward</span> <span class="Silent">S &nbsp; Silent</span>
+<span class="Right">R &nbsp; Turn right</span></p>
+<div class="scroll" tabindex="0" role="region" aria-label="Guarded actions by sampling rate and duration">
+<table>
+<thead><tr><th scope="col">Hz</th>{{ticks}}</tr></thead>
+<tbody>{{grid}}</tbody>
+</table>
+</div>
+<p>Select a cell or use the controls above. The unguarded preview requests Forward at zero and turns right for
+every positive duration tested. The guard can withhold a command. It cannot change a turn into Forward.</p>
+</section>
+<section>
+<h2>What the experiment can tell us</h2>
+<p>All 248 trials start the pulse on a fresh sample and use the starter profile. Pulse duration excludes the
+sample at the exact endpoint. The high sample count covers the whole pulse, including samples after confirmation.</p>
+<p>When both lids tighten, the guard requires at least two samples at or above the wink marker, more than half of the
+fresh samples in the confirmation window, and one in its later half. Longer pulses can still pass this test.</p>
+<p>The colors describe commands. A right turn is a mistake for a squint and a success for a right wink.
+An identical eye signal cannot distinguish those two intentions. These constructed cases cannot estimate how
+often the ambiguity occurs on a headset.</p>
+</section>
+</main>
+<script>
+// Use only the replayed Python results in the table. The browser runs no recognition logic.
+const byId = id => document.getElementById(id);  // Resolve a named control or reading.
+const grid = document.querySelector("tbody");  // Retain the static table as the single data source.
+const rate = byId("rate");  // Choose a row using the keyboard or a cell.
+const pulse = byId("pulse");  // Select one of the tested durations without interpolation.
+const intent = byId("intent");  // Ground truth changes the explanation alone.
+for (const row of grid.rows) {
+    const hz = row.cells[1].dataset.hz;  // Read the first tested duration of each rate.
+    rate.add(new Option(hz + " Hz", hz));  // Keep the dropdown in the same order as the matrix.
+}
+rate.value = "60";  // Start at the main replay's default rate.
+function showResult() {
+    const key = '[data-hz="' + rate.value + '"][data-ms="' + pulse.value + '"]';  // Find the measured pair.
+    const cell = grid.querySelector(key);  // Always use one real observation.
+    grid.querySelector(".selected")?.classList.remove("selected");  // Unmark the previous choice.
+    cell.classList.add("selected");  // Outline the currently displayed response.
+    const data = cell.dataset;  // Read both decisions and the sample count together.
+    byId("width").textContent = pulse.value + " ms";  // Echo the requested pulse duration.
+    byId("count").textContent = data.n;  // Show quantization at sparse sampling rates.
+    byId("before").textContent = data.base;  // Original production command.
+    byId("after").textContent = data.guard;  // Command after the experimental mask.
+    const squint = intent.value === "Squint";  // Evaluate the action only after reading both outcomes.
+    const expected = squint ? "Forward" : "Right";  // Map the selected instruction to the expected response.
+    const message = data.guard === "Silent"  // Distinguish avoided mistakes from successful activations.
+        ? (squint ? "An unwanted turn was prevented. Forward was still missed." : "The intended wink was suppressed.")
+        : (data.guard === expected ? "Both previews matched the intended gesture." : "Both previews went the wrong way.");
+    byId("meaning").textContent = message;  // Announce the interpretation with the new measurements.
+}
+grid.addEventListener("click", event => {
+    const cell = event.target.closest("td");  // Ignore headings and gaps between cells.
+    if (!cell) return;  // Only measured cells carry a frequency and duration.
+    rate.value = cell.dataset.hz;  // Synchronize the keyboard control with the clicked row.
+    pulse.value = cell.dataset.ms;  // Synchronize the slider with the clicked column.
+    showResult();  // Highlight and explain the chosen pair.
+});
+for (const control of [rate, pulse, intent]) {
+    control.addEventListener("input", showResult);  // Keep each input responsive during keyboard or pointer use.
+}
+showResult();  // Populate the initial values before displaying the controls.
+byId("explore").hidden = false;  // Without JavaScript the measurements remain a complete static table.
+</script>
+</body>
+</html>
