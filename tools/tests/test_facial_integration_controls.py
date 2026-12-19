@@ -190,13 +190,13 @@ class TestFacialIntegrationControls(unittest.TestCase):
         with patch.object(FACIAL_INTEGRATION.time, "monotonic", return_value=self.time):
             return self.ex._facial_input.start_calibration()
 
-    def fitted_eye_profile(self):
+    def fitted_eye_profile(self, *, squint: tuple[float, ...] = (0.25, 0.22, 0.70, 0.55)) -> dict:
         """Fit the five guided eye gestures with distinct left and right signal ranges."""
         phase_values = {
             "neutral": (0.05, 0.05, 0.05, 0.05),
             "left_wink": (0.75, 0.08, 0.80, 0.30),
             "right_wink": (0.08, 0.50, 0.30, 0.70),
-            "squint": (0.25, 0.22, 0.70, 0.55),
+            "squint": squint,
         }
         captures = {
             phase: [dict(zip(EYE_CALIBRATION.EYE_FIELDS, values)) for _ in range(80)]
@@ -246,7 +246,9 @@ class TestFacialIntegrationControls(unittest.TestCase):
         self.ex._facial_input = loaded
         return loaded
 
-    def complete_eye_calibration(self, *, weak_squint=False):
+    def complete_eye_calibration(
+        self, *, weak_squint: bool = False, right_wink_closure: float = 0.60
+    ) -> tuple[dict, set[str]]:
         """Run all five calibration phases with fresh synthetic eye observations."""
         observed = set()
         face = self.ex._facial_input
@@ -275,7 +277,7 @@ class TestFacialIntegrationControls(unittest.TestCase):
             elif phase == "right_wink":
                 values.update(
                     EyesClosedL=0.12,
-                    EyesClosedR=0.60,
+                    EyesClosedR=right_wink_closure,
                     LidTightenerL=0.20,
                     LidTightenerR=0.50,
                 )
@@ -410,7 +412,76 @@ class TestFacialIntegrationControls(unittest.TestCase):
             self.assertEqual(recovered["mode"], "full")
             self.assertEqual(recovered["state"], "running")
 
-    def test_full_calibration_refits_all_eyes_and_failure_keeps_previous_profile(
+    def test_partial_wink_fit_cannot_turn_a_previously_valid_squint(self) -> None:
+        """Replay the saved squint after an incompatible or unverifiable wink refit."""
+        squint = (0.05, 0.22, 0.70, 0.55)
+        for case in ("overlap", "missing_evidence"):
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as folder:
+                self.setUp()
+                path = Path(folder) / "eyes.json"
+                profile = {"schema_version": 1, **self.fitted_eye_profile(squint=squint)}
+                if case == "missing_evidence":
+                    profile.pop("summary")
+                original = json.dumps(profile)
+                path.write_text(original, encoding="utf-8")
+                face = self.use_saved_eye_profile(path)
+                previous = face.controller
+                with patch.object(FACIAL_INTEGRATION.time, "monotonic", return_value=self.time):
+                    self.ex.start_facial_eye_calibration()
+                status, _ = self.complete_eye_calibration(
+                    weak_squint=True, right_wink_closure=0.30 if case == "overlap" else 0.60
+                )
+                self.assertEqual(status["failure_phase"], "squint")
+                proposed = status["summary"]["validated_wink_overrides"]
+                if case == "overlap":
+                    self.assertLess(proposed["right_wink_threshold"], squint[1])
+                self.assertIs(face.controller, previous)
+                self.assertEqual(path.read_text(encoding="utf-8"), original)
+                self.assertFalse(face.status()["calibration"]["winks_updated"])
+                displayed = self.ex._gaze_controls.update_eye_diagnostics.call_args.kwargs["calibration"]
+                self.assertFalse(displayed["winks_updated"])
+                self.ex.set_facial_locomotion_enabled(True)
+                for _ in range(4):
+                    self.tick()
+                for _ in range(14):
+                    command = self.tick(**dict(zip(EYE_CALIBRATION.EYE_FIELDS, squint)))
+                self.assertEqual(command.activation_count, 1)
+                self.assertEqual(command.last_action, "forward")
+                self.assertGreater(command.velocity[0], 0)
+                self.assertEqual(command.velocity[2], 0)
+
+    def test_partial_wink_fit_checks_both_eyes_and_legacy_carrying_ranges(self) -> None:
+        """Reject malformed or overlapping evidence from any retained squint capture."""
+        profile = self.fitted_eye_profile()
+        summary = profile["summary"]
+        phases = summary["fit_phases"]
+        winks = profile["overrides"]
+        check = FACIAL_INTEGRATION.FacialLocomotionIntegration._winks_clear_saved_squint
+        self.assertTrue(check(summary, winks))
+        for case in ("left", "right", "missing", "insufficient", "invalid", "unordered"):
+            with self.subTest(case=case):
+                box = phases["squint_box"] = copy.deepcopy(phases["squint"])
+                channels = box["channels"]
+                if case == "left":
+                    channels["EyesClosedL"]["p95"] = winks["wink_threshold"] - 0.01
+                elif case == "right":
+                    channels["EyesClosedR"]["p95"] = winks["right_wink_threshold"]
+                elif case == "missing":
+                    channels.pop("EyesClosedL")
+                elif case == "insufficient":
+                    box["count"] = EYE_CALIBRATION.MIN_SAMPLES - 1
+                elif case == "invalid":
+                    channels["EyesClosedR"]["p95"] = float("nan")
+                else:
+                    channels["EyesClosedL"]["p95"] = 0.01
+                self.assertFalse(check(summary, winks))
+        # Some older profiles recorded the box phase only in the raw summaries.
+        summary["phases"]["squint_box"] = phases.pop("squint_box")
+        self.assertFalse(check(summary, winks))
+        summary["phases"]["squint_box"] = copy.deepcopy(phases["squint"])
+        self.assertTrue(check(summary, winks))
+
+    def test_full_calibration_keeps_qualified_winks_if_only_squint_fails(
         self,
     ) -> None:
         for weak_squint in (False, True):
@@ -446,9 +517,22 @@ class TestFacialIntegrationControls(unittest.TestCase):
                 self.ex._update_hybrid_locomotion.assert_not_called()
                 self.assertTrue(self.ex._hand_tracking_arm_control_enabled)
                 self.assertTrue(self.ex._finger_control_enabled)
+                self.assertEqual(face.status()["calibration"]["winks_updated"], weak_squint)
+                displayed = self.ex._gaze_controls.update_eye_diagnostics.call_args.kwargs["calibration"]
+                self.assertEqual(displayed["winks_updated"], weak_squint)
                 if weak_squint:
-                    self.assertIs(face.controller, previous)
-                    self.assertEqual(path.read_text(encoding="utf-8"), original)
+                    saved_partial = path.read_text(encoding="utf-8")
+                    partial = json.loads(saved_partial)
+                    self.assertEqual(partial["wink_fit"]["source"], "labeled_samples")
+                    for key, value in status["summary"]["validated_wink_overrides"].items():
+                        self.assertEqual(getattr(face.controller.config, key), value)
+                        self.assertEqual(partial["overrides"][key], value)
+                    for key in EYE_CALIBRATION.SQUINT_PROFILE_FIELDS:
+                        self.assertEqual(partial["overrides"][key], profile["overrides"][key])
+                    self.assertFalse(face.enabled)
+                    restored = self.make_example(G1_FACE_CALIBRATION_FILE=str(path))._facial_input
+                    self.assertEqual(restored.controller.config.right_wink_opposite_threshold,
+                                     face.controller.config.right_wink_opposite_threshold)
                     self.assertIsNone(status["result"])
                     failure = copy.deepcopy(status["last_failure"])
                     self.assertEqual(failure["phase"], "squint")
@@ -461,6 +545,7 @@ class TestFacialIntegrationControls(unittest.TestCase):
                     ):
                         restarted = self.ex.start_facial_eye_calibration()
                     self.assertEqual(restarted["state"], "running")
+                    self.assertFalse(face.status()["calibration"]["winks_updated"])
                     self.assertEqual(restarted["last_failure"], failure)
                     cancelled = self.ex.cancel_facial_eye_calibration()
                     self.assertEqual(cancelled["state"], "cancelled")
@@ -471,7 +556,7 @@ class TestFacialIntegrationControls(unittest.TestCase):
                         ],
                         failure,
                     )
-                    self.assertEqual(path.read_text(encoding="utf-8"), original)
+                    self.assertEqual(path.read_text(encoding="utf-8"), saved_partial)
                 else:
                     saved = json.loads(path.read_text(encoding="utf-8"))
                     self.assertGreater(
@@ -500,6 +585,23 @@ class TestFacialIntegrationControls(unittest.TestCase):
                         {"activation": 0.15, "release": 0.06},
                     )
                     self.assertEqual(list(Path(folder).glob("*.tmp")), [])
+
+    def test_first_partial_fit_restores_turns_without_enabling_unqualified_forward(self) -> None:
+        self.start_eye_calibration()
+        face = self.ex._facial_input
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "first-eyes.json"
+            face.calibration_path = path
+            status, _ = self.complete_eye_calibration(weak_squint=True)
+            self.assertEqual(status["failure_phase"], "squint")
+            self.assertFalse(face.controller.config.squint_enabled)
+            self.assertFalse(face.enabled)
+            loaded = self.make_example(
+                G1_FACE_CALIBRATION_FILE=str(path), G1_FACE_FORWARD_GESTURE="squint"
+            )._facial_input
+            self.assertFalse(loaded.controller.config.squint_enabled)
+            self.assertEqual(loaded.controller.config.right_wink_opposite_threshold,
+                             status["summary"]["validated_wink_overrides"]["right_wink_opposite_threshold"])
 
     def test_calibration_audio_receives_start_capture_and_cancel_states(self) -> None:
         audio = self.ex._facial_input.calibration_audio
@@ -725,6 +827,28 @@ class TestFacialIntegrationControls(unittest.TestCase):
                 shown = self.ex._gaze_controls.update_eye_diagnostics.call_args.args[0]
                 self.assertFalse(shown["valid"])
                 self.assertEqual(shown["blocker"], blocker)
+
+    def test_one_lid_above_release_at_rest_does_not_lock_out_turns(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "eyes.json"
+            profile = {"schema_version": 1, **self.fitted_eye_profile()}
+            path.write_text(json.dumps(profile), encoding="utf-8")
+            face = self.use_saved_eye_profile(path)
+            with patch.object(FACIAL_INTEGRATION.time, "monotonic", return_value=self.time):
+                face.start_calibration()
+            rest = {"LidTightenerL": 0.0, "LidTightenerR": face.controller.config.right_squint_threshold}
+            for _ in range(185):
+                self.tick(**rest)
+            self.ex.cancel_facial_eye_calibration()
+            self.assertTrue(face.calibration_required)
+            face.set_enabled(True)
+            for _ in range(14):
+                self.tick(**rest)
+                self.assert_zero_buffers()
+            for _ in range(14):
+                command = self.tick(**rest, EyesClosedR=0.85)
+            self.assertEqual(command.target, "turn_right")
+            self.assertLess(self.ex._controller_command[2].item(), 0)
 
     def test_neutral_that_holds_starter_forward_blocks_until_full_fit(self) -> None:
         with tempfile.TemporaryDirectory() as folder:
@@ -1187,6 +1311,35 @@ class TestFacialIntegrationControls(unittest.TestCase):
                 for field, value in older["overrides"].items():
                     self.assertEqual(getattr(restored.controller.config, field), value)
 
+    def test_existing_full_fit_allows_gentler_right_turn_without_rewriting_profile(self) -> None:
+        profile = {"schema_version": 1, **self.fitted_eye_profile()}
+        # This fixture's measured right-eye closure is 0.05 at rest and 0.50
+        # during the hold. Recreate the previous 60%-of-gap activation marker.
+        legacy = 0.05 + 0.60 * (0.50 - 0.05)
+        profile["overrides"]["right_wink_threshold"] = legacy
+        original = json.dumps(profile)
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "eyes.json"
+            path.write_text(original, encoding="utf-8")
+            face = self.use_saved_eye_profile(path)
+            self.assertEqual(path.read_text(encoding="utf-8"), original)
+            threshold = face.controller.config.right_wink_threshold
+            self.assertLess(threshold, legacy)
+            self.assertFalse(face.enabled)
+            self.assertEqual(face.calibration.status()["state"], "idle")
+            self.ex.set_facial_locomotion_enabled(True)
+            for _ in range(8):
+                self.tick()
+            # The old activation rule rejects this hold. Keep the left eye open
+            # and require an actual negative yaw request through body dispatch.
+            for _ in range(14):
+                command = self.tick(EyesClosedR=(threshold + legacy) / 2, EyesClosedL=0.03)
+            self.assertEqual(command.target, "turn_right")
+            self.assertLess(float(self.ex._controller_command[2]), 0)
+            for _ in range(8):
+                self.tick()
+            self.assert_zero_buffers()
+
     def test_previous_35_percent_profile_metadata_is_migrated(self) -> None:
         profile = self.older_eye_profile()
         profile["summary"]["squint_fit_fractions"] = {
@@ -1628,10 +1781,72 @@ class TestFacialIntegrationControls(unittest.TestCase):
 
     def test_disabled_face_falls_through_to_existing_gaze_dispatch(self) -> None:
         self.ex.set_facial_locomotion_enabled(False)
-        self.ex._update_gaze_locomotion = Mock()
-        self.tick(JawDrop=0.9)
-        self.ex._update_gaze_locomotion.assert_called_once_with(0.005)
-        self.assertFalse(self.ex._facial_input.enabled)
+        self.ex._get_xr_input_device = Mock(return_value=None)
+        self.ex._read_tracked_controller_stick = Mock(return_value=(False, 0.0, 0.0))
+        controls = self.ex._gaze_controls
+        controls.hit_test.return_value = None
+        first_ray = (Gf.Vec3d(0, 0, 1.5), Gf.Vec3d(1, 0, 0))
+        next_ray = (first_ray[0], Gf.Vec3d(0, 1, 0))
+        read = self.ex._eye_gaze_tracker.read_control_ray
+        for hybrid in (False, True):
+            with self.subTest(hybrid=hybrid):
+                self.ex._gaze_controller_override_enabled = hybrid
+                read.reset_mock()
+                controls.reset_mock()
+                read.side_effect = [first_ray, None, next_ray]
+                for valid in (True, False, True):
+                    self.tick(JawDrop=0.9)
+                    self.assertEqual(self.ex._gaze_eye_valid, valid)
+                    self.assertIsNone(self.ex._articulation_health_fault)
+                self.assertEqual(read.call_count, 3)
+                expected = [call(*first_ray), call(*next_ray)]
+                self.assertEqual(controls.hit_test_face_toggle.call_args_list, expected)
+                self.assertEqual(controls.hit_test.call_args_list, expected)
+                self.assertFalse(self.ex._facial_input.enabled)
+
+    def test_face_status_uses_live_ray_and_the_confirmed_squint_command(self) -> None:
+        squint = self.make_example(
+            G1_FACE_FORWARD_GESTURE="squint", G1_FACE_SQUINT_CONFIRM_S="0.35"
+        )
+        face = self.ex._facial_input
+        face.controller = squint._facial_input.controller
+        self.ex._gaze_controller_override_enabled = True
+        self.ex._get_xr_input_device = Mock(return_value=None)
+        self.ex._read_tracked_controller_stick = Mock(return_value=(False, 0.0, 0.0))
+        read = self.ex._eye_gaze_tracker.read_control_ray
+        ray = (Gf.Vec3d(0, 0, 1.5), Gf.Vec3d(1, 0, 0))
+        read.return_value = ray
+        for _ in range(4):
+            self.tick()
+        self.assertTrue(self.ex.gaze_locomotion_status()["eye_valid"])
+        read.return_value = None
+        for _ in range(9):
+            command = self.tick(LidTightenerL=0.40, LidTightenerR=0.40)
+            status = self.ex.gaze_locomotion_status()
+            self.assertFalse(status["eye_valid"])
+            self.assertEqual(status["progress"], command.progress)
+        self.assertEqual(status["source"], "face")
+        self.assertEqual(status["state"], "active")
+        self.assertEqual(status["last_action"], "forward")
+        self.assertEqual(status["activation_count"], 1)
+        self.assertTrue(status["heading"]["active"])
+        self.assertEqual(status["forward_speed"], face.controller.config.forward_speed)
+        self.assertEqual(status["requested_velocity"], command.velocity)
+        self.assertEqual(status["gaze_requested_velocity"], (0, 0, 0))
+        self.assertEqual(read.call_count, 13)
+
+    def test_calibration_status_tracks_gaze_changes_without_motion(self) -> None:
+        self.start_eye_calibration()
+        read = self.ex._eye_gaze_tracker.read_control_ray
+        ray = (Gf.Vec3d(0, 0, 1.5), Gf.Vec3d(1, 0, 0))
+        read.side_effect = [ray, None, ray]
+        for valid in (True, False, True):
+            self.tick()
+            status = self.ex.gaze_locomotion_status()
+            self.assertEqual(status["eye_valid"], valid)
+            self.assertEqual(status["requested_velocity"], (0, 0, 0))
+            self.assertTrue(self.ex._facial_input.calibration.active)
+        self.assertEqual(read.call_count, 3)
 
     def test_wink_can_turn_without_a_valid_open_eye_gaze_ray(self) -> None:
         self.ex._eye_gaze_tracker.read_control_ray.return_value = None

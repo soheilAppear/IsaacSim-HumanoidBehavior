@@ -57,7 +57,7 @@ class FacialControlsScene(GazeControlsScene):
         "eye_feed": "WAITING FOR STEAM LINK EYE DATA",
         "eye_confidence": "LOW EYE TRACKING CONFIDENCE",
         "neutral": "OPEN EYES AND RELAX",
-        "left_eye": "OPEN LEFT EYE MORE",
+        "left_eye": "LEFT ABOVE WINK LIMIT",
         "right_eye": "OPEN RIGHT EYE MORE",
         "squint_strength": "GENTLY NARROW BOTH EYES",
         "left_squint_strength": "LEFT SQUINT BELOW GOLD",
@@ -106,6 +106,7 @@ class FacialControlsScene(GazeControlsScene):
         "left_wink": "HOLD LEFT WINK",
         "right_wink": "HOLD RIGHT WINK",
         "squint": "SMALL EASY SQUINT",
+        "winks_ready": "WINKS READY",
         "done": "CALIBRATION COMPLETE",
         "failed": "REPEAT CALIBRATION",
         "failed_neutral": "CHECK RELAXED EYES",
@@ -599,6 +600,8 @@ class FacialControlsScene(GazeControlsScene):
                 if f"failed_{failed_phase}" in self._CALIBRATION_PHASES
                 else "failed"
             )
+            if calibration.get("winks_updated"):
+                phase = "winks_ready"
         self._select_eye_label(
             "Phase", phase if phase in self._CALIBRATION_PHASES else "ready"
         )

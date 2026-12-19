@@ -1710,6 +1710,94 @@ class TestFacialLocomotionControls(unittest.TestCase):
         self.neutral()
         self.assertEqual(self.controller.command.activation_count, 1)
 
+    def test_released_uneven_eyes_allow_gentle_bilateral_tightening_without_wink_crosstalk(self) -> None:
+        # A fitted profile can see almost zero closure during the prompted squint,
+        # even though both eyes vary well inside their release ranges during use.
+        self.use_config(
+            forward_gesture="squint",
+            wink_threshold=0.44, left_wink_release_threshold=0.18,
+            right_wink_threshold=0.31, right_wink_release_threshold=0.13,
+            right_wink_opposite_threshold=0.17, wink_eye_difference=0.24,
+            eye_open_threshold=0.02, squint_max_eye_closure=0.28,
+            squint_max_eye_difference=0.03, squint_threshold=0.20,
+            right_squint_threshold=0.21, squint_release_threshold=0.17,
+            right_squint_release_threshold=0.18, squint_confirm_s=0.35,
+            right_wink_confirm_s=0.25,
+        )
+        relaxed = {"EyesClosedL": 0.16, "EyesClosedR": 0.01, "LidTightenerL": 0.14, "LidTightenerR": 0.15}
+        for _ in range(12):
+            self.assertEqual(self.tick(relaxed).activation_count, 0)
+        self.assertTrue(self.controller.command.neutral_ready)
+
+        squint = dict(relaxed, LidTightenerL=0.22, LidTightenerR=0.23)
+        for _ in range(7):
+            self.assertFalse(any(self.tick(squint).velocity))
+        self.assertEqual(self.tick(squint).activated_action, "forward")
+        self.assertFalse(any(self.tick(relaxed).velocity))
+
+        # Tight lids during a weak, ambiguous wink must never request Forward.
+        for _ in range(12):
+            self.assertFalse(any(self.tick(dict(squint, EyesClosedL=0.02, EyesClosedR=0.24)).velocity))
+        wink = dict(squint, EyesClosedL=0.05, EyesClosedR=0.32)
+        for _ in range(5):
+            self.assertFalse(any(self.tick(wink).velocity))
+        self.assertEqual(self.tick(wink).activated_action, "turn_right")
+        self.assertFalse(any(self.tick(relaxed).velocity))
+
+        self.tick(dict(squint, EyesClosedL=0.8, EyesClosedR=0.8))
+        for _ in range(10):
+            self.assertFalse(any(self.tick(wink).velocity))
+        self.assertEqual(self.tick(wink).activated_action, "turn_right")
+
+    def test_rejected_squint_with_resting_eye_offset_can_still_arm_and_turn(self) -> None:
+        self.use_config(
+            forward_gesture="squint", squint_enabled=False, eye_open_threshold=0.02,
+            wink_threshold=0.44, left_wink_release_threshold=0.18,
+            right_wink_threshold=0.31, right_wink_release_threshold=0.13,
+            right_wink_opposite_threshold=0.17, wink_eye_difference=0.24,
+            right_wink_confirm_s=0.25,
+        )
+        relaxed = {"EyesClosedL": 0.12, "EyesClosedR": 0.01}
+        for _ in range(8):
+            self.assertFalse(any(self.tick(relaxed).velocity))
+        self.assertTrue(self.controller.command.neutral_ready)
+        for _ in range(12):
+            self.assertFalse(any(self.tick(dict(relaxed, LidTightenerL=0.8, LidTightenerR=0.8)).velocity))
+        for _ in range(6):
+            command = self.tick({"EyesClosedL": 0.07, "EyesClosedR": 0.34})
+        self.assertEqual(command.activated_action, "turn_right")
+
+    def test_right_wink_after_resting_above_the_strict_open_marker(self) -> None:
+        rest = {"EyesClosedL": 0.021, "LidTightenerL": 0.104, "LidTightenerR": 0.216}
+        wink = dict(rest, EyesClosedL=0.06, EyesClosedR=0.42)
+        blink = dict(rest, EyesClosedL=0.97, EyesClosedR=0.94)
+        for squint_enabled in (True, False):
+            with self.subTest(squint_enabled=squint_enabled):
+                self.use_config(
+                    forward_gesture="squint", squint_enabled=squint_enabled, eye_open_threshold=0.02,
+                    wink_threshold=0.30, left_wink_release_threshold=0.124,
+                    right_wink_threshold=0.176, right_wink_release_threshold=0.098,
+                    right_wink_opposite_threshold=0.067, wink_eye_difference=0.192,
+                    right_wink_confirm_s=0.25, post_blink_wink_confirm_s=0.5,
+                    squint_threshold=0.19, squint_release_threshold=0.16,
+                    right_squint_threshold=0.27, right_squint_release_threshold=0.25,
+                )
+                for _ in range(8):
+                    self.assertFalse(any(self.tick(rest).velocity))
+                self.assertTrue(self.controller.command.neutral_ready)
+                self.tick(blink)
+                # A brief resting-looking sample on reopening must not shorten
+                # the longer post-blink hold for an asymmetric trailing edge.
+                self.tick(rest)
+                for _ in range(7):
+                    self.assertFalse(any(self.tick(wink).velocity))
+                for _ in range(8):
+                    self.assertFalse(any(self.tick(rest).velocity))
+                for _ in range(5):
+                    self.assertFalse(any(self.tick(wink).velocity))
+                self.assertEqual(self.tick(wink).activated_action, "turn_right")
+                self.assertFalse(any(self.tick(rest).velocity))
+
     def test_squint_requires_confirmation_then_holds_once_and_relaxes_to_stop(self) -> None:
         self.use_config(forward_gesture="squint")
         self.neutral()

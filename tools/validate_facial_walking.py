@@ -26,7 +26,6 @@ from __future__ import annotations
 import argparse
 import asyncio
 import importlib
-import json
 import math
 import os
 import sys
@@ -47,7 +46,7 @@ EXPRESSIONS = {
     "strafe_left": {"MouthLeft": 0.9},
     "strafe_right": {"MouthRight": 0.9},
     "turn_left": {"EyesClosedL": 0.9},
-    "turn_right": {"EyesClosedR": 0.9},
+    "turn_right": {"EyesClosedR": 0.32, "EyesClosedL": 0.10},
 }
 
 
@@ -82,7 +81,11 @@ async def _validate(example: object, report: dict, output: Path, run_id: str) ->
     squint_forward = face.controller.config.forward_gesture == "squint"
     expressions = dict(EXPRESSIONS)
     if squint_forward:
-        expressions["forward"] = {"LidTightenerL": 0.8, "LidTightenerR": 0.8}
+        # Use weights just above the launcher's 0.30 starter threshold. This
+        # fixture exercises measured motion with a light, uneven squint.
+        expressions["forward"] = {
+            "LidTightenerL": 0.32, "LidTightenerR": 0.31, "EyesClosedL": 0.12, "EyesClosedR": 0.04,
+        }
     _require(example._g1_locomotion == ("stationary" if preview else "policy"), "Wrong base topology")
     _require(example._optical_hands_only, "Optical hand profile was not retained")
     _require(not example._pointing_navigation_enabled, "Pointing navigation unexpectedly owns body input")
@@ -93,6 +96,8 @@ async def _validate(example: object, report: dict, output: Path, run_id: str) ->
         "filter_s": face.controller.config.heading_filter_s,
     }
     report["expression_thresholds"] = face.status()["thresholds"]
+    report["synthetic_forward"] = expressions["forward"]
+    report["synthetic_right_wink"] = expressions["turn_right"]
     report["facial_command_attack_s"] = face.command_attack_s
     fixture = {"elapsed_s": 0.0, "expression": None, "valid": True, "stale": False, "sequence": 0}
     counts = {"facial_updates": 0, "arm_updates": 0, "finger_updates": 0}
@@ -158,13 +163,13 @@ async def _validate(example: object, report: dict, output: Path, run_id: str) ->
     original_fingers = example._update_g1_fingers
     previous_state = None
 
-    def update_face(dt: float) -> bool:
+    def update_face(dt: float, ray) -> bool:
         nonlocal previous_state
         fixture["elapsed_s"] += float(dt)
         counts["facial_updates"] += 1
         module.time = selection_clock
         try:
-            owned = original_face(dt)
+            owned = original_face(dt, ray)
         finally:
             module.time = real_time
         state = face.controller.command.state
@@ -344,7 +349,7 @@ async def _validate(example: object, report: dict, output: Path, run_id: str) ->
                 entry["pending_wink_hysteresis_passed"] = True
                 # Real Quest winks can move the mouth on the same side. This must
                 # not cancel an already qualified turn or select a sidestep.
-                fixture["expression"] = {"EyesClosedR": 0.9, "MouthRight": 1.0}
+                fixture["expression"] = dict(expressions["turn_right"], MouthRight=1.0)
                 await wait_sim(face.controller.config.confirm_s + 0.05)
                 entry["mouth_overlap"] = snapshot()
                 command = face.controller.command
@@ -355,13 +360,13 @@ async def _validate(example: object, report: dict, output: Path, run_id: str) ->
                     _require(not any(command.velocity[:2]), "Mouth overlap added translation to a right turn")
                 entry["mouth_overlap_passed"] = True
                 # A confirmed calibrated wink tolerates small noise in the open
-                # eye without repeating the half-second activation interval.
+                # eye without repeating the activation interval.
                 fixture["expression"] = {"EyesClosedL": 0.17, "EyesClosedR": 0.31, "MouthRight": 1.0}
                 await wait_sim(0.10)
                 command = face.controller.command
                 _require(command.busy and command.target == "turn_right", "Opposite-eye noise interrupted right turn")
                 _require(command.activation_count == baseline + 1, "Opposite-eye noise repeated turn activation")
-                fixture["expression"] = {"EyesClosedR": 0.9, "MouthRight": 1.0}
+                fixture["expression"] = dict(expressions["turn_right"], MouthRight=1.0)
                 entry["right_wink_hysteresis_passed"] = True
             elif not action.startswith("turn"):
                 # Keep the same already-qualified translation hold while both eye
@@ -371,7 +376,9 @@ async def _validate(example: object, report: dict, output: Path, run_id: str) ->
                 if action == "forward" and squint_forward:
                     # Carrying can tense the lips. A clear bilateral squint owns
                     # Forward even when these mouth channels become expressive.
-                    fixture["expression"].update(MouthRight=0.8, MouthLeft=0.4, LipPuckerL=0.5, LipPuckerR=0.5)
+                    fixture["expression"] = dict(
+                        expressions["forward"], MouthRight=0.8, MouthLeft=0.4, LipPuckerL=0.5, LipPuckerR=0.5
+                    )
             await wait_sim(duration)
             entry["held"] = snapshot()
             _require(face.controller.command.activation_count == baseline + 1, "Held expression repeated activation")
@@ -399,7 +406,7 @@ async def _validate(example: object, report: dict, output: Path, run_id: str) ->
                 "turn_right": {"EyesClosedR": 0.26},
             }[action]
             if action == "forward" and squint_forward:
-                weak_hold = {"LidTightenerL": 0.40, "LidTightenerR": 0.40}
+                weak_hold = {"LidTightenerL": 0.22, "LidTightenerR": 0.23}
             ambiguous = dict(weak_hold)
             if action.startswith("turn"):
                 ambiguous["EyesClosedR" if action == "turn_left" else "EyesClosedL"] = (
@@ -685,9 +692,9 @@ def main() -> int:
             "G1_FACE_MODE": "hold",
             "G1_FACE_FORWARD_GESTURE": args.forward_gesture,
             "G1_FACE_CALIBRATION_FILE": "",
-            "G1_FACE_SQUINT_THRESHOLD": "0.55",
-            "G1_FACE_SQUINT_RELEASE_THRESHOLD": "0.30",
-            "G1_FACE_SQUINT_CONFIRM_S": "0.50",
+            "G1_FACE_SQUINT_THRESHOLD": "0.30",
+            "G1_FACE_SQUINT_RELEASE_THRESHOLD": "0.15",
+            "G1_FACE_SQUINT_CONFIRM_S": "0.35",
             "G1_FACE_SQUINT_MAX_EYE_CLOSURE": "0.55",
             "G1_FACE_SQUINT_MAX_EYE_DIFFERENCE": "0.20",
             "G1_FACE_OSC_PORT": "0",
@@ -702,7 +709,7 @@ def main() -> int:
             "G1_FACE_WINK_THRESHOLD": "0.45",
             "G1_FACE_RIGHT_WINK_THRESHOLD": "0.30",
             "G1_FACE_RIGHT_WINK_RELEASE_THRESHOLD": "0.20",
-            "G1_FACE_RIGHT_WINK_CONFIRM_S": "0.50",
+            "G1_FACE_RIGHT_WINK_CONFIRM_S": "0.25",
             "G1_FACE_RIGHT_MOUTH_THRESHOLD": "0.55",
             "G1_FACE_JAW_THRESHOLD": "0.45",
             "G1_FACE_PUCKER_THRESHOLD": "0.40",

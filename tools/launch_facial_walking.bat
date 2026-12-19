@@ -15,7 +15,7 @@ REM Gentle starter squint thresholds are replaced by a successful local eye prof
 if not defined G1_FACE_FORWARD_GESTURE set "G1_FACE_FORWARD_GESTURE=squint"
 if not defined G1_FACE_SQUINT_THRESHOLD set "G1_FACE_SQUINT_THRESHOLD=0.30"
 if not defined G1_FACE_SQUINT_RELEASE_THRESHOLD set "G1_FACE_SQUINT_RELEASE_THRESHOLD=0.15"
-if not defined G1_FACE_SQUINT_CONFIRM_S set "G1_FACE_SQUINT_CONFIRM_S=0.50"
+if not defined G1_FACE_SQUINT_CONFIRM_S set "G1_FACE_SQUINT_CONFIRM_S=0.35"
 if not defined G1_FACE_SQUINT_MAX_EYE_CLOSURE set "G1_FACE_SQUINT_MAX_EYE_CLOSURE=0.55"
 if not defined G1_FACE_SQUINT_MAX_EYE_DIFFERENCE set "G1_FACE_SQUINT_MAX_EYE_DIFFERENCE=0.20"
 if not defined G1_FACE_DISTANCE_M set "G1_FACE_DISTANCE_M=0.15"
@@ -29,10 +29,11 @@ if not defined G1_FACE_COMMAND_ATTACK_S set "G1_FACE_COMMAND_ATTACK_S=0.30"
 REM Starter thresholds from this Quest Pro's preview observations. Recheck after
 REM changing headset fit; these remain overridable and are not a reliability claim.
 if not defined G1_FACE_WINK_THRESHOLD set "G1_FACE_WINK_THRESHOLD=0.45"
-REM Per-right calibration from the user-approved Quest Pro recording; keep a longer confirmation.
+REM A clear right wink can confirm promptly; a bilateral blink still requires
+REM a longer unilateral hold before it can turn the robot.
 if not defined G1_FACE_RIGHT_WINK_THRESHOLD set "G1_FACE_RIGHT_WINK_THRESHOLD=0.30"
 if not defined G1_FACE_RIGHT_WINK_RELEASE_THRESHOLD set "G1_FACE_RIGHT_WINK_RELEASE_THRESHOLD=0.20"
-if not defined G1_FACE_RIGHT_WINK_CONFIRM_S set "G1_FACE_RIGHT_WINK_CONFIRM_S=0.50"
+if not defined G1_FACE_RIGHT_WINK_CONFIRM_S set "G1_FACE_RIGHT_WINK_CONFIRM_S=0.25"
 if not defined G1_FACE_RIGHT_MOUTH_THRESHOLD set "G1_FACE_RIGHT_MOUTH_THRESHOLD=0.55"
 if not defined G1_FACE_JAW_THRESHOLD set "G1_FACE_JAW_THRESHOLD=0.45"
 if not defined G1_FACE_PUCKER_THRESHOLD set "G1_FACE_PUCKER_THRESHOLD=0.40"

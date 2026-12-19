@@ -447,13 +447,16 @@ class TestGazeIntegrationControls(unittest.TestCase):
         tracker = self.ex._eye_gaze_tracker
         self.tick()
         self.tick("forward")
+        self.assertTrue(self.ex.gaze_locomotion_status()["eye_valid"])
         tracker.read_control_ray.return_value = None
         result = self.tick("forward")
         self.assertEqual(result.state, "unavailable")
         self.assertFalse(self.ex._gaze_eye_valid)
+        self.assertFalse(self.ex.gaze_locomotion_status()["eye_valid"])
         self.assertEqual(tracker.read_control_ray.call_count, 3)
         tracker.read_control_ray.return_value = (Gf.Vec3d(0, 0, 1.5), Gf.Vec3d(1, 0, 0))
         self.assertEqual(self.tick("forward").progress, 0)
+        self.assertTrue(self.ex.gaze_locomotion_status()["eye_valid"])
 
     def test_occluded_button_cannot_begin_a_dwell(self) -> None:
         self.tick()

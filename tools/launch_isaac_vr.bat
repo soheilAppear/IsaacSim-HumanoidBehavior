@@ -9,9 +9,9 @@ REM
 REM   tools\launch_isaac_vr.bat
 REM   python tools\kit_exec.py "print(EX.describe_xr())"
 REM
-REM Pass --xr-verbose as the first argument to also turn on the OpenXR runtime diagnostics
-REM (which extensions the runtime advertised, which interaction profiles bound). Any other
-REM arguments are forwarded to Isaac Sim unchanged.
+REM Pass --no-recording for practice without the dataset camera and CSV writer.
+REM --xr-verbose enables OpenXR runtime diagnostics. Place either option before
+REM any Kit arguments, and after --move or --preview when using a walking launcher.
 REM Skeletal hand tracking must be requested before the OpenXR instance is created.
 REM If enabling it in an already-running app, restart Isaac to apply it.
 REM Use D3D12 for this Windows VR process: native XR restart reproduced a Vulkan
@@ -49,17 +49,30 @@ if not exist "%POLICY_EXT%\config\extension.toml" (
 
 set "XR_FLAGS="
 set "ISAAC_ARGS=%*"
+:read_launch_option
+if /i "%~1"=="--no-recording" (
+    set "G1_RECORD_BEHAVIOR=0"
+    echo Practice mode: behavioral CSV and recording camera disabled for this launch.
+    goto consume_launch_option
+)
 if /i "%~1"=="--xr-verbose" (
     set "XR_FLAGS=--/xr/openxr/verbose/instanceCreation=true --/xr/openxr/verbose/runtimeRegistry=true --/xr/openxr/verbose/runtimeHealth=true"
-    REM Remove only the first flag from the raw text. SHIFT leaves %%* unchanged;
-    REM reparsing with FOR /F corrupts quoted key=value arguments containing spaces.
-    if "%~2"=="" (
-        set "ISAAC_ARGS="
-    ) else (
-        set "ISAAC_ARGS=%ISAAC_ARGS:* =%"
-    )
+    goto consume_launch_option
 )
+goto launch
 
+:consume_launch_option
+REM SHIFT leaves %%* unchanged. Strip each consumed flag from the raw tail so
+REM quoted Kit arguments containing spaces reach the installed launcher intact.
+if "%~2"=="" (
+    set "ISAAC_ARGS="
+) else (
+    set "ISAAC_ARGS=%ISAAC_ARGS:* =%"
+)
+shift
+goto read_launch_option
+
+:launch
 echo Starting Isaac Sim XR VR from "%ISAAC_DIR%" ...
 echo Loading project extension from "%POLICY_EXT%".
 echo Python server: 127.0.0.1:8226

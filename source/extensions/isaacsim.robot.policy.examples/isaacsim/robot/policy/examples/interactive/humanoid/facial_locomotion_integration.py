@@ -27,9 +27,12 @@ from isaacsim.robot.policy.examples.interactive.humanoid.calibration_audio impor
 )
 from isaacsim.robot.policy.examples.interactive.humanoid.eye_calibration import (
     EyeCalibration,
+    MIN_SAMPLES,
     PROFILE_FIELDS,
+    SQUINT_PROFILE_FIELDS,
     SQUINT_ACTIVATION_FRACTION,
     SQUINT_RELEASE_FRACTION,
+    ease_right_wink_calibration,
     ease_squint_calibration,
     calibration_profile_mismatch,
 )
@@ -161,7 +164,7 @@ class FacialLocomotionIntegration:
             ),
             neutral_s=float(os.environ.get("G1_FACE_NEUTRAL_S", "0.25")),
         )
-        self.calibration = EyeCalibration()
+        self.calibration = EyeCalibration(squint_confirm_s=config.squint_confirm_s)
         self.calibration_audio = CalibrationAudio(
             device_name=os.environ.get(
                 "G1_FACE_CALIBRATION_AUDIO_DEVICE",
@@ -175,6 +178,8 @@ class FacialLocomotionIntegration:
         self.calibrated = False
         self.calibration_required = False
         self.calibration_issue = ""
+        self._eye_profile = None
+        self._winks_updated = False
         self.controller = FacialLocomotion(self._load_calibration_profile(config))
         self.receiver = SteamLinkFaceInput(
             port=int(os.environ.get("G1_FACE_OSC_PORT", "9015")),
@@ -219,10 +224,11 @@ class FacialLocomotionIntegration:
     def _load_calibration_profile(
         self, config: FacialLocomotionConfig
     ) -> FacialLocomotionConfig:
-        """Restore a valid profile and refit older squint thresholds from saved aggregates.
+        """Restore a valid profile and reuse measured ranges from older fits.
 
-        A validated aggregate-based adjustment is saved atomically during loading.
-        If its summary cannot support refitting, the original valid thresholds apply.
+        The existing squint migration persists its update. A supported adjustment
+        to an older right-wink activation is applied in memory so the original
+        fitted measurements remain available until the next explicit calibration.
         """
         if self.calibration_path is None:
             return config
@@ -242,7 +248,8 @@ class FacialLocomotionIntegration:
             config.forward_gesture == "squint" and profile.get("requires_recalibration") is True
         )
         summary = profile.get("summary")
-        if not isinstance(summary, dict) or summary.get("squint_fit_fractions") != {
+        summary = summary if isinstance(summary, dict) else {}
+        if summary.get("mode") != "winks" and summary.get("squint_fit_fractions") != {
             "activation": SQUINT_ACTIVATION_FRACTION,
             "release": SQUINT_RELEASE_FRACTION,
         }:
@@ -255,7 +262,80 @@ class FacialLocomotionIntegration:
                 )
             else:
                 self._save_calibration_profile(gentler)
+                profile = gentler
+        if "wink_fit" not in profile:
+            try:
+                calibrated = self._validated_profile(config, ease_right_wink_calibration(profile))
+            except (ValueError, TypeError) as error:
+                carb.log_warn(f"Retaining measured wink thresholds: {error}")
+        self._eye_profile = profile
         return replace(calibrated, squint_enabled=not self.calibration_required)
+
+    @staticmethod
+    def _winks_clear_saved_squint(summary: dict, winks: dict) -> bool:
+        """Keep both turn activations above the saved squint's closure range.
+
+        Historical summaries omit paired samples. Use the same 0.02 margin over
+        the 95th percentile as the legacy wink adjustment, including any earlier
+        box-carrying measurements. Missing evidence cannot justify a mixed fit.
+        """
+        if not isinstance(summary, dict):
+            return False
+        raw = summary.get("phases", {})
+        phases = summary.get("fit_phases", raw)
+        if not isinstance(raw, dict) or not isinstance(phases, dict):
+            return False
+        captures = [phases.get("squint")]
+        if any("squint_box" in source or "neutral_box" in source for source in (phases, raw)):
+            captures.append(phases.get("squint_box", raw.get("squint_box")))
+        for stats in captures:
+            if not isinstance(stats, dict) or type(stats.get("count")) is not int or stats["count"] < MIN_SAMPLES:
+                return False
+            channels = stats.get("channels")
+            for eye, key in (("EyesClosedL", "wink_threshold"), ("EyesClosedR", "right_wink_threshold")):
+                channel = channels.get(eye) if isinstance(channels, dict) else None
+                if not isinstance(channel, dict):
+                    return False
+                values = [channel.get(name) for name in ("p05", "p20", "p50", "p95")]
+                if any(type(value) not in (int, float) or not 0 <= value <= 1 for value in values):
+                    return False
+                if values != sorted(values) or winks[key] < values[-1] + 0.02:
+                    return False
+        return True
+
+    def _apply_separate_wink_fit(self, status: dict) -> None:
+        """Keep independently qualified turns when the final squint fit fails."""
+        summary = status.get("summary") or {}
+        winks = summary.get("validated_wink_overrides")
+        if not isinstance(winks, dict) or set(winks) != PROFILE_FIELDS - SQUINT_PROFILE_FIELDS:
+            return
+        config = self.controller.config
+        # Keep the prior measured squint and its provenance. With no prior fit,
+        # keep the starter bars for feedback and require a fit before Forward.
+        if self._eye_profile is None:
+            overrides = {name: getattr(config, name) for name in SQUINT_PROFILE_FIELDS}
+            overrides.update(
+                right_squint_threshold=self.controller._squint_threshold_for("LidTightenerR"),
+                right_squint_release_threshold=self.controller._release_for("LidTightenerR"),
+            )
+            profile = {"schema_version": 1, "summary": {"mode": "winks"}, "overrides": overrides}
+        else:
+            profile = self._eye_profile
+        needs_forward = self.calibration_required or self._eye_profile is None
+        if not needs_forward and not self._winks_clear_saved_squint(profile.get("summary"), winks):
+            carb.log_warn("Keeping the previous eye profile. New turns could conflict with the saved squint.")
+            return
+        profile = {
+            **profile,
+            "overrides": {**profile["overrides"], **winks},
+            "requires_recalibration": needs_forward,
+            "wink_fit": {"source": "labeled_samples", "squint_issue": status["issue"]},
+        }
+        updated = self._validated_profile(config, profile)
+        self.controller = FacialLocomotion(replace(updated, squint_enabled=not needs_forward))
+        self.calibrated, self.calibration_required = True, needs_forward
+        self._winks_updated = True
+        self._save_calibration_profile(profile)
 
     def _apply_calibration_result(self) -> None:
         """Install a successful fit and atomically persist its threshold summary."""
@@ -319,6 +399,7 @@ class FacialLocomotionIntegration:
 
     def _save_calibration_profile(self, profile: dict) -> None:
         """Atomically save an already validated fit or aggregate-based threshold update."""
+        self._eye_profile = profile
         temporary = None
         if self.calibration_path is not None:
             try:
@@ -354,8 +435,8 @@ class FacialLocomotionIntegration:
 
         A fresh run measures all five phases even when a saved profile exists.
         Repeating the request during capture returns the current status and keeps
-        the original cue timing. A failed fit preserves the prior thresholds.
-        Their use still depends on the completed neutral-baseline check.
+        the original cue timing. If only squint fails, independently qualified
+        winks may replace the prior pair when they clear any retained squint.
 
         Returns:
             Current phase, timing, and calibration state.
@@ -366,6 +447,7 @@ class FacialLocomotionIntegration:
         """
         if self.calibration.active:
             return self.calibration.status()
+        self._winks_updated = False
         self.set_enabled(False)
         if not self._session_ready():
             self.calibration_issue = "tracking"
@@ -438,6 +520,7 @@ class FacialLocomotionIntegration:
         elif not self.enabled:
             diagnostics["blocker"] = "disabled"
         calibration = self.calibration.status()
+        calibration["winks_updated"] = self._winks_updated
         calibration["button_progress"] = button_progress
         if self.calibration_issue:
             calibration["issue"] = self.calibration_issue
@@ -556,8 +639,11 @@ class FacialLocomotionIntegration:
             and tracker.control_session_ready()
         )
 
-    def update(self, dt: float) -> bool:
+    def update(self, dt: float, ray: tuple | None) -> bool:
         """Poll and optionally own this body's input tick, leaving hands untouched.
+
+        The host supplies this tick's tracked eye ray for the headset buttons.
+        A missing ray leaves facial commands such as a wink available.
 
         Returns:
             True when facial control or a mode handoff supplied the body command.
@@ -575,7 +661,6 @@ class FacialLocomotionIntegration:
             self.sample = self.receiver.movement_snapshot(self.sample, now_s=now)
         ready = self._session_ready()
         tracker = host._eye_gaze_tracker
-        ray = tracker.read_control_ray() if tracker is not None else None
         calibrate_hit = False
         calibrate_valid = ray is not None and not self.enabled
         if calibrate_valid:
@@ -602,8 +687,11 @@ class FacialLocomotionIntegration:
             host._locomotion_brake = True
             self.toggle.reset()
             host._gaze_controls.update_face_toggle(False, 0.0)
-            if self.calibration.status()["state"] == "complete":
+            status = self.calibration.status()
+            if status["state"] == "complete":
                 self._apply_calibration_result()
+            elif status["state"] == "failed" and status["failure_phase"] == "squint":
+                self._apply_separate_wink_fit(status)
             self._show_eye_diagnostics(
                 now, button_progress if self.calibration.active else 0.0
             )
@@ -730,7 +818,7 @@ class FacialLocomotionIntegration:
                 self.controller.config.forward_gesture == "squint" and self.controller.config.squint_enabled
             ),
             "calibrated": self.calibrated,
-            "calibration": self.calibration.status(),
+            "calibration": {**self.calibration.status(), "winks_updated": self._winks_updated},
             "calibration_file": (
                 str(self.calibration_path)
                 if self.calibration_path is not None

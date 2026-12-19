@@ -360,6 +360,7 @@ class FacialLocomotion:
         self._candidate_since_s: float | None = None
         self._wink_confirmed = False
         self._blink_blocked = False
+        self._blink_relaxed_since_s: float | None = None
         self._hold_paused_action: str | None = None
         self._hold_paused_heading_yaw: float | None = None
         self._mouth_armed = False
@@ -559,20 +560,22 @@ class FacialLocomotion:
             return True
         config = self.config
         if (
-            not self._squint_can_move
+            config.forward_gesture != "squint"
             or config.left_wink_release_threshold is None
             or config.right_wink_release_threshold is None
         ):
             return False
         left, right = values["EyesClosedL"], values["EyesClosedR"]
-        # A near-zero reading in the relaxed calibration can leave the mouth's
-        # open-eye gate at 0.02. For eye control we also know where each wink
-        # has released. Keep a margin from the fitted unilateral wink difference.
+        # The mouth's clear-eye gate can be as low as 0.02. Each wink has a
+        # separate calibrated release level. Use those levels to arm eye
+        # gestures even when Forward was disabled by a failed squint fit.
+        # While both eyes are released, allow natural asymmetry but keep a
+        # quarter of the fitted wink contrast clear for a developing wink.
         return (
             left <= config.left_wink_release_threshold
             and right <= config.right_wink_release_threshold
             and max(left, right) <= config.squint_max_eye_closure
-            and abs(left - right) <= 0.5 * config.wink_eye_difference
+            and abs(left - right) <= 0.75 * config.wink_eye_difference
         )
 
     def _squint_eyes_allowed(self, values: dict[str, float]) -> bool:
@@ -872,18 +875,26 @@ class FacialLocomotion:
                 return action
         return None
 
-    def _update_blink_latch(self, values: dict[str, float]) -> None:
+    def _update_blink_latch(self, values: dict[str, float], now_s: float) -> None:
         """Require longer wink confirmation after a bilateral closure.
 
-        A fresh clearly-both-open sample clears the latch for normal confirmation.
-        Otherwise a subsequent unilateral closure must complete the configured
-        longer hold before the caller clears this latch and starts turning.
+        A clearly open sample restores normal confirmation. Some calibrated
+        resting closures sit above the strict mouth-control open-eye gate.
+        Allow those eyes to recover after a sustained relaxed interval, while
+        retaining the longer confirmation through an uneven blink tail.
         """
         left, right = values["EyesClosedL"], values["EyesClosedR"]
         if left >= self._threshold_for("turn_left") and right >= self._threshold_for("turn_right"):
             self._blink_blocked = True
-        elif self._eyes_clearly_open(values):
+        elif self._blink_blocked and self._eyes_clearly_open(values):
             self._blink_blocked = False
+        elif self._blink_blocked and self._eyes_open_for_squint(values) and self._squint_relaxed(values):
+            if self._blink_relaxed_since_s is None:
+                self._blink_relaxed_since_s = now_s
+            elif now_s - self._blink_relaxed_since_s >= self.config.neutral_s:
+                self._blink_blocked = False
+            return
+        self._blink_relaxed_since_s = None
 
     def _hold_wink(
         self,
@@ -981,7 +992,7 @@ class FacialLocomotion:
         no_mouth_conflict = self._eye_only or mouth_neutral
         neutral = self._eyes_open_for_squint(values) and no_mouth_conflict and self._squint_relaxed(values)
         if fresh:
-            self._update_blink_latch(values)
+            self._update_blink_latch(values, now_s)
             if mouth_neutral:
                 self._mouth_armed = True
             if self._squint_relaxed(values):

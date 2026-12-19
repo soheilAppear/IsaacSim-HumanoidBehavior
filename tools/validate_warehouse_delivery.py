@@ -11,6 +11,9 @@ decides when the delivery is complete. A headset or a human grasp is not tested.
 
 Run with the installed Isaac python.bat and --output-dir PATH. Add --capture to
 save the prompt from the G1 head camera. Kit arguments may follow these options.
+Pass --profile-recording on or off in separate runs to compare Kit frame times
+during the same deliveries. The recording-on run writes simulated robot and
+camera data below the output directory. No headset is needed.
 """
 
 from __future__ import annotations
@@ -23,6 +26,7 @@ import os
 import sys
 import time
 import traceback
+import uuid
 from pathlib import Path
 
 from validate_gaze_walking import _capture_camera, _require
@@ -98,6 +102,8 @@ async def validate(example, output: Path, capture: bool, report: dict) -> None:
     error = None
     transitions = []
     rigid = RigidPrim(paths=path)
+    frame_times = []
+    profile = report.get("recording_profile")
 
     def pose():
         actual = example._get_object_world_pose(path)
@@ -126,6 +132,8 @@ async def validate(example, output: Path, capture: bool, report: dict) -> None:
 
     async def advance():
         await app.next_update_async()
+        if profile is not None and frame_times:
+            frame_times.append(time.perf_counter())
         if error is not None:
             raise error
         _require(example._articulation_health_fault is None, str(example._articulation_health_fault))
@@ -146,6 +154,9 @@ async def validate(example, output: Path, capture: bool, report: dict) -> None:
     async def deliver(round_number: int, hold_delay: float):
         nonlocal held, goal
         transitions.clear()
+        if profile is not None:
+            start_sim = clock
+            frame_times.append(time.perf_counter())
         await wait_sim(0.8)
         pending = example.delivery_challenge_status()
         _require(
@@ -201,11 +212,31 @@ async def validate(example, output: Path, capture: bool, report: dict) -> None:
                 subject=(3.5, 3.27, 0.91),
                 focal_length=22,
             )
+        if profile is not None:
+            intervals = np.diff(frame_times)
+            wall_s = frame_times[-1] - frame_times[0]
+            sim_s = clock - start_sim
+            profile["rounds"].append(
+                {
+                    "round": round_number,
+                    "kit_updates": len(intervals),
+                    "wall_s": wall_s,
+                    "simulated_s": sim_s,
+                    "kit_updates_per_s": len(intervals) / wall_s,
+                    "real_time_factor": sim_s / wall_s,
+                    "p50_update_ms": float(np.percentile(intervals, 50) * 1000),
+                    "p95_update_ms": float(np.percentile(intervals, 95) * 1000),
+                }
+            )
+            frame_times.clear()
         return final
 
     observer._is_held = lambda: held
     callback = SimulationManager.register_callback(tick, IsaacEvents.POST_PHYSICS_STEP)
     try:
+        if profile is not None:
+            # Exclude scene loading, initial camera setup and the between-round reset.
+            await wait_sim(2.0)
         first = await deliver(1, 0.8)
         await example.reset_async()
         for _ in range(10):
@@ -237,7 +268,11 @@ async def validate(example, output: Path, capture: bool, report: dict) -> None:
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output-dir", type=Path, required=True)
-    parser.add_argument("--capture", action="store_true")
+    options = parser.add_mutually_exclusive_group()
+    options.add_argument("--capture", action="store_true")
+    options.add_argument(
+        "--profile-recording", choices=("on", "off"), help="Time the replay with the production recorder on or off"
+    )
     args, kit_args = parser.parse_known_args()
     output = args.output_dir.resolve()
     output.mkdir(parents=True, exist_ok=True)
@@ -263,6 +298,7 @@ def main() -> int:
         G1_WEBCAM_ENABLED="0",
         G1_FACE_CALIBRATION_FILE="",
     )
+    os.environ["G1_RECORD_BEHAVIOR"] = "1" if args.profile_recording == "on" else "0"
     from isaacsim import SimulationApp
 
     sim = SimulationApp({"headless": True, "width": 1280, "height": 960})
@@ -273,13 +309,38 @@ def main() -> int:
 
         _require(Path(humanoid_example.__file__).resolve().is_relative_to(extension), "Wrong policy checkout loaded")
         example = humanoid_example.HumanoidExample()
-        example._behavioral_data_enabled = False
+        _require(
+            example._behavioral_data_enabled == (args.profile_recording == "on"), "Recorder switch was not applied"
+        )
+        if args.profile_recording is not None:
+            # Run without a headset, face stream or webcam. Refuse an XR-enabled
+            # Kit process before any recording session can start in load_world_async.
+            try:
+                from omni.kit.xr.core import XRCore
+            except ImportError:
+                pass
+            else:
+                _require(
+                    not XRCore.get_singleton().is_xr_enabled(), "Recording comparison requires an inactive XR runtime"
+                )
+            example._facial_input = None
+            example._behavioral_data_output_dir = output / "simulated_recordings" / uuid.uuid4().hex
+            example._behavioral_sessions_root = example._behavioral_data_output_dir / "raw_sessions"
+            report["recording_profile"] = {"mode": args.profile_recording, "rounds": []}
         task = asyncio.ensure_future(validate(example, output, args.capture, report))
         deadline = time.monotonic() + 240
         while not task.done():
             _require(time.monotonic() < deadline, f"Timed out during {report['phase']}")
             sim.update()
         task.result()
+        if args.profile_recording is not None:
+            enabled = args.profile_recording == "on"
+            png_count = sum(1 for _ in example._behavioral_sessions_root.glob("*/frames/eye_camera/*.png"))
+            camera_created = bool(example._behavioral_frame_camera)
+            report["recording_profile"].update(camera_created=camera_created, recorded_pngs=png_count)
+            _require(
+                camera_created == enabled and (png_count > 0) == enabled, "Unexpected recording camera or PNG output"
+            )
     except Exception:
         report.update(passed=False, error=traceback.format_exc())
     finally:

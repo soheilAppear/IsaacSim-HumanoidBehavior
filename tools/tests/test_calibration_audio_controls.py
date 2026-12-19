@@ -115,6 +115,13 @@ class TestCalibrationAudioControls(unittest.TestCase):
                     AUDIO.FAILURE_CUES.get(failed_phase, AUDIO.TERMINAL_CUES["failed"]),
                 )
 
+    def test_partial_fit_announces_available_wink_turns(self) -> None:
+        self.audio.update(phase("squint", False))
+        self.wait_idle()
+        self.audio.update({"state": "failed", "phase": "squint", "winks_updated": True})
+        self.wait_idle()
+        self.assertIn("Both wink turns are ready", self.backend.speak.call_args.args[0])
+
     def test_squint_refresh_guides_three_stages_and_confirms_retained_winks(self) -> None:
         expected = []
         for name in ("neutral", "blink", "squint"):

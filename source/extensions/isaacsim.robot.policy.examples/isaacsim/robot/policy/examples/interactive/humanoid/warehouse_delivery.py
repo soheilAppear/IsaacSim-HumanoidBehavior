@@ -118,7 +118,7 @@ class WarehouseDelivery:
         return True
 
     def update(self, dt, context=None) -> None:
-        """Sample the one nominated carton at 30 Hz of physics time. Pauses advance no timer."""
+        """Sample the nominated carton at most 30 times per simulated second. Pauses advance no timer."""
         if not self.host._physics_ready or self.host._timeline_stopped or self.host._articulation_health_fault:
             return
         if self.task.phase == "delivered" or not math.isfinite(dt) or dt <= 0:

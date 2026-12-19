@@ -23,7 +23,7 @@ PREPARATION_CUES = {
     "neutral": "Get ready. Relax both eyes.",
     "blink": "Get ready to blink normally.",
     "left_wink": "Get ready. Left wink, right eye open.",
-    "right_wink": "Get ready. Right wink, left eye open.",
+    "right_wink": "Wink your right eye naturally. Let your left eye relax.",
     "squint": "Use your smallest comfortable squint. Avoid squeezing hard.",
 }
 CAPTURE_CUES = {
@@ -124,6 +124,8 @@ class CalibrationAudio:
             cue = (PREPARATION_CUES if preparing else CAPTURE_CUES).get(phase)
         elif state == "cancelled":
             cue = CANCELLATION_CUES.get(status.get("issue"), TERMINAL_CUES["cancelled"])
+        elif state == "failed" and status.get("winks_updated"):
+            cue = "Both wink turns are ready. Squint check was unclear. Face control is off."
         elif state == "failed":
             cue = INTERRUPTION_CUES.get(status.get("issue"), FAILURE_CUES.get(phase, TERMINAL_CUES["failed"]))
         elif state == "complete" and status.get("mode") == "squint":

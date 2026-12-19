@@ -827,6 +827,12 @@ class TestFacialSceneControls(unittest.TestCase):
         self.assertEqual(self.eye_label("Button"), "CALIBRATE")
         self.scene.update_eye_diagnostics(
             self.eye_diagnostics(calibrated=True),
+            calibration={"state": "failed", "phase": "squint", "issue": "squint_overlap", "winks_updated": True},
+            now_s=1.1,
+        )
+        self.assertEqual(self.eye_label("Phase"), "WINKS READY")
+        self.scene.update_eye_diagnostics(
+            self.eye_diagnostics(calibrated=True),
             calibration={"state": "complete", "mode": "full"},
             now_s=1.2,
         )
@@ -871,7 +877,7 @@ class TestFacialSceneControls(unittest.TestCase):
                 self.scene.update_eye_diagnostics(
                     diagnostics, calibration=calibration, now_s=now + 0.01
                 )
-                self.assertEqual(self.eye_label("Blocker"), "OPEN LEFT EYE MORE")
+                self.assertEqual(self.eye_label("Blocker"), "LEFT ABOVE WINK LIMIT")
                 self.assertEqual(self.eye_label("Phase"), outcome)
                 self.scene.update_eye_diagnostics(
                     self.eye_diagnostics(valid=False),

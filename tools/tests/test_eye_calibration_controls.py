@@ -103,9 +103,131 @@ class TestEyeCalibrationControls(unittest.TestCase):
         self.assertAlmostEqual(fitted["right_squint_release_threshold"], 0.05 + 0.06 * 0.50)
         self.assertAlmostEqual(fitted["wink_threshold"], 0.05 + 0.60 * 0.70)
         self.assertAlmostEqual(fitted["left_wink_release_threshold"], 0.05 + 0.25 * 0.70)
-        self.assertAlmostEqual(fitted["right_wink_threshold"], 0.05 + 0.60 * 0.45)
+        self.assertAlmostEqual(fitted["right_wink_threshold"], 0.05 + 0.45 * 0.45)
         self.assertAlmostEqual(fitted["right_wink_release_threshold"], 0.05 + 0.25 * 0.45)
         self.assertEqual(result["summary"]["squint_fit_fractions"], {"activation": 0.15, "release": 0.06})
+
+    def test_relaxed_edges_do_not_erase_a_deliberate_right_wink_or_squint(self) -> None:
+        measured = captures()
+        for phase in ("right_wink", "squint"):
+            measured[phase][:16] = [values("neutral") for _ in range(16)]
+            measured[phase][-8:] = [values("neutral") for _ in range(8)]
+        for result in (
+            CALIBRATION.fit_eye_calibration(measured),
+            CALIBRATION.fit_squint_calibration(measured, CALIBRATION.fit_eye_calibration(captures())["overrides"]),
+        ):
+            self.assertEqual(result["summary"]["phases"]["squint"]["count"], 80)
+            self.assertEqual(result["summary"]["fit_phases"]["squint"]["count"], 56)
+            self.assertFalse(CALIBRATION.calibration_profile_mismatch(result["summary"], result["overrides"]))
+        for phase in ("right_wink", "squint"):
+            bad = captures()
+            bad[phase] = [values("neutral")] * 20 + [values(phase)] * 32 + [values("neutral")] * 28
+            with self.subTest(phase=phase), self.assertRaises(CALIBRATION.EyeCalibrationError):
+                CALIBRATION.fit_eye_calibration(bad)
+
+    def test_right_wink_can_have_an_inconsistent_onset_and_a_clear_hold(self) -> None:
+        measured = captures()
+        # Of 53 right-wink samples, eight have weak closure and three close the
+        # opposite eye. The remaining contiguous hold is unambiguous.
+        rows = [values("right_wink") for _ in range(53)]
+        for i, row in enumerate(rows):
+            row.update(EyesClosedR=0.05 if i < 8 else 0.40, EyesClosedL=0.30 if i >= 50 else 0.012)
+        measured["right_wink"] = rows
+        result = CALIBRATION.fit_eye_calibration(measured)
+        cfg = result["overrides"]
+        self.assertEqual(sum(CALIBRATION._wink_detected(row, cfg, "right") for row in rows), 42)
+        for phase in ("neutral", "blink", "left_wink", "squint"):
+            self.assertFalse(any(CALIBRATION._wink_detected(row, cfg, "right") for row in measured[phase]))
+
+    def test_variable_squint_needs_a_sustained_bilateral_interval(self) -> None:
+        for stable in (True, False):
+            data = captures()
+            for i, row in enumerate(data["squint"]):
+                # Each lid separately meets its calibrated threshold in 85% of
+                # the rows. Both lids meet it in 70%; only one trace has a hold.
+                pos = i if stable else (i * 23) % 80
+                if pos < 12:
+                    row["LidTightenerL"] = 0.05
+                elif pos >= 68:
+                    row["LidTightenerR"] = 0.05
+            if stable:
+                result = CALIBRATION.fit_eye_calibration(data)
+                self.assertGreater(result["overrides"]["squint_threshold"], 0.05)
+            else:
+                with self.assertRaisesRegex(CALIBRATION.EyeCalibrationError, "varies too much"):
+                    CALIBRATION.fit_eye_calibration(data)
+
+    def test_squint_cannot_seed_a_turn_or_pass_on_scattered_peaks(self) -> None:
+        retained = CALIBRATION.fit_eye_calibration(captures())["overrides"]
+        for fault in ("turn", "interrupted"):
+            measured = captures()
+            for index, row in enumerate(measured["squint"]):
+                if fault == "turn":
+                    # The first crossing seeds a wink. Later closure remains above release.
+                    row.update(EyesClosedL=0.02, EyesClosedR=0.28 if index == 0 else 0.24)
+                elif index % 6 == 5:
+                    # 67/80 valid pairs, but at 20 Hz the longest run lasts only 0.20 s.
+                    row["LidTightenerR"] = 0.05
+            for mode in ("full", "refresh"):
+                with self.subTest(mode=mode, fault=fault):
+                    with self.assertRaises(CALIBRATION.EyeCalibrationError) as error:
+                        if mode == "full":
+                            CALIBRATION.fit_eye_calibration(measured)
+                        else:
+                            CALIBRATION.fit_squint_calibration(measured, retained)
+                    self.assertEqual(error.exception.phase, "squint")
+                    if fault == "turn":
+                        self.assertNotIn("validated_wink_overrides", error.exception.summary)
+
+    def test_squint_timing_cannot_bridge_missing_or_repeated_observations(self) -> None:
+        measured = captures()
+        for times in (
+            [0.0] * 80,
+            [0.40 * (index // 3) + 0.04 * (index % 3) for index in range(80)],
+            [0.05 * index for index in range(79)],
+            [0.05 * index for index in range(79)] + [math.nan],
+        ):
+            with self.subTest(last=times[-1]), self.assertRaises(CALIBRATION.EyeCalibrationError):
+                CALIBRATION.fit_eye_calibration(measured, squint_times=times, squint_confirm_s=0.35)
+
+    def test_guided_fit_checks_unfiltered_samples_at_configured_confirmation_time(self) -> None:
+        for confirm_s, expected in ((0.35, "complete"), (0.50, "failed")):
+            with self.subTest(confirm_s=confirm_s):
+                self.session = CALIBRATION.EyeCalibration(squint_confirm_s=confirm_s)
+                self.session.start(now_s=self.now)
+                for _ in range(1000):
+                    if not self.session.active:
+                        break
+                    phase = self.session.status()["phase"]
+                    # One blink per 10 samples leaves 9 consecutive squints spanning 0.40 s.
+                    if phase == "squint" and self.sequence % 10 == 0:
+                        status = self.tick(changes={"weights": values("blink", 0)})
+                    else:
+                        status = self.tick()
+                self.assertEqual(status["state"], expected, status["detail"])
+                self.assertFalse(self.session._capture_times)
+                if expected == "failed":
+                    self.assertEqual(status["failure_phase"], "squint")
+                else:
+                    self.assertAlmostEqual(status["summary"]["squint_hold_s"], 0.40)
+
+    def test_saved_wink_easing_requires_the_legacy_fit_and_protects_squint(self) -> None:
+        source = CALIBRATION.fit_eye_calibration(captures())
+        source["overrides"]["right_wink_threshold"] = 0.05 + 0.60 * 0.45
+        original = copy.deepcopy(source)
+        eased = CALIBRATION.ease_right_wink_calibration(source)
+        self.assertEqual(source, original)
+        self.assertAlmostEqual(eased["overrides"]["right_wink_threshold"], 0.05 + 0.45 * 0.45)
+        self.assertEqual(CALIBRATION.ease_right_wink_calibration(eased), eased)
+        self.assertEqual(
+            set(k for k in source["overrides"] if source["overrides"][k] != eased["overrides"][k]),
+            {"right_wink_threshold"},
+        )
+        source["overrides"]["right_wink_threshold"] = 0.30
+        self.assertEqual(CALIBRATION.ease_right_wink_calibration(source), source)
+        source = copy.deepcopy(original)
+        source["summary"]["fit_phases"]["squint"]["channels"]["EyesClosedR"]["p95"] = 0.50
+        self.assertEqual(CALIBRATION.ease_right_wink_calibration(source), source)
 
     def test_easing_saved_profile_changes_only_squint_thresholds(self) -> None:
         source = old_profile()
@@ -215,6 +337,69 @@ class TestEyeCalibrationControls(unittest.TestCase):
             row["LidTightenerL"] = 0.03
         with self.assertRaises(CALIBRATION.EyeCalibrationError):
             CALIBRATION.fit_squint_calibration(measured, saved)
+
+    def test_asymmetric_squint_uses_a_repeatable_small_rise_in_the_second_lid(self) -> None:
+        # Synthetic rounded ranges reproduce a strong left lid and a right lid
+        # whose entire usable gap above rest is smaller than the old 0.04 margin.
+        for weak in ("LidTightenerR", "LidTightenerL"):
+            with self.subTest(weak=weak):
+                strong = "LidTightenerL" if weak.endswith("R") else "LidTightenerR"
+                prefix = "right_" if weak.endswith("R") else ""
+                measured = captures()
+                for i, row in enumerate(measured["neutral"]):
+                    row.update(EyesClosedL=0.021, EyesClosedR=0)
+                    row[strong] = (0.10, 0.11, 0.148)[i % 3]
+                    row[weak] = (0.207, 0.2165, 0.2371)[i % 3]
+                for i, row in enumerate(measured["squint"]):
+                    row.update(EyesClosedL=0.17 + i % 4 * 0.02, EyesClosedR=0)
+                    row[strong] = 0.497 + (i % 3) * 0.01
+                    row[weak] = (0.2723, 0.316, 0.41)[i % 3]
+                fit = CALIBRATION.fit_eye_calibration(measured)["overrides"]
+                self.assertAlmostEqual(fit[f"{prefix}squint_threshold"], 0.25822)
+                self.assertAlmostEqual(fit[f"{prefix}squint_release_threshold"], 0.24766)
+                self.assertTrue(
+                    all(row[weak] <= fit[f"{prefix}squint_release_threshold"] for row in measured["neutral"])
+                )
+                for row in measured["squint"]:
+                    self.assertGreater(row[weak], fit[f"{prefix}squint_threshold"])
+                    self.assertLess(abs(row["EyesClosedL"] - row["EyesClosedR"]), fit["squint_max_eye_difference"])
+                    self.assertFalse(any(CALIBRATION._wink_detected(row, fit, side) for side in ("left", "right")))
+                for row in measured["neutral"] + measured["blink"]:
+                    self.assertFalse(any(CALIBRATION._wink_detected(row, fit, side) for side in ("left", "right")))
+                refreshed = CALIBRATION.fit_squint_calibration(measured, fit)["overrides"]
+                self.assertEqual(refreshed, fit)
+
+    def test_weak_lid_must_rise_above_its_noise_and_have_a_strong_partner(self) -> None:
+        for strong, neutral_low, weak in ((0.50, 0.23, 0.23), (0.29, 0.23, 0.265), (0.50, 0.10, 0.265)):
+            with self.subTest(strong=strong, neutral_low=neutral_low, weak=weak):
+                measured = captures()
+                for i, row in enumerate(measured["neutral"]):
+                    row.update(LidTightenerL=0.20, LidTightenerR=0.23 if i % 4 == 0 else neutral_low)
+                for row in measured["squint"]:
+                    row.update(LidTightenerL=strong, LidTightenerR=weak)
+                with self.assertRaises(CALIBRATION.EyeCalibrationError) as raised:
+                    CALIBRATION.fit_eye_calibration(measured)
+                self.assertEqual(raised.exception.phase, "squint")
+
+    def test_failed_squint_exposes_only_winks_that_reject_all_other_prompted_gestures(self) -> None:
+        for ambiguous_phase in (None, "squint", "blink", "neutral", "left_wink"):
+            with self.subTest(ambiguous_phase=ambiguous_phase):
+                measured = captures()
+                for row in measured["squint"]:
+                    row.update(LidTightenerL=0.05, LidTightenerR=0.05)
+                if ambiguous_phase:
+                    measured[ambiguous_phase][0] = values("right_wink")
+                with self.assertRaises(CALIBRATION.EyeCalibrationError) as raised:
+                    CALIBRATION.fit_eye_calibration(measured)
+                summary = raised.exception.summary
+                self.assertEqual(raised.exception.phase, "squint")
+                if ambiguous_phase:
+                    self.assertNotIn("validated_wink_overrides", summary)
+                else:
+                    self.assertEqual(
+                        set(summary["validated_wink_overrides"]),
+                        CALIBRATION.PROFILE_FIELDS - CALIBRATION.SQUINT_PROFILE_FIELDS,
+                    )
 
     def test_refresh_rechecks_neutral_and_squint_against_retained_winks(self) -> None:
         saved = CALIBRATION.fit_eye_calibration(captures())["overrides"]
@@ -341,7 +526,7 @@ class TestEyeCalibrationControls(unittest.TestCase):
     def test_fitter_rejects_overlapping_neutral_ranges_and_wrong_way_winks(self) -> None:
         for phase, field, weight in (
             ("right_wink", "EyesClosedR", 0.07),
-            ("squint", "LidTightenerR", 0.10),
+            ("squint", "LidTightenerR", 0.06),  # Only 0.01 above this eye's relaxed range.
             ("right_wink", "EyesClosedL", 0.55),
         ):
             with self.subTest(phase=phase, field=field):
@@ -357,9 +542,10 @@ class TestEyeCalibrationControls(unittest.TestCase):
             bad["blink"] = [values("neutral") for _ in range(80)]
             for index in range(spike_count):
                 bad["blink"][index] = values("blink", 0)
-            with self.subTest(spikes=spike_count), self.assertRaisesRegex(
-                CALIBRATION.EyeCalibrationError, "blinking"
-            ) as raised:
+            with (
+                self.subTest(spikes=spike_count),
+                self.assertRaisesRegex(CALIBRATION.EyeCalibrationError, "blinking") as raised,
+            ):
                 CALIBRATION.fit_eye_calibration(bad)
             self.assertEqual(raised.exception.issue, "blink_samples")
         bad = captures()
@@ -393,9 +579,7 @@ class TestEyeCalibrationControls(unittest.TestCase):
                         # Two 33 ms closure peaks separated by two seconds of open eyes.
                         peak = any(start <= t < start + 2 / 60 for start in (0.51, 2.51))
                         row = values("blink" if peak else "neutral")
-                    state = self.tick(
-                        dt=1 / 60, fresh=not (repeat_peak and peak and in_peak), changes={"weights": row}
-                    )
+                    state = self.tick(dt=1 / 60, fresh=not (repeat_peak and peak and in_peak), changes={"weights": row})
                     in_peak = peak
                     if not self.session.active:
                         break
@@ -512,7 +696,7 @@ class TestEyeCalibrationControls(unittest.TestCase):
         self.assertFalse(CALIBRATION.calibration_profile_mismatch(historical_failure, overrides))
         partial["completed_phases"] = ["neutral"]
         self.assertTrue(CALIBRATION.calibration_profile_mismatch(partial, overrides))
-        for fault in ("few", "nan", "boolean", "order", "missing", "one_eye", "threshold"):
+        for fault in ("few", "nan", "boolean", "order", "missing", "threshold"):
             evidence = copy.deepcopy(partial)
             current = dict(overrides)
             neutral = evidence["phases"]["neutral"]
@@ -526,8 +710,6 @@ class TestEyeCalibrationControls(unittest.TestCase):
                 neutral["channels"]["LidTightenerR"]["p95"] = 0.01
             elif fault == "missing":
                 neutral["channels"].pop("EyesClosedR")
-            elif fault == "one_eye":
-                neutral["channels"]["LidTightenerR"] = dict.fromkeys(("p05", "p20", "p50", "p95"), 0.02)
             else:
                 current["squint_threshold"] = True
             with self.subTest(fault=fault):
@@ -549,7 +731,9 @@ class TestEyeCalibrationControls(unittest.TestCase):
         for label, left, right, expected in (
             ("median exactly at start", (0.02, 0.03, 0.10, 0.12), (0.02, 0.05, 0.12, 0.14), True),
             ("relaxation sustains a hold", (0.07, 0.07, 0.07, 0.07), (0.08, 0.08, 0.08, 0.08), True),
-            ("one eye reaches release", (0.04, 0.04, 0.07, 0.12), (0.08, 0.08, 0.08, 0.14), False),
+            ("right blocks rearming", (0.04, 0.04, 0.07, 0.12), (0.08, 0.08, 0.08, 0.14), True),
+            ("left blocks rearming", (0.07, 0.07, 0.07, 0.12), (0.02, 0.02, 0.02, 0.02), True),
+            ("both reach release", (0.04, 0.04, 0.07, 0.12), (0.06, 0.06, 0.08, 0.14), False),
             ("high isolated neutral excursions", (0.01, 0.02, 0.03, 0.20), (0.02, 0.03, 0.04, 0.22), False),
         ):
             with self.subTest(label=label):

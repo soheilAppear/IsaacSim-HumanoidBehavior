@@ -238,13 +238,13 @@ async def _validate(example: object, module: object, report: dict, output: Path,
     original_arms = example._update_g1_arms_from_hand_tracking
     original_fingers = example._update_g1_fingers
 
-    def update_gaze(dt: float) -> None:
+    def update_gaze(dt: float, ray) -> None:
         fixture["elapsed_s"] += float(dt)
         counts["gaze_updates"] += 1
         previous_time = module.time
         module.time = selection_clock
         try:
-            original_gaze(dt)
+            original_gaze(dt, ray)
         finally:
             module.time = previous_time
         state = example._gaze_locomotion.command.state

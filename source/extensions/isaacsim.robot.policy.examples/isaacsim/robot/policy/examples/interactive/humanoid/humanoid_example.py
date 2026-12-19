@@ -585,8 +585,12 @@ class HumanoidExample(BaseSample):
         self._headset_gait_min_horiz_speed = 0.025  # m/s threshold: suppress gait below this
         self._headset_gait_horiz_gate = 0.0  # 0-1 multiplier applied to gait output
         self._headset_gait_step_event = False  # True for one sample when step fires
-        # Behavioral data collection for AI/RL training
-        self._behavioral_data_enabled = True
+        # Read this before scene load so practice runs can skip the recording
+        # camera's render product, PNG encoding and behavioral CSV collection.
+        record_behavior = os.environ.get("G1_RECORD_BEHAVIOR", "1").strip().lower()
+        if record_behavior not in ("0", "1", "false", "true", "no", "yes", "off", "on"):
+            raise ValueError("G1_RECORD_BEHAVIOR must be a boolean")
+        self._behavioral_data_enabled = record_behavior in ("1", "true", "yes", "on")
         self._behavioral_data_records = []
         self._behavioral_data_step_counter = 0
         # Logging intervals are derived from the physics rate, not hard-coded, so the
@@ -8289,7 +8293,7 @@ class HumanoidExample(BaseSample):
             self._base_command[:] = 0.0
         self._navigation_scene.hide()
 
-    def _update_hybrid_locomotion(self, dt: float) -> None:
+    def _update_hybrid_locomotion(self, dt: float, ray: tuple[Gf.Vec3d, Gf.Vec3d] | None) -> None:
         """Select gaze or sticks without mixing commands or reserving either hand.
 
         Left Y walks forward/backward, left X sidesteps and right X turns. Both
@@ -8342,7 +8346,7 @@ class HumanoidExample(BaseSample):
             # Do not let a previous forward command survive a stick turn, and
             # do not let an accepted gaze step continue after controller takeover.
             self._base_command[:] = 0.0
-        self._update_gaze_locomotion(dt)
+        self._update_gaze_locomotion(dt, ray)
         if self._articulation_health_fault is not None:
             self._controller_command[:] = 0.0
             self._base_command[:] = 0.0
@@ -8422,19 +8426,17 @@ class HumanoidExample(BaseSample):
             )
         return config
 
-    def _update_gaze_locomotion(self, dt: float) -> None:
+    def _update_gaze_locomotion(self, dt: float, ray: tuple[Gf.Vec3d, Gf.Vec3d] | None) -> None:
         """Select with fresh eyes and control the base independently of both hands.
 
         The panels use the last displayed camera transform, matching their USD
-        geometry. Query tracked eye descriptors directly rather than reusing the
-        visualization's 50 Hz snapshot or its optional head-forward fallback.
+        geometry. The caller supplies this tick's tracked eye ray, independently
+        of the visualization's 50 Hz snapshot and optional head-forward fallback.
         Motion uses live root pose and velocity; neither grip state nor a held
         box gates it. Normal balance/contact/arm guards remain downstream.
         """
         inhibited = self._gaze_controller_override_enabled and self._hybrid_locomotion.selection.source != "gaze"
         tracker = self._eye_gaze_tracker
-        ray = tracker.read_control_ray() if tracker is not None else None
-        self._gaze_eye_valid = ray is not None
         target = None
         if ray is not None:
             target = self._gaze_controls.hit_test(*ray)
@@ -8503,9 +8505,16 @@ class HumanoidExample(BaseSample):
             self._pause_faulted_articulation()
 
     def gaze_locomotion_status(self) -> dict:
-        """Report gaze selection and motion without changing input or simulation state."""
-        command = self._gaze_locomotion.command
-        config = self._gaze_locomotion.config
+        """Report the active body command and this tick's gaze ray availability.
+
+        Facial gestures use a separate tracking stream. While FACE owns motion,
+        its progress, history and heading accompany its velocity. The gaze HUD,
+        dwell setting and hybrid selector retain their own diagnostics.
+        """
+        face_enabled = self._facial_input is not None and self._facial_input.enabled
+        controller = self._facial_input.controller if face_enabled else self._gaze_locomotion
+        command = controller.command
+        config = controller.config
         status = {
             "enabled": self._gaze_walking_enabled,
             "preview": config.preview,
@@ -8519,12 +8528,12 @@ class HumanoidExample(BaseSample):
             "requested_velocity": command.velocity,
             "stop_immediately": command.stop_immediately,
             "detail": command.detail,
-            "last_stop": self._gaze_locomotion.stop_diagnostics,
-            "heading": self._gaze_locomotion.heading_status,
+            "last_stop": controller.stop_diagnostics,
+            "heading": controller.heading_status,
             "stop_feedback_enabled": self._walking_stop_feedback_enabled,
             "stop_feedback": self._walking_stop_regulator.status,
             "last_motion_fault": deepcopy(getattr(self, "_last_walking_fault_snapshot", None)),
-            "dwell_s": config.dwell_s,
+            "dwell_s": self._gaze_locomotion.config.dwell_s,
             "hud_distance_m": self._gaze_hud_distance_m,
             "forward_speed": config.forward_speed,
             "backward_speed": config.backward_speed,
@@ -8544,26 +8553,19 @@ class HumanoidExample(BaseSample):
                 "stop_immediately": selection.stop_immediately,
             }
             status["controller_requested_velocity"] = self._hybrid_controller_velocity
-            status["gaze_requested_velocity"] = command.velocity
-            if self._hybrid_display_status is not None:
-                status.update(self._hybrid_display_status)
-            status["requested_velocity"] = (
-                tuple(float(value) for value in self._controller_command)
-                if self._controller_command is not None
-                else (0.0, 0.0, 0.0)
-            )
+            status["gaze_requested_velocity"] = self._gaze_locomotion.command.velocity
+            if not face_enabled:
+                if self._hybrid_display_status is not None:
+                    status.update(self._hybrid_display_status)
+                status["requested_velocity"] = (
+                    tuple(float(value) for value in self._controller_command)
+                    if self._controller_command is not None
+                    else (0.0, 0.0, 0.0)
+                )
         else:
             status["hybrid"] = None
-        if self._facial_input is not None and self._facial_input.enabled:
-            face = self._facial_input.controller.command
-            status.update(
-                source="face",
-                state=face.state,
-                target=face.target,
-                detail=face.detail,
-                requested_velocity=face.velocity,
-                stop_immediately=face.stop_immediately,
-            )
+        if face_enabled:
+            status["source"] = "face"
         return status
 
     def set_facial_locomotion_enabled(self, enabled: bool) -> dict:
@@ -8609,12 +8611,17 @@ class HumanoidExample(BaseSample):
         if self._gaze_walking_enabled:
             self._update_headset_gait_command(dt)  # Record head motion without using it as intent.
             try:
-                if self._facial_input is not None and self._facial_input.update(dt):
+                # Use one fresh eye pose for every control tested during this tick.
+                # A missing pose also applies to all buttons until the next tick.
+                tracker = self._eye_gaze_tracker
+                ray = tracker.read_control_ray() if tracker is not None else None
+                self._gaze_eye_valid = ray is not None
+                if self._facial_input is not None and self._facial_input.update(dt, ray):
                     return
                 if self._gaze_controller_override_enabled:
-                    self._update_hybrid_locomotion(dt)
+                    self._update_hybrid_locomotion(dt, ray)
                 else:
-                    self._update_gaze_locomotion(dt)
+                    self._update_gaze_locomotion(dt, ray)
             except Exception as error:
                 self._articulation_health_fault = f"gaze walking input failed: {error}"
                 self._log_physics_step_error("gaze walking input", error)

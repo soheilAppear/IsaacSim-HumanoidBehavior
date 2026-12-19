@@ -66,6 +66,9 @@ SQUINT_RELEASE_FRACTION = 0.06
 SQUINT_ACTIVATION_MARGIN = 0.04
 SQUINT_RELEASE_MARGIN = 0.015
 SQUINT_MINIMUM_GAP = 0.06
+SQUINT_STRONG_LID_GAP = 0.12
+SQUINT_CORROBORATING_LID_GAP = 0.025
+RIGHT_WINK_ACTIVATION_FRACTION = 0.45
 
 
 def _finite(value: object) -> bool:
@@ -104,13 +107,14 @@ def _threshold_pair(
     name: str,
     *,
     phase: str = "",
+    activation_fraction: float = 0.60,
 ) -> tuple[float, float]:
     """Place release and activation inside a measured neutral-to-intent gap."""
     gap = intent_low - neutral_high
     if gap < 0.08:
         raise EyeCalibrationError("overlap", f"{name} overlaps the relaxed signal range", phase=phase)
     release = min(0.50, neutral_high + 0.25 * gap)
-    activation = max(0.05, neutral_high + 0.60 * gap)
+    activation = max(0.05, neutral_high + activation_fraction * gap)
     if release <= neutral_high + 0.01 or activation <= release:
         raise EyeCalibrationError("overlap", f"{name} has insufficient room for release and activation", phase=phase)
     return activation, release
@@ -143,6 +147,50 @@ def _squint_threshold_pair(neutral_high: float, intent_low: float, name: str) ->
             "squint_overlap", f"{name} has insufficient room for release and activation", phase="squint"
         )
     return activation, release
+
+
+def fit_squint_lid_thresholds(neutral_channels: dict, squint_channels: dict) -> dict:
+    """Fit two lid markers, allowing a smaller rise to corroborate a strong opposite lid.
+
+    A narrow gap must exceed the upper neutral spread for that eye. Its markers
+    stay inside that measured gap. The caller still checks that both markers
+    were reached together and that eye closure separates the squint from winks.
+    """
+    fields = ("LidTightenerL", "LidTightenerR")
+    gaps = {}
+    for field in fields:
+        rest = neutral_channels.get(field)
+        intent = squint_channels.get(field)
+        if not isinstance(rest, dict) or not isinstance(intent, dict):
+            raise EyeCalibrationError("profile", f"Missing squint measurements for {field}")
+        points = (rest.get("p50"), rest.get("p95"), intent.get("p20"))
+        if any(not _finite(v) or not 0 <= v <= 1 for v in points) or points[0] > points[1]:
+            raise EyeCalibrationError("profile", f"Invalid squint measurements for {field}")
+        gaps[field] = points[2] - points[1]
+
+    thresholds = {}
+    for field, other, prefix in ((fields[0], fields[1], ""), (fields[1], fields[0], "right_")):
+        high = neutral_channels[field]["p95"]
+        low = squint_channels[field]["p20"]
+        gap = gaps[field]
+        noise = high - neutral_channels[field]["p50"]
+        if (
+            gap < SQUINT_MINIMUM_GAP
+            and gaps[other] >= SQUINT_STRONG_LID_GAP
+            and gap + 1e-12 >= max(SQUINT_CORROBORATING_LID_GAP, noise)
+        ):
+            # The standard 0.04 absolute margin can exceed this eye's complete
+            # range. Put both markers above its relaxed upper tail.
+            activation = max(0.05, high + 0.60 * gap)
+            release = min(0.50, high + 0.30 * gap)
+            if not high < release < activation < low:
+                raise EyeCalibrationError("squint_overlap", "Insufficient corroborating lid range", phase="squint")
+        else:
+            side = "Right" if prefix else "Left"
+            activation, release = _squint_threshold_pair(high, low, f"{side} squint")
+        thresholds[f"{prefix}squint_threshold"] = activation
+        thresholds[f"{prefix}squint_release_threshold"] = release
+    return thresholds
 
 
 def _summarize_captures(captures: dict[str, list[dict[str, float]]]) -> dict:
@@ -178,6 +226,26 @@ def _validated_statistics(captures: dict, phases: tuple[str, ...]) -> dict:
         ):
             raise EyeCalibrationError("samples", f"Invalid eye data in {phase}", phase=phase)
     return _summarize_captures({phase: captures[phase] for phase in phases})
+
+
+def _trim_relaxed_edges(rows: list[dict], neutral_high: dict) -> list[dict]:
+    """Ignore a late start or early release when the middle still shows a sustained hold.
+
+    Only trim rows matching relaxation on all four channels. Keep interruptions
+    inside the hold, and leave short or absent gestures for the fitter to reject.
+    """
+
+    def relaxed(row: dict) -> bool:
+        return all(row[field] <= neutral_high[field] + 0.015 for field in EYE_FIELDS)
+
+    first, last = 0, len(rows)
+    while first < last and relaxed(rows[first]):
+        first += 1
+    while last > first and relaxed(rows[last - 1]):
+        last -= 1
+    if last - first < max(MIN_SAMPLES, math.ceil(0.60 * len(rows))):
+        return rows
+    return rows[first:last]
 
 
 def _prepare_fitting(captures: dict, stats: dict) -> tuple[dict, dict, float, dict]:
@@ -228,6 +296,10 @@ def _prepare_fitting(captures: dict, stats: dict) -> tuple[dict, dict, float, di
             error.summary = {"blink_reference": blink_floor, "blink_excluded_counts": dict(excluded_counts)}
             raise error
         filtered[phase] = retained
+    neutral_high = {field: _quantile([row[field] for row in filtered["neutral"]], 0.95) for field in EYE_FIELDS}
+    for phase in ("right_wink", "squint"):
+        if phase in filtered:
+            filtered[phase] = _trim_relaxed_edges(filtered[phase], neutral_high)
     return filtered, _summarize_captures(filtered), blink_floor, excluded_counts
 
 
@@ -244,6 +316,25 @@ def _wink_detected(row: dict, overrides: dict, side: str) -> bool:
         and row[opened] <= opposite
         and row[closed] - row[opened] >= overrides["wink_eye_difference"]
     )
+
+
+def _stable_hold(matches: list[bool]) -> bool:
+    """Require majority evidence and a consistent interval in a variable four-second hold."""
+    accepted = sum(matches)
+    if accepted >= 0.80 * len(matches):
+        return True
+    if accepted < math.ceil(0.65 * len(matches)):
+        return False
+    # Require at least 85% agreement over 40% of the captured rows. Scattered
+    # peaks cannot substitute for a hold even if they dominate the capture.
+    width = math.ceil(0.40 * len(matches))
+    needed = math.ceil(0.85 * width)
+    count = sum(matches[:width])
+    for i in range(width, len(matches)):
+        if count >= needed:
+            return True
+        count += int(matches[i]) - int(matches[i - width])
+    return count >= needed
 
 
 def _fit_winks(captures: dict, stats: dict) -> tuple[dict, float]:
@@ -263,7 +354,11 @@ def _fit_winks(captures: dict, stats: dict) -> tuple[dict, float]:
         neutral["EyesClosedL"], percentile("left_wink", "EyesClosedL", "p20"), "Left wink", phase="left_wink"
     )
     right_activation, right_release = _threshold_pair(
-        neutral["EyesClosedR"], percentile("right_wink", "EyesClosedR", "p20"), "Right wink", phase="right_wink"
+        neutral["EyesClosedR"],
+        percentile("right_wink", "EyesClosedR", "p20"),
+        "Right wink",
+        phase="right_wink",
+        activation_fraction=RIGHT_WINK_ACTIVATION_FRACTION,
     )
     opposite_left = max(neutral["EyesClosedR"], percentile("left_wink", "EyesClosedR", "p95")) + 0.02
     opposite_right = max(neutral["EyesClosedL"], percentile("right_wink", "EyesClosedL", "p95")) + 0.02
@@ -301,10 +396,57 @@ def _fit_winks(captures: dict, stats: dict) -> tuple[dict, float]:
         "eye_open_threshold": open_limit,
     }
     for phase, side in (("left_wink", "left"), ("right_wink", "right")):
-        accepted = sum(_wink_detected(row, overrides, side) for row in captures[phase]) / len(captures[phase])
-        if accepted < 0.80:
+        matches = [_wink_detected(row, overrides, side) for row in captures[phase]]
+        stable = _stable_hold(matches) if side == "right" else sum(matches) >= 0.80 * len(matches)
+        if not stable:
             raise EyeCalibrationError("wink_overlap", f"{phase} varies too much for a stable threshold", phase=phase)
     return overrides, wink_difference
+
+
+def _check_squint_hold(
+    rows: list[dict], times: list[float] | None, confirm_s: float, thresholds: dict
+) -> float:
+    """Check untrimmed pairs in order, including interruptions omitted from the amplitude fit."""
+    if not _finite(confirm_s) or not 0.30 <= confirm_s <= 1.0:
+        raise EyeCalibrationError("profile", "Unsupported squint confirmation duration", phase="squint")
+    if times is None:
+        # Untimed offline fixtures represent one evenly sampled four-second prompt.
+        duration = next(duration for phase, _, duration in PHASES if phase == "squint")
+        times = [index * duration / len(rows) for index in range(len(rows))]
+    if len(times) != len(rows) or not all(_finite(t) for t in times):
+        raise EyeCalibrationError("samples", "Missing or invalid squint timestamps", phase="squint")
+    start = previous = None
+    longest = 0.0
+    for row, now in zip(rows, times):
+        # Even one crossing can seed a higher-priority turn. Its confirmation
+        # then uses the lower wink release marker and disarms Forward.
+        if _wink_detected(row, thresholds, "left") or _wink_detected(row, thresholds, "right"):
+            raise EyeCalibrationError("squint_overlap", "Squint overlaps a wink", phase="squint")
+        if previous is not None and not 0 < now - previous <= MAX_SAMPLE_AGE_S:
+            start = None
+        previous = now
+        if not _squint_pair_matches(row, thresholds):
+            start = None
+            continue
+        if start is None:
+            start = now
+        longest = max(longest, now - start)
+    if longest + 1e-12 < confirm_s:
+        raise EyeCalibrationError(
+            "squint_overlap", f"Hold both lids above their markers together for {confirm_s:g} seconds", phase="squint"
+        )
+    return longest
+
+
+def _squint_pair_matches(row: dict, thresholds: dict) -> bool:
+    """Require both raised lids and a closure pair inside the fitted squint envelope."""
+    left, right = row["EyesClosedL"], row["EyesClosedR"]
+    return (
+        row["LidTightenerL"] >= thresholds["squint_threshold"]
+        and row["LidTightenerR"] >= thresholds["right_squint_threshold"]
+        and max(left, right) <= thresholds["squint_max_eye_closure"]
+        and abs(left - right) <= thresholds["squint_max_eye_difference"]
+    )
 
 
 def _fit_squint(captures: dict, stats: dict, wink_overrides: dict, blink_floor: float) -> dict:
@@ -325,12 +467,7 @@ def _fit_squint(captures: dict, stats: dict, wink_overrides: dict, blink_floor: 
                 "Relaxed eye closure exceeds the saved open-eye range; repeat full eye calibration",
                 phase="neutral",
             )
-    left_squint, left_squint_release = _squint_threshold_pair(
-        neutral["LidTightenerL"], percentile("squint", "LidTightenerL", "p20"), "Left squint"
-    )
-    right_squint, right_squint_release = _squint_threshold_pair(
-        neutral["LidTightenerR"], percentile("squint", "LidTightenerR", "p20"), "Right squint"
-    )
+    lids = fit_squint_lid_thresholds(stats["neutral"]["channels"], stats["squint"]["channels"])
 
     squint_closure = max(percentile("squint", field, "p95") for field in ("EyesClosedL", "EyesClosedR"))
     if blink_floor - squint_closure < 0.08:
@@ -347,38 +484,33 @@ def _fit_squint(captures: dict, stats: dict, wink_overrides: dict, blink_floor: 
     )
     if squint_difference > 0.50:
         raise EyeCalibrationError("squint_overlap", "The two eyes are too uneven during the squint", phase="squint")
-    accepted = sum(
-        row["LidTightenerL"] >= left_squint
-        and row["LidTightenerR"] >= right_squint
-        and max(row["EyesClosedL"], row["EyesClosedR"]) <= closure_limit
-        and abs(row["EyesClosedL"] - row["EyesClosedR"]) <= squint_difference
-        and not _wink_detected(row, wink_overrides, "left")
-        and not _wink_detected(row, wink_overrides, "right")
-        for row in captures["squint"]
-    ) / len(captures["squint"])
-    if accepted < 0.80:
-        raise EyeCalibrationError("squint_overlap", "Squint overlaps a wink or varies too much", phase="squint")
-
     overrides = {
-        "squint_threshold": left_squint,
-        "squint_release_threshold": left_squint_release,
-        "right_squint_threshold": right_squint,
-        "right_squint_release_threshold": right_squint_release,
+        **lids,
         "squint_max_eye_closure": closure_limit,
         "squint_max_eye_difference": squint_difference,
     }
+    if not _stable_hold([_squint_pair_matches(row, overrides) for row in captures["squint"]]):
+        raise EyeCalibrationError("squint_overlap", "Squint varies too much", phase="squint")
     return overrides
 
 
-def fit_eye_calibration(captures: dict[str, list[dict[str, float]]]) -> dict:
+def fit_eye_calibration(
+    captures: dict[str, list[dict[str, float]]],
+    *,
+    squint_times: list[float] | None = None,
+    squint_confirm_s: float = 0.50,
+) -> dict:
     """Fit all eye controls from the five labeled captures.
 
-    Wink release and activation use 25 and 60 percent of the measured gap.
+    Wink release uses 25 percent of the measured gap. Activation uses 60
+    percent on the left and 45 percent on the right, with a cross-eye margin.
     Gentle squint uses 6 and 15 percent with explicit margins above relaxation.
     Blinks and higher-priority winks must remain distinct from the squint.
 
     Args:
         captures: Phase-labeled rows of the four eye channels.
+        squint_times: Receipt times in seconds. Omit only for uniformly sampled full-prompt fixtures.
+        squint_confirm_s: Confirmation interval used by the facial controller.
 
     Returns:
         Complete controller overrides and aggregate phase statistics.
@@ -392,9 +524,27 @@ def fit_eye_calibration(captures: dict[str, list[dict[str, float]]]) -> dict:
         fitting_rows, fit_stats, blink_floor, excluded = _prepare_fitting(captures, stats)
         summary.update(fit_phases=fit_stats, blink_reference=blink_floor, blink_excluded_counts=excluded)
         wink_overrides, wink_difference = _fit_winks(fitting_rows, fit_stats)
-        squint_overrides = _fit_squint(fitting_rows, fit_stats, wink_overrides, blink_floor)
     except EyeCalibrationError as error:
         error.summary = {**summary, **(error.summary or {})}
+        raise
+    try:
+        squint_overrides = _fit_squint(fitting_rows, fit_stats, wink_overrides, blink_floor)
+        summary["squint_hold_s"] = _check_squint_hold(
+            captures["squint"], squint_times, squint_confirm_s, {**wink_overrides, **squint_overrides}
+        )
+    except EyeCalibrationError as error:
+        # With no complete fit to cross-check, offer the wink pair only if no
+        # sample from another prompted gesture matched either turn. Include
+        # blink transitions and trimmed rows in the negative examples.
+        error.summary = dict(summary)
+        if not any(
+            _wink_detected(row, wink_overrides, side)
+            for side in ("left", "right")
+            for phase in CAPTURE_PHASES
+            if phase != f"{side}_wink"
+            for row in captures[phase]
+        ):
+            error.summary["validated_wink_overrides"] = wink_overrides
         raise
     return {
         "overrides": {**wink_overrides, **squint_overrides},
@@ -441,12 +591,20 @@ def _validated_retained_overrides(overrides: dict) -> dict:
     return dict(overrides)
 
 
-def fit_squint_calibration(captures: dict[str, list[dict[str, float]]], retained_overrides: dict) -> dict:
+def fit_squint_calibration(
+    captures: dict[str, list[dict[str, float]]],
+    retained_overrides: dict,
+    *,
+    squint_times: list[float] | None = None,
+    squint_confirm_s: float = 0.50,
+) -> dict:
     """Refresh gentle squint from three phases while retaining a valid wink profile.
 
     Args:
         captures: Neutral, blink, and squint rows of the four eye channels.
         retained_overrides: Complete existing controller-validated eye profile.
+        squint_times: Receipt times in seconds. Omit only for uniformly sampled full-prompt fixtures.
+        squint_confirm_s: Confirmation interval used by the facial controller.
 
     Returns:
         Complete overrides with six refreshed squint fields and aggregate statistics.
@@ -461,10 +619,11 @@ def fit_squint_calibration(captures: dict[str, list[dict[str, float]]], retained
         fitting_rows, fit_stats, blink_floor, excluded = _prepare_fitting(captures, stats)
         summary.update(fit_phases=fit_stats, blink_reference=blink_floor, blink_excluded_counts=excluded)
         squint_overrides = _fit_squint(fitting_rows, fit_stats, overrides, blink_floor)
+        overrides.update(squint_overrides)
+        summary["squint_hold_s"] = _check_squint_hold(captures["squint"], squint_times, squint_confirm_s, overrides)
     except EyeCalibrationError as error:
         error.summary = {**summary, **(error.summary or {})}
         raise
-    overrides.update(squint_overrides)
     return {
         "overrides": overrides,
         "summary": {
@@ -477,6 +636,62 @@ def fit_squint_calibration(captures: dict[str, list[dict[str, float]]], retained
             "squint_fit_margins": {"activation": SQUINT_ACTIVATION_MARGIN, "release": SQUINT_RELEASE_MARGIN},
         },
     }
+
+
+def ease_right_wink_calibration(result: dict) -> dict:
+    """Ease a legacy fitted right-eye threshold using only its saved full-session aggregates.
+
+    A squint-only profile or a hand-tuned right wink keeps its settings. The
+    stored release, opposite-eye limit and required asymmetry stay in force.
+    """
+    if not isinstance(result, dict):
+        raise EyeCalibrationError("profile", "The saved calibration must be a mapping")
+    overrides = _validated_retained_overrides(result.get("overrides"))
+    updated = deepcopy(result)
+    summary = result.get("summary")
+    if not isinstance(summary, dict) or summary.get("mode") != "full":
+        return updated
+    phases = summary.get("fit_phases", summary.get("phases"))
+    if not isinstance(phases, dict) or not all(p in phases for p in CAPTURE_PHASES):
+        return updated
+
+    def channel(phase: str, field: str) -> dict:
+        stats = phases[phase]
+        if not isinstance(stats, dict) or type(stats.get("count")) is not int or stats["count"] < MIN_SAMPLES:
+            raise EyeCalibrationError("profile", f"Insufficient saved samples for {phase}")
+        channels = stats.get("channels")
+        quantiles = channels.get(field) if isinstance(channels, dict) else None
+        if not isinstance(quantiles, dict):
+            raise EyeCalibrationError("profile", f"Missing saved {phase} {field}")
+        values = [quantiles.get(key) for key in ("p05", "p20", "p50", "p95")]
+        if any(not _finite(v) or not 0 <= v <= 1 for v in values) or values != sorted(values):
+            raise EyeCalibrationError("profile", f"Invalid saved {phase} {field}")
+        return quantiles
+
+    neutral = channel("neutral", "EyesClosedR")["p95"]
+    held = channel("right_wink", "EyesClosedR")["p20"]
+    left_wink_right_eye = channel("left_wink", "EyesClosedR")["p95"]
+    opposite_limit = max(neutral, left_wink_right_eye) + 0.02
+    legacy, release = _threshold_pair(neutral, held, "Right wink", phase="right_wink")
+    if not all(
+        math.isclose(overrides[key], expected, rel_tol=0, abs_tol=1e-8)
+        for key, expected in (
+            ("right_wink_threshold", max(legacy, opposite_limit + 0.025)),
+            ("right_wink_release_threshold", release),
+            ("left_wink_opposite_threshold", opposite_limit),
+        )
+    ):
+        return updated
+    activation, _ = _threshold_pair(
+        neutral, held, "Right wink", phase="right_wink", activation_fraction=RIGHT_WINK_ACTIVATION_FRACTION
+    )
+    # Aggregates omit the pairing between the two eyes. Stay above the upper
+    # tail of right-eye closure in squints, even if their asymmetry is unknown.
+    squint_high = channel("squint", "EyesClosedR")["p95"]
+    eased = max(activation, opposite_limit + 0.025, squint_high + 0.02)
+    if eased < overrides["right_wink_threshold"]:
+        updated["overrides"]["right_wink_threshold"] = eased
+    return updated
 
 
 def ease_squint_calibration(result: dict) -> dict:
@@ -577,7 +792,7 @@ def calibration_profile_mismatch(status_or_summary: dict, overrides: dict) -> bo
         overrides: Current controller-validated eye profile.
 
     Returns:
-        Whether typical relaxation can start a squint or consistently sustain a held one.
+        Whether relaxation could start Forward or prevent a fresh neutral arm.
     """
     if not isinstance(status_or_summary, dict) or not isinstance(overrides, dict):
         return False
@@ -623,7 +838,7 @@ def calibration_profile_mismatch(status_or_summary: dict, overrides: dict) -> bo
         if any(not _finite(value) or not 0 <= value <= 1 for value in quantiles) or quantiles != sorted(quantiles):
             return False
     neutral_can_start = True
-    neutral_stays_held = True
+    neutral_blocks_arming = False
     for field, activation_key, release_key in (
         ("LidTightenerL", "squint_threshold", "squint_release_threshold"),
         ("LidTightenerR", "right_squint_threshold", "right_squint_release_threshold"),
@@ -637,11 +852,10 @@ def calibration_profile_mismatch(status_or_summary: dict, overrides: dict) -> bo
         # Use the median here so a brief spike in a labelled neutral capture
         # cannot, by itself, invalidate the profile. Equality can start Forward.
         neutral_can_start = neutral_can_start and channel["p50"] >= activation
-        # A held squint releases when either eye reaches its release marker.
-        # If even the lower tail of both relaxed channels is above release,
-        # the wearer's ordinary resting pose can keep Forward running.
-        neutral_stays_held = neutral_stays_held and channel["p05"] > release
-    return neutral_can_start or neutral_stays_held
+        # Either lid can end a hold, but both must release to arm FACE.
+        # One persistently elevated channel can therefore block even winks.
+        neutral_blocks_arming = neutral_blocks_arming or channel["p05"] > release
+    return neutral_can_start or neutral_blocks_arming
 
 
 class EyeCalibration:
@@ -653,9 +867,13 @@ class EyeCalibration:
     instruction and countdown while keeping body movement inhibited.
     The monotonic clock defines preparation and capture windows. Spoken cues run
     asynchronously, so audio completion does not advance or delay these windows.
+
+    Args:
+        squint_confirm_s: Required continuous hold in seconds, from the active controller.
     """
 
-    def __init__(self) -> None:
+    def __init__(self, *, squint_confirm_s: float = 0.50) -> None:
+        self._squint_confirm_s = squint_confirm_s
         self.state = "idle"
         self.mode = "full"
         self.issue = ""
@@ -691,7 +909,7 @@ class EyeCalibration:
         retained = _validated_retained_overrides(retained_overrides) if retained_overrides is not None else None
         last_failure = self.last_failure
         last_cancellation = self.last_cancellation
-        self.__init__()
+        self.__init__(squint_confirm_s=self._squint_confirm_s)
         self.last_failure = last_failure
         self.last_cancellation = last_cancellation
         if retained is not None:
@@ -823,10 +1041,14 @@ class EyeCalibration:
             self._phase_index += 1
             if self._phase_index == len(self._phases):
                 try:
+                    timing = {
+                        "squint_times": self._capture_times["squint"],
+                        "squint_confirm_s": self._squint_confirm_s,
+                    }
                     if self._retained_overrides is None:
-                        self.result = fit_eye_calibration(self._captures)
+                        self.result = fit_eye_calibration(self._captures, **timing)
                     else:
-                        self.result = fit_squint_calibration(self._captures, self._retained_overrides)
+                        self.result = fit_squint_calibration(self._captures, self._retained_overrides, **timing)
                     self.result["summary"]["duration_s"] = now_s - self._started_s
                     self.result["summary"]["completed_phases"] = list(self._completed_phases)
                     self.summary = self.result["summary"]
@@ -869,7 +1091,11 @@ class EyeCalibration:
             "phase": (
                 self.failure_phase
                 if self.state == "failed"
-                else phase if self.active else "done" if self.state == "complete" else "ready"
+                else phase
+                if self.active
+                else "done"
+                if self.state == "complete"
+                else "ready"
             ),
             "failure_phase": self.failure_phase,
             "preparing": preparing,

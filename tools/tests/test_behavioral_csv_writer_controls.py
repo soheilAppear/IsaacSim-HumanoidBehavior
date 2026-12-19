@@ -200,6 +200,17 @@ class TestBehavioralCsvWriterControls(unittest.TestCase):
         self.addCleanup(example._save_behavioral_data)
         return example
 
+    def test_practice_session_skips_recording_setup_and_frame_capture(self):
+        with patch.dict(HUMANOID.os.environ, {"G1_RECORD_BEHAVIOR": "0"}):
+            example = self.example()
+        self.assertIsNone(example._behavioral_session_dir)
+        self.assertEqual(list(self.root.iterdir()), [])
+        with patch.object(example, "_capture_eye_camera_frame") as capture:
+            for _ in range(example._behavioral_frame_log_every_n_steps):
+                example._collect_all_behavioral_data()
+            capture.assert_not_called()
+        self.assertEqual(example._behavioral_data_step_counter, 0)
+
     def test_session_close_drains_pending_and_backpressured_streams_before_restart(self):
         example = self.example()
         first = example._behavioral_session_dir
