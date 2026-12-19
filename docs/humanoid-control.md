@@ -2182,11 +2182,22 @@ Python 3.10 or newer. The Isaac Sim runner also discovers these tests.
 ```powershell
 python -B -m unittest discover -s tools/tests -p "test_gesture_lab*_controls.py"
 python -B tools/run_gesture_lab.py --seed 42 --repeats 10 --hz 60 --sweep
+python -B tools/run_gesture_lab.py --seed 42 --repeats 10 --hz 60 --recovery
 ```
 
 Use this to reproduce gesture ambiguity and inspect the cost of withholding
 turns. Keep the physical replay tests for heading, speed, clearance and braking.
 Neither the gaze ray nor measured robot motion enters the paired score.
+
+The [retry experiment](gesture-recovery.md) keeps one recognition state
+through the original gesture, relaxation, repeat and final release. It
+reports original direction errors separately from guarded recoveries.
+The [preview launcher](../tools/launch_gesture_practice.bat) opts into
+`G1_FACE_RETRY_PREVIEW=1` for one fixed-base session. The panel reads the
+published command. The current exercise retains the last 24 changes in
+`facial_locomotion_status()["practice_events"]`. The native validator
+accepts `--retry-preview` only with `--mode preview` and squint Forward.
+See [the headless replay procedure](gesture-recovery.md#repeat-the-validation).
 
 ### Full humanoid suite
 

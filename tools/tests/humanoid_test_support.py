@@ -181,6 +181,7 @@ _eye_calibration_spec = importlib.util.spec_from_file_location(
 EYE_CALIBRATION = importlib.util.module_from_spec(_eye_calibration_spec)
 sys.modules[_eye_calibration_spec.name] = EYE_CALIBRATION
 _eye_calibration_spec.loader.exec_module(EYE_CALIBRATION)
+EYE_RETRY = load_source("interactive/humanoid/eye_retry.py")  # Exercise production retry timing without XR.
 FACIAL_LOCOMOTION = load_source(
     "interactive/humanoid/facial_locomotion.py",
     Real=Real,
@@ -200,6 +201,7 @@ FACIAL_INTEGRATION = load_source(
     GazeLocomotion=GAZE_LOCOMOTION.GazeLocomotion,
     GazeLocomotionConfig=GAZE_LOCOMOTION.GazeLocomotionConfig,
     EyeCalibration=EYE_CALIBRATION.EyeCalibration,
+    EyeRetryCoach=EYE_RETRY.EyeRetryCoach,  # Use the actual advisory observer for preview tests.
     MIN_SAMPLES=EYE_CALIBRATION.MIN_SAMPLES,
     PROFILE_FIELDS=EYE_CALIBRATION.PROFILE_FIELDS,
     SQUINT_PROFILE_FIELDS=EYE_CALIBRATION.SQUINT_PROFILE_FIELDS,

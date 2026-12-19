@@ -58,30 +58,31 @@ def load_config(path: Path | None) -> tuple[FacialLocomotionConfig, str]:
     return config, "sufficient" if hold + 1e-12 >= config.squint_confirm_s else "short"  # Export only the comparison.
 
 
-def compare_trial(case: str, prompt: str, frames: list[dict], config: FacialLocomotionConfig = STARTER) -> dict:
-    """Compare baseline and guarded actions from identical eye observations on the same clock."""
-    if not config.preview or config.control_mode != "hold" or config.forward_gesture != "squint":
-        raise ValueError("The gesture lab requires squint hold preview.")
-    controller = FacialLocomotion(config)  # No previous trial may arm or prime this one.
-    guard = WinkGuard(config.neutral_s)  # A fresh guard cannot inherit an earlier veto.
-    baseline, guarded = [], []  # Store only states and timing needed to score this trial.
-    blockers = Counter()  # Count each fresh in-cue blocker once, independent of the instructed gesture.
-    previous = None  # Use a positive nominal timestep on the first tick.
-    sequence = None  # The first distinct eye packet can begin neutral arming.
-    received = 0.0  # Track packet time independently of the polling clock.
-    for frame in frames:  # Never use cue labels to influence recognition.
+class PreviewStream:
+    """Advance one real preview on an unbroken sequence, including any second effort."""
+
+    def __init__(self, config: FacialLocomotionConfig) -> None:
+        if not config.preview or config.control_mode != "hold" or config.forward_gesture != "squint":
+            raise ValueError("The gesture lab requires squint hold preview.")
+        self.controller = FacialLocomotion(config)  # No previous trial may arm or prime this one.
+        self.previous = None  # Use a positive nominal timestep on the first tick.
+        self.sequence = None  # The first distinct eye packet can begin neutral arming.
+        self.received = 0.0  # Track packet time independently of the polling clock.
+
+    def step(self, frame: dict) -> tuple:
+        """Return the validated preview command, diagnostics, clock and sampling flags."""
         now = 10.0 + frame["t"]  # Keep pre-cue timestamps positive for the runtime.
-        dt = now - previous if previous is not None else 1 / 60  # Respect jitter and acquisition stalls.
+        dt = now - self.previous if self.previous is not None else 1 / 60  # Respect jitter and acquisition stalls.
         if dt <= 0:  # Reject time reversal or a second tick with no elapsed time.
             raise ValueError("Gesture samples need strictly increasing timestamps.")
-        previous = now  # Compute the next delta from this poll.
+        self.previous = now  # Compute the next delta from this poll.
         number = frame["sequence"]  # Use the receiver's eye clock, independent of mouth updates.
-        restarted = sequence is not None and number < sequence  # A counter regression interrupts coverage.
-        changed = number != sequence  # Repeated polls may have identical readings and sequence numbers.
+        restarted = self.sequence is not None and number < self.sequence  # A counter regression interrupts coverage.
+        changed = number != self.sequence  # Repeated polls may have identical readings and sequence numbers.
         if changed:  # Synthetic traces need the original receive time for duplicate samples.
-            received = now
-        sequence = number  # Remember the counter even on an invalid poll.
-        age = frame.get("age_s", now - received)  # OSC reports the age of the oldest required channel.
+            self.received = now
+        self.sequence = number  # Remember the counter even on an invalid poll.
+        age = frame.get("age_s", now - self.received)  # OSC reports the age of the oldest required channel.
         sample = FaceTrackingSample(
             weights=frame["weights"],  # The runtime checks all four values and their bounds.
             valid=frame["valid"],  # Preserve loss of confidence and missing-channel failures.
@@ -94,7 +95,7 @@ def compare_trial(case: str, prompt: str, frames: list[dict], config: FacialLoco
             eye_only=True,  # Keep the runtime on its validated upper-face path.
             eye_sequence=number,  # Replaying a duplicate cannot extend confirmation.
         )
-        command = controller.update(
+        command = self.controller.update(
             sample=sample,  # Exactly one preview update per frame for both views.
             now_s=now,  # Confirmation advances in elapsed seconds.
             dt=dt,  # Match the recorded interval.
@@ -104,9 +105,20 @@ def compare_trial(case: str, prompt: str, frames: list[dict], config: FacialLoco
         )
         if command.velocity != (0.0, 0.0, 0.0) or command.state == "fault":  # Fail closed on a preview regression.
             raise RuntimeError("Unexpected motion or controller fault during gesture preview.")
-        diagnostic = controller.recognition_diagnostics(sample, now_s=now)  # Read the actual calibrated bars.
+        diagnostic = self.controller.recognition_diagnostics(sample, now_s=now)  # Read the actual calibrated bars.
         valid = diagnostic["valid"] and not restarted  # A reset cannot masquerade as new evidence.
         fresh = valid and changed  # Keep tracking validity independent of the experimental veto.
+        return command, diagnostic, now, valid, fresh  # Leave scoring and cue labels outside the recognizer.
+
+
+def compare_trial(case: str, prompt: str, frames: list[dict], config: FacialLocomotionConfig = STARTER) -> dict:
+    """Compare baseline and guarded actions from identical eye observations on the same clock."""
+    stream = PreviewStream(config)  # Both experiments use the same sample validation and clocks.
+    guard = WinkGuard(config.neutral_s)  # A fresh guard cannot inherit an earlier veto.
+    baseline, guarded = [], []  # Store only states and timing needed to score this trial.
+    blockers = Counter()  # Count each fresh in-cue blocker once, independent of the instructed gesture.
+    for frame in frames:  # Never use cue labels to influence recognition.
+        command, diagnostic, now, valid, fresh = stream.step(frame)  # Advance the controller once.
         suppressed = guard.observe(command, diagnostic, now, fresh)  # No cue or phase is visible to the guard.
         if frame["phase"] == "prompt" and fresh and diagnostic["blocker"] != "none":
             blockers[diagnostic["blocker"]] += 1  # Reuse the exact reason shown by FACE, including release_lids.

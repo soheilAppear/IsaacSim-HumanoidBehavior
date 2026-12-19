@@ -141,7 +141,7 @@ async def _validate(example: object, report: dict, output: Path, run_id: str) ->
         values = dict.fromkeys(EXPRESSION_NAMES, 0.0)
         if squint_forward:
             values.update(dict.fromkeys(SQUINT_EXPRESSION_NAMES, 0.0))
-        expression = fixture["expression"]
+        expression = fixture.pop("one_tick", fixture["expression"])  # Permit a one-sample closure peak at any FPS.
         if isinstance(expression, str):
             values.update(expressions[expression])
         elif expression is not None:
@@ -256,6 +256,76 @@ async def _validate(example: object, report: dict, output: Path, run_id: str) ->
         await neutral()
         report["start"] = snapshot()
         report["captures"].append(await _capture_camera(example, output / f"{run_id}-ready.png"))
+        if report["retry_preview"]:  # Explicit anchored test only, never part of a physical replay.
+            report["phase"] = "retry_preview"  # Identify failures before the six direction checks.
+            report["retry_checks"] = []  # Preserve partial evidence if a later assertion fails.
+
+            def check_coach(state: str, label: str) -> None:
+                """Read the actual USD text selection alongside the observer's status."""
+                status = example.facial_locomotion_status()["retry_coach"]  # Reading status must not advance time.
+                shown = example._gaze_controls._eye_label_attributes["Blocker"].Get()  # Live panel metadata.
+                report["retry_checks"].append(  # Retain both observed values for later verification.
+                    {
+                        "time_s": fixture["elapsed_s"],  # Use simulation time for each observed transition.
+                        "coach": status,  # Only a categorical observer snapshot.
+                        "label": shown,  # Verify the selected text on the actual panel.
+                        "target": face.controller.command.target,  # Preserve the independent controller decision.
+                    }
+                )
+                # Check observer state.
+                _require(status and status["state"] == state, f"Unexpected coaching phase {status}")
+                # Verify the selected USD label.
+                _require(shown == label, f"Expected {label} on the eye panel, saw {shown}")
+
+            async def disputed_turn() -> None:
+                """Reproduce one high closure reading followed by release-band evidence."""
+                # Use a release-band right closure while both lid readings remain above activation.
+                held = {"EyesClosedL": 0.13, "EyesClosedR": 0.24, "LidTightenerL": 0.43, "LidTightenerR": 0.41}
+                fixture.update(expression=held, one_tick={**held, "EyesClosedR": 0.31})  # Exactly one strong sample.
+                await wait_sim(0.45)  # Allow confirmation and the rate-limited HUD refresh.
+                check_coach("relax", "RELAX BOTH EYES")  # The disputed gesture requires a fresh release.
+                # The guarded score may differ from the preview, which must keep its original action.
+                _require(face.controller.command.target == "turn_right", "Advisory hint changed the original turn")
+
+            await disputed_turn()  # Begin the successful recovery scenario.
+            await neutral(0.40)  # Let both the recognizer and the observer rearm.
+            check_coach("retry", "REPEAT YOUR GESTURE")  # Verify that fresh release opened one opportunity.
+            fixture["expression"] = "forward"  # The fresh second gesture independently qualifies as Forward.
+            await wait_sim(0.55)  # Complete the 0.35 s confirmation and one HUD refresh.
+            check_coach("accepted", "NEW GESTURE DETECTED")  # Recognition is independent of the cued intent.
+            # Check the raw direction.
+            _require(face.controller.command.target == "forward", "A valid retry was not recognized")
+            await neutral(0.40)  # Release the second command before checking an independent interruption.
+            await disputed_turn()  # Repeat the first conflict to test tracking loss instead.
+            fixture["valid"] = False  # Tracking loss must cancel the pending invitation.
+            await wait_sim(0.20)  # Let the controller process the interrupted input.
+            # Clear stale advice.
+            _require(face.status()["retry_coach"] is None, "Tracking loss retained retry evidence")
+            # Check the panel as well as the internal status for stale text.
+            _require(not example._gaze_controls._eye_label_selection["Blocker"].startswith("retry_"), "Stale HUD")
+            await neutral(0.40)  # Resume normal preview with no carry-over.
+            check_coach("idle", "SIGNAL READY")  # A fresh neutral restores the ordinary display.
+            # Keep the right eye above activation long enough to pass both views.
+            both = {"EyesClosedL": 0.13, "EyesClosedR": 0.32, "LidTightenerL": 0.43, "LidTightenerR": 0.41}
+            fixture["expression"] = both  # Sustained closure qualifies as a real turn in both views.
+            await wait_sim(0.40)  # Wait beyond the right confirmation threshold.
+            fixture["expression"] = {**both, "EyesClosedR": 0.24}  # Continue the turn with weaker support.
+            await wait_sim(0.40)  # Allow a persistent warning and one display refresh.
+            check_coach("idle", "CHECK TURN DIRECTION")  # No retry is credited after a turn has passed.
+            # Retain the active turn.
+            _require(face.controller.command.target == "turn_right", "Turn warning changed the command")
+            await neutral(0.40)  # Release before the ordinary directional checks.
+            check_coach("idle", "SIGNAL READY")  # A relaxed face clears the warning.
+            events = face.status()["practice_events"]  # Categorical history of the same scripted session.
+            report["practice_events"] = events  # Keep bounded evidence in the local synthetic validator report.
+            _require(0 < len(events) <= 24, "Expected a bounded preview history")  # Enforce the history bound.
+            # The warning must be recorded on the same tick as a real turn.
+            _require(any(e["hint"] == "retry_check_turn" and e["target"] == "turn_right" for e in events),
+                     "No evidence of the warning during a held turn")
+            # A lost signal clears the invitation immediately.
+            _require(any(not e["sample_valid"] and e["hint"] is None for e in events),
+                     "History missed the face tracking interruption")
+            report["retry_preview_passed"] = True  # Position and yaw are checked again after all six actions.
         report["phase"] = "blink_rejection"
         count = face.controller.command.activation_count
         fixture["expression"] = "turn_left"
@@ -612,6 +682,8 @@ def main() -> int:
     """Launch one isolated native check, preserve evidence, and close its process."""
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--mode", choices=("preview", "move"), default="preview")
+    # Make the additional advisory replay an explicit opt-in.
+    parser.add_argument("--retry-preview", action="store_true", help="Verify the anchored squint retry HUD.")
     parser.add_argument("--forward-gesture", choices=("squint", "jaw"), default="squint")
     parser.add_argument("--output-dir", type=Path, required=True)
     parser.add_argument("--hold-s", type=float, default=1.5)
@@ -626,6 +698,9 @@ def main() -> int:
     parser.add_argument("--load-timeout", type=float, default=240.0)
     parser.add_argument("--test-timeout", type=float, default=480.0)
     args, kit_args = parser.parse_known_args()
+    # Reject incompatible modes before starting Kit.
+    if args.retry_preview and (args.mode != "preview" or args.forward_gesture != "squint"):
+        parser.error("--retry-preview requires --mode preview and --forward-gesture squint.")  # Keep errors actionable.
     if not math.isfinite(args.speed_scale) or not 1.0 <= args.speed_scale <= 3.0:
         parser.error("--speed-scale must be finite and in [1,3]")
     for name, upper in (
@@ -652,6 +727,7 @@ def main() -> int:
         "phase": "starting_application",
         "mode": args.mode,
         "control_mode": "hold",
+        "retry_preview": args.retry_preview,  # Keep advisory and physical validation evidence separate.
         "forward_gesture": args.forward_gesture,
         "speed_scale": args.speed_scale,
         "requested_speeds": {
@@ -689,6 +765,7 @@ def main() -> int:
             "G1_GAZE_DWELL_S": "0",
             "G1_FACE_ENABLED": "1",
             "G1_FACE_PREVIEW": preview,
+            "G1_FACE_RETRY_PREVIEW": "1" if args.retry_preview else "0",  # Ignore ambient host preferences.
             "G1_FACE_MODE": "hold",
             "G1_FACE_FORWARD_GESTURE": args.forward_gesture,
             "G1_FACE_CALIBRATION_FILE": "",

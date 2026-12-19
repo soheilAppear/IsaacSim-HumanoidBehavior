@@ -20,7 +20,7 @@ class TestFacialLauncherControls(unittest.TestCase):
     """Verify motion opt-in across wrappers and preservation of existing controls."""
 
     def _run_launcher(
-        self, *args: str, overrides: dict[str, str] | None = None, exit_code: int = 0
+        self, *args: str, overrides: dict[str, str] | None = None, exit_code: int = 0, practice: bool = False
     ) -> tuple[subprocess.CompletedProcess[str], dict[str, str], str]:
         """Run the actual wrapper chain against a base-launcher reporting stub."""
         env = {key: value for key, value in os.environ.items() if not key.upper().startswith("G1_")}
@@ -28,12 +28,12 @@ class TestFacialLauncherControls(unittest.TestCase):
         env["FACE_STUB_EXIT_CODE"] = str(exit_code)
         with tempfile.TemporaryDirectory(prefix="facial launcher ") as directory:
             root = Path(directory)
-            for name in ("launch_facial_walking.bat", "launch_gaze_walking.bat"):
+            for name in ("launch_gesture_practice.bat", "launch_facial_walking.bat", "launch_gaze_walking.bat"):
                 shutil.copyfile(TOOLS / name, root / name)
             (root / "launch_isaac_vr.bat").write_text(
                 "@echo off\nset G1_\necho FACE_STUB_ARGS=%*\nexit /b %FACE_STUB_EXIT_CODE%\n", encoding="ascii"
             )
-            launcher = root / "launch_facial_walking.bat"
+            launcher = root / ("launch_gesture_practice.bat" if practice else "launch_facial_walking.bat")
             # Only fixed test fixtures enter this command. /s encloses the full
             # invocation, with inner quotes protecting the launcher path.
             tail = " " + subprocess.list2cmdline(args) if args else ""
@@ -48,6 +48,26 @@ class TestFacialLauncherControls(unittest.TestCase):
             elif name == "FACE_STUB_ARGS":
                 forwarded = value
         return result, values, forwarded
+
+    def test_eye_practice_pins_both_previews_and_rejects_motion(self) -> None:
+        """Run all practice wrappers with an inherited movement configuration and a stubbed Kit entry point."""
+        inherited = {
+            "G1_GAZE_PREVIEW": "0",  # A stale gaze session requested motion.
+            "G1_FACE_PREVIEW": "0",  # A stale face session also requested motion.
+            "G1_FACE_FORWARD_GESTURE": "jaw",  # The exercise must still use both lids.
+            "G1_FACE_MODE": "step",  # A step gesture is ineligible for retry advice.
+            "G1_GAZE_MODE": "step",  # Use a consistent gaze response.
+        }
+        result, values, forwarded = self._run_launcher(practice=True, overrides=inherited, exit_code=19)
+        self.assertEqual(result.returncode, 19, result.stderr)  # Do not swallow the underlying status.
+        self.assertEqual(forwarded, "--no-recording")  # The standard VR launcher consumes this argument.
+        for prefix in ("G1_GAZE", "G1_FACE"):  # A mixed-mode launch would lose the fixed-base guarantee.
+            self.assertEqual(values[f"{prefix}_PREVIEW"], "1")  # Use an anchored preview in both profiles.
+            self.assertEqual(values[f"{prefix}_MODE"], "hold")  # Never inherit step mode.
+        self.assertEqual(values["G1_FACE_FORWARD_GESTURE"], "squint")  # Preserve the purpose of the exercise.
+        self.assertEqual(values["G1_FACE_RETRY_PREVIEW"], "1")  # Enable the optional observer for this session.
+        result, values, _ = self._run_launcher("--move", practice=True)  # No options are forwarded.
+        self.assertEqual((result.returncode, values), (2, {}))  # Reject before calling the VR entry point.
 
     def test_default_preview_overrides_inherited_motion(self) -> None:
         result, values, forwarded = self._run_launcher(

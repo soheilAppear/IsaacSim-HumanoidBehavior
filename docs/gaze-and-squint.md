@@ -25,6 +25,13 @@ samples through the FACE preview, measures what a turn veto would change and
 reports how long Forward actually stays active. Run `python tools/run_gesture_lab.py --sweep`
 to explore the effect of closure duration and polling frequency offline.
 
+For a live diagnosis, start `.\tools\launch_gesture_practice.bat`. The
+[practice event history](gesture-recovery.md#inspect-a-missed-gesture) keeps
+the original gate and the advisory text separate. It distinguishes a missing
+gaze ray, an invalid expression sample, a lost XR session and a stick takeover.
+The [retry study](gesture-recovery.md) checks a second effort after neutral
+without guessing the direction of the original gesture.
+
 ## What changed in this review
 
 The examples below use synthetic samples. They identify ways the software could produce
@@ -291,10 +298,11 @@ $checks = @(
    for ten shuffled blocks with one of each cue. Repeat after reseating
    the headset with the same profile. Compare wrong turns, misses, gate
    counts, hold continuity and response times before refitting.
-3. Return to anchored preview to check the gaze ray, FACE ownership, mouth
-   input and stick override together. The standalone tool isolates the upper
-   face. A future in-simulator log could correlate those inputs with motion.
-   The five existing recording CSVs cannot attribute a velocity to one gesture.
+3. Return to anchored practice to check the gaze ray, FACE ownership, mouth
+   input and stick override together. Inspect the in-memory transitions after
+   a missed cue. The standalone tool isolates the upper face. Neither the
+   preview history nor the five existing recording CSVs can establish which
+   expression caused a measured walking velocity.
 4. Resolve unintended movement in preview first. Then test unloaded walking,
    followed by a real hand-tracked carton transfer. Match requested speeds
    across gaze and FACE before comparing task time, drops and placement error.
@@ -314,16 +322,16 @@ $checks = @(
 [gaze]: ../source/extensions/isaacsim.robot.policy.examples/isaacsim/robot/policy/examples/interactive/humanoid/gaze_locomotion.py#L600-L752
 [hybrid]: ../source/extensions/isaacsim.robot.policy.examples/isaacsim/robot/policy/examples/interactive/humanoid/hybrid_locomotion.py#L62-L139
 [receiver]: ../source/extensions/isaacsim.robot.policy.examples/isaacsim/robot/policy/examples/interactive/humanoid/face_tracking_input.py
-[integration]: ../source/extensions/isaacsim.robot.policy.examples/isaacsim/robot/policy/examples/interactive/humanoid/facial_locomotion_integration.py#L642-L806
-[switch]: ../source/extensions/isaacsim.robot.policy.examples/isaacsim/robot/policy/examples/interactive/humanoid/facial_locomotion_integration.py#L568-L595
+[integration]: https://github.com/soheilAppear/IsaacSim-HumanoidBehavior/blob/3c39c5373f1b7bbcbeb05c23174db4e728430df5/source/extensions/isaacsim.robot.policy.examples/isaacsim/robot/policy/examples/interactive/humanoid/facial_locomotion_integration.py#L642-L806
+[switch]: https://github.com/soheilAppear/IsaacSim-HumanoidBehavior/blob/3c39c5373f1b7bbcbeb05c23174db4e728430df5/source/extensions/isaacsim.robot.policy.examples/isaacsim/robot/policy/examples/interactive/humanoid/facial_locomotion_integration.py#L568-L595
 [face]: ../source/extensions/isaacsim.robot.policy.examples/isaacsim/robot/policy/examples/interactive/humanoid/facial_locomotion.py
 [squint]: ../source/extensions/isaacsim.robot.policy.examples/isaacsim/robot/policy/examples/interactive/humanoid/facial_locomotion.py#L581-L608
 [hold]: ../source/extensions/isaacsim.robot.policy.examples/isaacsim/robot/policy/examples/interactive/humanoid/facial_locomotion.py#L878-L1233
 [fit]: ../source/extensions/isaacsim.robot.policy.examples/isaacsim/robot/policy/examples/interactive/humanoid/eye_calibration.py
 [time-check]: ../source/extensions/isaacsim.robot.policy.examples/isaacsim/robot/policy/examples/interactive/humanoid/eye_calibration.py#L406-L449
-[profiles]: ../source/extensions/isaacsim.robot.policy.examples/isaacsim/robot/policy/examples/interactive/humanoid/facial_locomotion_integration.py#L200-L431
+[profiles]: https://github.com/soheilAppear/IsaacSim-HumanoidBehavior/blob/3c39c5373f1b7bbcbeb05c23174db4e728430df5/source/extensions/isaacsim.robot.policy.examples/isaacsim/robot/policy/examples/interactive/humanoid/facial_locomotion_integration.py#L200-L431
 [recovery]: ../source/extensions/isaacsim.robot.policy.examples/isaacsim/robot/policy/examples/interactive/humanoid/eye_profile_recovery.py
-[hud]: ../source/extensions/isaacsim.robot.policy.examples/isaacsim/robot/policy/examples/interactive/humanoid/facial_controls_scene.py#L462-L632
+[hud]: https://github.com/soheilAppear/IsaacSim-HumanoidBehavior/blob/3c39c5373f1b7bbcbeb05c23174db4e728430df5/source/extensions/isaacsim.robot.policy.examples/isaacsim/robot/policy/examples/interactive/humanoid/facial_controls_scene.py#L462-L632
 [stop]: ../source/extensions/isaacsim.robot.policy.examples/isaacsim/robot/policy/examples/interactive/humanoid/walking_stop.py#L202-L282
 [smoothing]: ../source/extensions/isaacsim.robot.policy.examples/isaacsim/robot/policy/examples/interactive/humanoid/humanoid_example.py#L4194-L4297
 [stop-config]: ../source/extensions/isaacsim.robot.policy.examples/isaacsim/robot/policy/examples/interactive/humanoid/humanoid_example.py#L274-L283

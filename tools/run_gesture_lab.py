@@ -64,6 +64,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--profile", type=Path, help="Explicit local schema 1 eye profile, read only as stored.")
     parser.add_argument("--output-dir", type=Path, help="Create this new directory instead of a timestamped one.")
     parser.add_argument("--sweep", action="store_true", help="Add the starter-profile closure pulse experiment.")
+    # Keep the recovery protocol separate from the original paired comparison.
+    parser.add_argument("--recovery", action="store_true", help="Test a fresh gesture after ambiguous evidence.")
     args = parser.parse_args(argv)  # Reject misspelled source names and unknown flags.
     live = args.source == "osc"  # A saved profile alone must never enable a socket.
     repeats = args.repeats if args.repeats is not None else (1 if live else 10)  # Keep a first guided run short.
@@ -71,12 +73,42 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("Use positive repeats and a rate between 10 and 240 Hz.")
     if args.port is not None and (not live or not 1 <= args.port <= 65535):  # Never silently ignore a port option.
         parser.error("--port requires --source osc and a UDP port between 1 and 65535.")
+    if args.sweep and args.recovery:  # Pulse widths and repeated attempts use different trial designs.
+        parser.error("Run --recovery and --sweep as separate studies.")  # No mixed trial ledger.
     if args.sweep and (live or args.profile):  # The sensitivity chart models fixed starter markers.
         parser.error("--sweep requires synthetic input and the starter profile.")
     stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S-%fZ")  # Separate runs even within one second.
-    directory = args.output_dir or _OUTPUT / f"{args.source}-{stamp}"  # A custom folder must also be new.
+    study = f"recovery-{args.source}" if args.recovery else args.source  # Keep unrelated protocols separate.
+    directory = args.output_dir or _OUTPUT / f"{study}-{stamp}"  # A custom folder must also be new.
     try:
         directory.mkdir(parents=True, exist_ok=False)  # Fail before a guided session if the destination exists.
+        if args.recovery:  # Run one uninterrupted preview through the second attempt and final release.
+            from gesture_lab.retry_study import run_recovery  # Keep the normal paired protocol independent.
+
+            session = run_recovery(  # Reserve one controller timeline for each cue.
+                directory,  # Use the same exclusive output policy for all protocols.
+                source=args.source,  # A synthetic session never opens a receiver.
+                seed=args.seed,  # Record this value for replay.
+                hz=args.hz,  # Poll all trials at the same target rate.
+                repeats=repeats,  # Complete blocks only.
+                port=args.port or 9015,  # Bind only for an explicit OSC session.
+                profile=args.profile,  # Keep the selected calibration read-only.
+            )
+            if session["squint_hold_evidence"] in ("unknown", "short"):  # Retain legacy profile guidance.
+                # A stored threshold cannot prove a continuous hold.
+                print("The saved profile lacks a verified hold for this timer. Recheck in full preview calibration.")
+            summary = session["summary"]  # Include interruptions and wrong responses in the request count.
+            print(  # Include errors and nonresponses alongside successful retries.
+                # Keep the request denominator visible.
+                f"Trials {summary['trials']}, retry requests {summary['requests']}, "
+                f"ready {summary['ready']}, recovered {summary['recovered']}, "  # Separate neutral and success.
+                # A wrong second effort counts as failure.
+                f"wrong retries {summary['outcomes'].get('wrong_retry', 0)}, "
+                # Report late warnings separately from missing first responses.
+                f"turn warnings {summary['turn_warnings']}, misses without advice {summary['outcomes'].get('miss', 0)}"
+            )
+            print(f"Recovery report     {directory / 'report.html'}")  # Local report contains derived results only.
+            return 0  # No second acquisition or standard paired export for this trial format.
         if live:  # Print data-handling details before opening a receiver.
             print("Preview only. Watch this terminal. Saving cue outcomes and times locally, without face weights.")
             trials = osc_trials(args.seed, repeats, args.hz, args.port or 9015)  # Defer binding until validation.

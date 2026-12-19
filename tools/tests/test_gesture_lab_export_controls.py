@@ -98,6 +98,7 @@ class TestGestureLabExport(unittest.TestCase):
             ("--port", "9015"),  # A port alone cannot select live input.
             ("--source", "osc", "--port", "0"),  # Require a valid port before binding.
             ("--source", "osc", "--sweep"),  # Keep the synthetic sweep separate from wearer sessions.
+            ("--sweep", "--recovery"),  # Avoid applying two different protocols to one result folder.
             ("--profile", "unused.json", "--sweep"),  # The sweep models the starter profile only.
         ):
             with self.subTest(flags=flags):  # Pinpoint the rejected combination.
@@ -109,6 +110,31 @@ class TestGestureLabExport(unittest.TestCase):
         self._run(folder, "--source", "osc", expected=2)  # Refuse the directory before opening a receiver.
         self.assertEqual(list(folder.iterdir()), [saved])  # No second session mixed into the original folder.
         self.assertEqual(saved.read_bytes(), b"existing")  # No truncation or replacement.
+
+    def test_recovery_scores_repeat_without_network_or_private_data(self) -> None:
+        """Verify the full CLI, including the no-network audit and all three output formats."""
+        first, second = self.root / "first retry", self.root / "repeat"  # Separate output directories.
+        for folder in (first, second):
+            self._run(folder, "--recovery", "--repeats", "1", "--hz", "20")  # Repeat the same scripted session.
+        for name in ("scores.json", "trials.csv", "report.html"):  # Compare even ordering and derived timings.
+            payload = (first / name).read_bytes()  # No timestamps or absolute paths in the export.
+            self.assertEqual(payload, (second / name).read_bytes(), name)  # Identical input must be reproducible.
+            self.assertNotRegex(payload, rb"weights|EyesClosed|LidTightener|profile_path|[A-Za-z]:[\\/]")  # No inputs.
+        report = json.loads((first / "scores.json").read_text(encoding="utf-8"))  # Check the typed summary.
+        self.assertNotIn("conditions", report)  # A synthetic session cannot measure how people respond to hints.
+        summary = report["summary"]  # Keep unsuccessful requests in the recovery denominator.
+        self.assertEqual((summary["trials"], summary["requests"], summary["recovered"]), (22, 16, 7))
+        self.assertEqual(summary["turn_warnings"], 2)  # A warning is possible for either underlying intention.
+        self.assertEqual(summary["recovered_with_baseline_error"], 3)  # The original turn must remain visible.
+        self.assertEqual(summary["same_input_correct_among_recovered"], 7)  # No extra recognizer wins claimed.
+        rows = _rows(first / "trials.csv")  # All clocks and categorical labels must match the JSON ledger.
+        self.assertEqual(len(rows), len(report["trials"]))  # Never hide missing cases with zip.
+        for number, (row, trial) in enumerate(zip(rows, report["trials"]), 1):  # Preserve the presentation order.
+            self.assertEqual(int(row.pop("trial")), number)  # Trial numbers start at one.
+            self.assertEqual(row, {key: "" if value is None else str(value) for key, value in trial.items()})
+        html = (first / "report.html").read_text(encoding="utf-8")  # Verify the actual printed summary.
+        self.assertIn("43.8% of requests", html)  # Seven of sixteen, rounded to one decimal place.
+        self.assertIn("Turn warnings</b> &nbsp; 2", html)  # Existing holds are separate from invitations.
 
     def test_sweep_chart_matches_all_csv_cells(self) -> None:
         """Check the static grid and interactive controls against every measured combination."""

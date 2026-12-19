@@ -240,6 +240,26 @@ class TestFacialSceneControls(unittest.TestCase):
         self.assertGreater(self.scene._eye_bar_scales["EyesClosedR"].Get()[0], 0)
         self.assertTrue(all(not resynced for resynced, _ in changes))
 
+    def test_retry_labels_clear_immediately_for_brake_and_calibration(self) -> None:
+        """Select each advisory label in the existing row and yield promptly to interruptions."""
+        self.scene.update_face_toggle(True, 0.0)  # Display feedback while FACE owns the preview.
+        for index, (key, text) in enumerate((
+            ("retry_relax", "RELAX BOTH EYES"),  # Neutral must come first.
+            ("retry_now", "REPEAT YOUR GESTURE"),  # No direction is inferred.
+            ("retry_accepted", "NEW GESTURE DETECTED"),  # A detection cannot prove intent.
+            ("retry_timeout", "RETRY TIMED OUT"),  # Distinguish expiration from cancellation.
+            ("retry_cancelled", "RETRY CANCELLED"),  # End the current invitation.
+            ("retry_check_turn", "CHECK TURN DIRECTION"),  # An existing hold has become ambiguous.
+        )):
+            self.scene.update_eye_diagnostics(self.eye_diagnostics(blocker=key), now_s=index + 1.0)
+            self.assertEqual(self.eye_label("Blocker"), text)  # Verify the visible USD mesh and label agree.
+        self.scene.update_eye_diagnostics(self.eye_diagnostics(blocker="brake"), now_s=5.01)  # Within the throttle.
+        self.assertEqual(self.eye_label("Blocker"), "MOVEMENT BRAKED")  # Drop stale advice immediately.
+        self.scene.update_eye_diagnostics(
+            self.eye_diagnostics(blocker="retry_now"), calibration={"state": "running"}, now_s=5.02
+        )
+        self.assertEqual(self.eye_label("Blocker"), "CALIBRATING EYES")  # The calibration guide has priority.
+
     def test_invalid_eyes_show_feed_and_confidence_failures(self) -> None:
         for now, blocker, label in (
             (1.0, "eye_feed", "WAITING FOR STEAM LINK EYE DATA"),

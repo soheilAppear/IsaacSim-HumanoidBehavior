@@ -66,6 +66,12 @@ class FacialControlsScene(GazeControlsScene):
         "asymmetry": "SQUINT BOTH EVENLY",
         "release_lids": "RELAX EYELIDS FIRST",
         "confirming": "HOLD THROUGH CONFIRMATION",
+        "retry_relax": "RELAX BOTH EYES",  # Return to neutral before making another attempt.
+        "retry_now": "REPEAT YOUR GESTURE",  # Let the wearer choose the intended action.
+        "retry_accepted": "NEW GESTURE DETECTED",  # Recognition alone cannot establish intention.
+        "retry_timeout": "RETRY TIMED OUT",  # The previous attempt can no longer complete.
+        "retry_cancelled": "RETRY CANCELLED",  # Clarify why a previous prompt disappeared.
+        "retry_check_turn": "CHECK TURN DIRECTION",  # A weakening turn is still active in the preview.
         "session": "CONNECT HEADSET",
         "disabled": "FACE CONTROL OFF",
         "brake": "MOVEMENT BRAKED",
@@ -508,8 +514,11 @@ class FacialControlsScene(GazeControlsScene):
             self._eye_blink_until_s = now_s + 0.45
         elif gesture == "neutral" and now_s < self._eye_blink_until_s:
             gesture = "blink"
+        previous = self._eye_label_selection["Blocker"]  # Clear stale retry instructions without display lag.
+        leaving_retry = previous.startswith("retry_") and previous != diagnostics.get("blocker")
         if (
             valid == self._eye_last_valid
+            and not leaving_retry  # Prioritize interruptions such as brake, fault and session loss.
             and title == self._eye_label_selection["Title"]
             and state == self._eye_last_calibration_state
             and calibration_required == self._eye_last_calibration_required

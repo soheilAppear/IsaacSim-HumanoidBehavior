@@ -44,6 +44,7 @@ class TestFacialIntegrationControls(unittest.TestCase):
             "G1_GAZE_HEADING_MAX_YAW_SPEED": "0.15",
             "G1_FACE_ENABLED": "1",
             "G1_FACE_PREVIEW": "1" if preview else "0",
+            "G1_FACE_RETRY_PREVIEW": "0",  # Keep unrelated tests independent of the launcher's opt-in.
             "G1_FACE_MODE": "hold",
             "G1_FACE_FORWARD_GESTURE": "jaw",
             "G1_FACE_CALIBRATION_FILE": "",
@@ -1854,6 +1855,201 @@ class TestFacialIntegrationControls(unittest.TestCase):
         self.assertEqual(command.last_action, "turn_left")
         np.testing.assert_allclose(self.ex._controller_command.numpy(), (0, 0, 0.25))
         self.assertTrue(self.ex._eye_gaze_tracker.control_session_ready.called)
+
+    def use_retry_preview(self, **overrides) -> None:
+        """Use a real preview configuration with the fixture's existing receiver and tracked session."""
+        settings = dict(
+            G1_FACE_RETRY_PREVIEW="1",  # Request the optional observer explicitly.
+            G1_FACE_FORWARD_GESTURE="squint",  # The test requires both lid channels.
+            G1_FACE_WINK_THRESHOLD="0.45",  # Match the starter left activation.
+            G1_FACE_RIGHT_WINK_THRESHOLD="0.30",  # A single peak can start a right wink.
+            G1_FACE_RIGHT_WINK_RELEASE_THRESHOLD="0.20",  # Weaker readings can then maintain confirmation.
+            G1_FACE_RIGHT_WINK_CONFIRM_S="0.25",  # Five 50 ms intervals establish the hold.
+            G1_FACE_SQUINT_CONFIRM_S="0.35",  # An independent retry needs a full confirmation.
+        )
+        settings.update(overrides)  # Exercise each disabling condition separately.
+        preview = self.make_example(preview=True, **settings)  # Construct the actual launcher-derived integration.
+        face = preview._facial_input  # Preserve the controller and observer constructor settings.
+        face.host = self.ex  # Reuse the fixture's active XR session.
+        face.receiver = self.ex._facial_input.receiver  # Preserve the counted, synthetic receiver.
+        self.ex._gaze_locomotion = preview._gaze_locomotion  # Match the selected gaze mode.
+        self.ex._g1_locomotion = preview._g1_locomotion  # Include the actual preview anchor.
+        self.ex._facial_input = face  # Send all ticks through normal humanoid dispatch.
+        face.set_enabled(True)  # Require new neutral evidence.
+        for _ in range(6):  # Supply 250 ms of initial relaxation.
+            self.tick()
+
+    def test_retry_preview_detects_conflict_without_changing_commands(self) -> None:
+        """A disputed turn is still the real preview command, followed by a separately confirmed retry."""
+        self.use_retry_preview()  # Arm with the same neutral packets as the production controller.
+        face = self.ex._facial_input  # Read the original status and input poll count.
+        panel = self.ex._gaze_controls.update_eye_diagnostics  # Inspect the exact payload sent to the scene.
+        effort = dict(LidTightenerL=0.43, LidTightenerR=0.41, EyesClosedL=0.13)  # Tighten both lids.
+        self.tick(EyesClosedR=0.31, **effort)  # Cross the right start gate once.
+        for _ in range(5):  # The release band sustains normal confirmation.
+            turn = self.tick(EyesClosedR=0.24, **effort)
+        self.assertEqual(turn.target, "turn_right")  # Advisory suppression never edits the preview.
+        self.assertEqual(turn.activation_count, 1)  # Observe exactly one real activation.
+        self.assertEqual(panel.call_args.args[0]["blocker"], "retry_relax")  # Ask for neutral first.
+        self.assertEqual(face.status()["retry_coach"]["reason"], "wink_conflict")  # Preserve the reason.
+        self.assertEqual(face.receiver.poll.call_count, 12)  # Status and the observer cannot repoll.
+        self.assert_zero_buffers()  # No activation requests physical movement.
+        for _ in range(4):  # The fixture uses a 100 ms neutral threshold.
+            self.tick()
+        self.assertEqual(panel.call_args.args[0]["blocker"], "retry_now")  # Wait for a second deliberate response.
+        for _ in range(8):  # Sustain the independent squint for 350 ms.
+            forward = self.tick(EyesClosedR=0.10, **effort)
+        self.assertEqual(forward.target, "forward")  # Production confirmation decides the new action.
+        self.assertEqual(forward.activation_count, 2)  # No extra command was synthesized.
+        self.assertEqual(face.status()["retry_coach"]["action"], "forward")  # Report detection only.
+        self.assertEqual(panel.call_args.args[0]["blocker"], "retry_accepted")  # No ground truth is assumed.
+        self.assert_zero_buffers()  # A confirmed second attempt is also advisory.
+
+    def test_retry_preview_requires_anchored_squint_opt_in(self) -> None:
+        """Disable coaching for normal preview, moving gaze, jaw and step modes."""
+        for settings in (
+            {"G1_FACE_RETRY_PREVIEW": "0"},  # Ordinary preview.
+            {"G1_GAZE_PREVIEW": "0", "G1_FACE_PREVIEW": "0"},  # Physical walking.
+            {"G1_GAZE_PREVIEW": "0"},  # A zero-velocity face alone does not imply an anchor.
+            {"G1_FACE_FORWARD_GESTURE": "jaw"},  # No bilateral lid input.
+            {"G1_FACE_MODE": "step"},  # The observer only understands continuous holds.
+        ):
+            with self.subTest(settings=settings):
+                self.use_retry_preview(**settings)  # Process real neutral updates before inspecting status.
+                self.assertIsNone(self.ex._facial_input.status()["retry_coach"])  # No active observer.
+                self.assertEqual(self.ex._facial_input.status()["practice_events"], [])  # No diagnostic history.
+                self.assertIsNone(self.ex._articulation_health_fault)  # Unsupported modes still operate normally.
+
+    def test_practice_history_separates_missing_ray_from_lost_face_and_session(self) -> None:
+        """Preserve visible control changes during a squint without copying any tracking coordinates."""
+        self.use_retry_preview()  # Enable only the anchored practice path.
+        face = self.ex._facial_input  # Use the production control tick and status getter.
+        tracker = self.ex._eye_gaze_tracker  # Simulate gaze availability independently of the eye weights.
+        ray = ((0.0, 0.0, 0.0), (0.0, 0.0, -1.0))  # Valid ray missing all buttons.
+        tracker.read_control_ray.return_value = ray  # Observe a normal open-eyed prelude.
+        self.tick()
+        self.assertTrue(face.status()["practice_events"][-1]["ray_present"])  # Use this tick's actual ray.
+        tracker.read_control_ray.return_value = None  # A squint can interrupt the gaze ray alone.
+        for _ in range(9):
+            self.tick(LidTightenerL=0.50, LidTightenerR=0.50)  # Maintain a deliberate squint.
+        events = face.status()["practice_events"]  # Read without consuming another sample.
+        self.assertEqual(events[0]["elapsed_ms"], 0)  # Relative time starts with the first retained session.
+        self.assertEqual((events[-1]["state"], events[-1]["target"]), ("preview", "forward"))  # Still recognized.
+        self.assertFalse(events[-1]["ray_present"])  # The gaze ray is unavailable.
+        self.assertTrue(events[-1]["sample_valid"] and events[-1]["session_ready"])  # Both other inputs are valid.
+        self.assertEqual(tracker.read_control_ray.call_count, face.receiver.poll.call_count)  # No extra XR reads.
+        self.valid = False  # Now lose the upper-face data.
+        self.tick()
+        lost = face.status()["practice_events"][-1]  # The same missing ray persists.
+        self.assertEqual((lost["gate"], lost["sample_valid"]), ("tracking", False))  # Identify the new problem.
+        self.valid = True  # Restore samples but drop the XR control session.
+        tracker.control_session_ready.return_value = False
+        self.tick()
+        disconnected = face.status()["practice_events"][-1]  # A third distinct failure mode.
+        self.assertEqual((disconnected["gate"], disconnected["session_ready"]), ("session", False))
+        self.assert_zero_buffers()  # The practice observer has no motion path.
+
+    def test_practice_history_keeps_only_changes_and_clears_on_reset(self) -> None:
+        """Long holds and status reads should not displace the transition that explains a missed gesture."""
+        self.use_retry_preview()  # Wait until hold status has settled.
+        face = self.ex._facial_input  # Read the public dictionary throughout this check.
+        first = face.status()["practice_events"]  # Start from stable neutral.
+        for _ in range(30):
+            self.tick()  # Many identical samples must not consume the history.
+        self.assertEqual(face.status()["practice_events"], first)  # Ignore unchanged timestamps.
+        for i in range(30):
+            self.ex._keyboard_brake = bool(i % 2)  # Force distinct transitions without a gaze or face pose.
+            self.tick()
+        recent = face.status()["practice_events"]  # Inspect only categorical evidence.
+        self.assertEqual(len(recent), 24)  # Bound memory and report size regardless of exercise duration.
+        self.assertGreater(recent[0]["elapsed_ms"], 0)  # Oldest events were evicted.
+        fields = {"elapsed_ms", "event", "ray_present", "session_ready", "sample_valid", "gesture",
+                  "gate", "state", "target", "hint"}  # No vectors, channel values, profile paths or device labels.
+        self.assertTrue(all(set(row) == fields for row in recent))  # Explicitly constrain every exposed field.
+        recent[-1]["gate"] = "changed"  # A caller may freely edit its own copy.
+        self.assertEqual(face.status()["practice_events"][-1]["gate"], "brake")  # Original record is intact.
+        face.reset()  # A timeline reset must forget all prior transitions.
+        self.assertEqual(face.status()["practice_events"], [])  # Nothing survives to the next exercise.
+
+    def test_retry_preview_retains_conflict_across_split_face_refresh(self) -> None:
+        """A mouth packet can complete production confirmation before the next full eye reading."""
+        self.use_retry_preview()  # Supply a complete neutral interval before the first gesture.
+        face = self.ex._facial_input  # Keep both receiver counters independent on this full-face stream.
+        effort = dict(EyesClosedL=0.13, LidTightenerL=0.43, LidTightenerR=0.41)  # A disputed bilateral squeeze.
+        self.tick(EyesClosedR=0.31, **effort)  # A single closure peak starts the right candidate.
+        for _ in range(3):  # Keep confirming through 150 ms with complete refreshes.
+            self.tick(EyesClosedR=0.24, **effort)
+        base = self.sequence  # The next two packets complete one face refresh between them.
+        counters = iter(((base, base + 1), (base + 1, base + 1), (base + 2, base + 2)))
+
+        def split_poll(*, now_s: float) -> FACIAL_INPUT.FaceTrackingSample:
+            """Simulate a pending full-face packet without advancing the complete eye clock twice."""
+            full, eyes = next(counters)  # First update the eyes alone, then the mouth, then both regions.
+            return replace(self.sample(now_s=now_s), sequence=full, eye_sequence=eyes)  # Preserve all weights.
+
+        face.receiver.poll.side_effect = split_poll  # Keep the actual observer and production command state.
+        self.tick(EyesClosedR=0.24, **effort)  # At 200 ms the eyes refresh before the mouth.
+        turn = self.tick(EyesClosedR=0.24, **effort)  # The full-face sequence advances at 250 ms.
+        self.assertEqual(turn.state, "preview")  # Production has now confirmed the weak turn.
+        self.assertEqual(turn.target, "turn_right")  # Advice cannot change the controller direction.
+        self.assertEqual(face.status()["retry_coach"]["state"], "idle")  # No hint from mouth-only evidence.
+        self.tick(EyesClosedR=0.24, **effort)  # At 300 ms both regions supply a fresh sample.
+        status = face.status()["retry_coach"]  # Retrieve the deferred conflict on the first eligible tick.
+        self.assertEqual(status["state"], "relax")  # The one-time veto must survive the split refresh.
+        self.assertEqual(status["reason"], "wink_conflict")  # Do not misclassify it as a late turn warning.
+        self.assert_zero_buffers()  # Neither sequence clock can produce physical movement in preview.
+
+    def test_retry_preview_tracks_eye_packets_and_profile_changes(self) -> None:
+        """A shared eye counter prevents unrelated OSC updates from advancing the coach."""
+        self.use_retry_preview()  # Let the controller and observer arm on fresh neutral samples.
+        face = self.ex._facial_input  # Exercise the same receiver and controller throughout the test.
+        eye_sequence = self.sequence + 1  # Simulate a single complete eye packet.
+        face.receiver.poll.side_effect = lambda **kw: replace(self.sample(**kw), eye_sequence=eye_sequence)
+        for _ in range(5):  # Full-face updates continue with unchanged eye coverage.
+            self.tick(EyesClosedL=0.24, EyesClosedR=0.49)
+        self.assertEqual(face.status()["retry_coach"]["state"], "idle")  # No fresh confirmation yet.
+        eye_sequence += 1  # Confirm the persistent opposite-eye blocker with a distinct observation.
+        self.tick(EyesClosedL=0.24, EyesClosedR=0.49)
+        self.assertEqual(face.status()["retry_coach"]["state"], "relax")  # A genuine invitation is now active.
+        updated = replace(face.controller.config, squint_threshold=0.42)  # Simulate a replacement eye profile.
+        face.controller = FACIAL_INTEGRATION.FacialLocomotion(updated)  # Follow the calibration handoff.
+        self.tick()  # Previous evidence cannot cross profiles.
+        self.assertEqual(face.status()["retry_coach"]["state"], "idle")  # The new observer needs its own neutral.
+        face.start_calibration()  # Starting the guide disarms FACE immediately.
+        self.assertIsNone(face.status()["retry_coach"])  # No stale advice during calibration.
+
+    def test_retry_preview_yields_to_interruptions(self) -> None:
+        """Stale retry guidance cannot override a session, tracking, brake or mode warning."""
+        for blocker in ("session", "tracking", "brake", "disabled", "fault"):
+            with self.subTest(blocker=blocker):
+                self.setUp()  # Isolate session loss and receiver state.
+                self.use_retry_preview()  # Start each attempt in a fresh, armed preview.
+                face = self.ex._facial_input
+                for _ in range(5):  # Persistently closing the opposite eye prevents the right wink.
+                    self.tick(EyesClosedL=0.24, EyesClosedR=0.49)
+                self.assertEqual(face.status()["retry_coach"]["state"], "relax")  # Establish a real invitation.
+                if blocker == "session":
+                    self.ex._eye_gaze_tracker.control_session_ready.return_value = False  # Lose XR.
+                elif blocker == "tracking":
+                    self.valid = False  # Lose expression coverage.
+                elif blocker == "brake":
+                    self.ex._keyboard_brake = True  # Interrupt with an explicit stop.
+                elif blocker == "fault":
+                    self.ex._articulation_health_fault = "test"  # Preserve robot fault priority.
+                else:
+                    self.ex._gaze_controller_override_enabled = True  # Hand control disarms FACE.
+                    self.ex._get_xr_input_device = Mock(return_value="stick")  # Simulate a tracked controller.
+                    self.ex._read_tracked_controller_stick = Mock(return_value=(True, 0.8, 0.8))  # Exceed deadzone.
+                self.tick()  # Run the actual handoff path.
+                self.assertIsNone(face.status()["retry_coach"])  # A new session must rearm from scratch.
+                shown = self.ex._gaze_controls.update_eye_diagnostics.call_args.args[0]  # Check the HUD input.
+                self.assertEqual(shown["blocker"], blocker)  # Preserve the original warning.
+                last = face.status()["practice_events"][-1]  # The previous coaching cue must still be auditable.
+                self.assertEqual(last["gate"], blocker)  # Preserve the genuine warning separately from hint text.
+                self.assertIsNone(last["hint"])  # A lost stream cannot suggest a fresh gesture.
+                if blocker == "disabled":
+                    self.assertEqual(last["event"], "stick_override")  # The stick explicitly took ownership.
+                self.assert_zero_buffers()  # No coach state can leave a command behind.
 
     def test_preview_reports_expression_and_clears_all_motion_intent(self) -> None:
         preview = self.make_example(preview=True)

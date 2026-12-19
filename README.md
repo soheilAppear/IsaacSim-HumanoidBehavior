@@ -24,6 +24,7 @@ operating the project does not require building the whole simulator.
 [Setup and controls](HUMANOID_VR_CONTROL.md) ·
 [Gaze and squint walkthrough](docs/gaze-and-squint.md) ·
 [Squint and wink experiments](docs/gesture-lab.md) ·
+[Gesture practice and retries](docs/gesture-recovery.md) ·
 [G1 control and delivery walkthrough](docs/humanoid-system-walkthrough.md) ·
 [Recorded demos](#recorded-g1-demos) ·
 [Developer guide and validation](docs/humanoid-control.md) ·
@@ -772,6 +773,20 @@ At 60 Hz the guard withheld 30 unintended turns in 90 synthetic squint cues.
 It also missed ten deliberate winks with the same readings. **Every withheld
 squint turn remained a missed Forward request.** Live movement is unchanged.
 See [the experiment, timing limits and opt-in headset protocol](docs/gesture-lab.md).
+
+#### Practice a missed gesture in preview
+
+Run `.\tools\launch_gesture_practice.bat` on Windows. Load the G1, enable
+**FACE** and relax both eyes. The launcher selects anchored hold mode for
+gaze and FACE, disables dataset recording and accepts no movement flag.
+If the panel asks you to relax, wait for **REPEAT YOUR GESTURE** before
+trying once more. **CHECK TURN DIRECTION** means a turn is already active
+in preview. The advice leaves the selected direction unchanged.
+
+Without Isaac Sim, run `python -B tools/run_gesture_lab.py --recovery`.
+The [practice guide and annotated source map](docs/gesture-recovery.md)
+explain how to separate a lost gaze ray from a failed expression, inspect
+the last 24 changes and compare visible hints with silent observation.
 
 #### Enable walking in the simulation
 

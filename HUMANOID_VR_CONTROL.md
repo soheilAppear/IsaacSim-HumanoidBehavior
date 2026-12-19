@@ -782,6 +782,26 @@ In `trials.csv`, `right_eye` during a left wink refers to the opposite eye.
 turn completes. Relax **both** lids and try again. See the
 [measurement protocol and results](docs/gesture-lab.md) before changing thresholds.
 
+#### Practice a second attempt
+
+Use `.\tools\launch_gesture_practice.bat` without arguments. It starts the
+anchored, recording-disabled launch path and keeps the saved thresholds.
+After loading the example, enable **FACE**, look away from the toggle and
+relax. Watch the original action and the advice below it separately.
+
+| Panel message | What to do |
+| --- | --- |
+| RELAX BOTH EYES | Release both lids and keep them relaxed. |
+| REPEAT YOUR GESTURE | Make one fresh attempt at the action you intended. |
+| NEW GESTURE DETECTED | Check which direction the action label shows. Release again. |
+| CHECK TURN DIRECTION | A turn is still active with weaker closure. Relax if the direction is wrong. |
+| RETRY TIMED OUT or RETRY CANCELLED | Return to neutral before starting a new attempt. |
+
+The optional prompts do not suppress a turn or select Forward. For a missed
+gesture, inspect the [recent gaze and face events](docs/gesture-recovery.md#inspect-a-missed-gesture)
+before resetting the scene. To compare hints in the separate terminal study,
+exit Isaac first and follow the [ten-cue protocol](docs/gesture-recovery.md#compare-visible-and-silent-hints).
+
 #### Connect Quest Pro face tracking
 
 1. Enable **Eye Tracking** and **Natural Facial Expressions** on Quest Pro. Allow

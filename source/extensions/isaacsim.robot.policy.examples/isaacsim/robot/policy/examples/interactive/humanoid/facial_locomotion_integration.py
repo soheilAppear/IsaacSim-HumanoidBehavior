@@ -15,6 +15,7 @@ import math
 import os
 import tempfile
 import time
+from collections import deque  # Retain a bounded set of state transitions only in opt-in practice.
 from dataclasses import replace
 from pathlib import Path
 
@@ -36,6 +37,7 @@ from isaacsim.robot.policy.examples.interactive.humanoid.eye_calibration import 
     ease_squint_calibration,
     calibration_profile_mismatch,
 )
+from isaacsim.robot.policy.examples.interactive.humanoid.eye_retry import EyeRetryCoach  # Advisory preview only.
 from isaacsim.robot.policy.examples.interactive.humanoid.facial_locomotion import (
     FacialLocomotion,
     FacialLocomotionConfig,
@@ -181,6 +183,12 @@ class FacialLocomotionIntegration:
         self._eye_profile = None
         self._winks_updated = False
         self.controller = FacialLocomotion(self._load_calibration_profile(config))
+        self._retry_requested = os.environ.get("G1_FACE_RETRY_PREVIEW", "").strip() == "1"  # Explicit opt-in.
+        self._retry_coach: EyeRetryCoach | None = None  # Wait until the host has selected the anchored topology.
+        self._retry_config = None  # Never carry evidence across calibration or controller changes.
+        self._practice_events = deque(maxlen=24)  # No files, face weights, ray coordinates or device names.
+        self._practice_start = 0.0  # Elapsed time uses the first event of the current exercise.
+        self._practice_tracking = (False, False)  # Gaze ray present and control session ready, independently.
         self.receiver = SteamLinkFaceInput(
             port=int(os.environ.get("G1_FACE_OSC_PORT", "9015")),
             require_squint=config.forward_gesture == "squint",
@@ -482,7 +490,59 @@ class FacialLocomotionIntegration:
         self.set_enabled(False)
         return self.calibration.status()
 
-    def _show_eye_diagnostics(self, now_s: float, button_progress: float = 0.0) -> None:
+    def _practice_enabled(self) -> bool:
+        """Require an opt-in, fixed-base squint exercise for both the hints and the recent event history."""
+        config = self.controller.config  # Apply the current profile after any completed calibration.
+        return (  # All conditions must hold before observing any exercise.
+            self._retry_requested  # Leave ordinary FACE and gaze sessions unchanged.
+            and self.host._gaze_locomotion.config.preview  # Face preview alone permits a moving gaze mode.
+            and config.preview and self.host._g1_locomotion == "stationary"  # Require a fixed base.
+            and config.control_mode == "hold" and config.forward_gesture == "squint" and config.squint_enabled
+            and not self.calibration.active and not self.calibration_required and not self.calibration_issue
+        )
+
+    def _record_practice(self, now_s: float, event: str, diagnostics: dict) -> None:
+        """Keep the last 24 changes to the eye, session and ownership state without retaining measurements."""
+        command = self.controller.command  # Capture what actually happened, even for a disputed turn.
+        ray_present, session_ready = self._practice_tracking  # Reuse the values from the original dispatch tick.
+        entry = {  # Copy categorical decisions only, using a fixed list of allowed fields.
+            "event": event,  # Distinguish facial input from a gaze toggle or a controller takeover.
+            "ray_present": ray_present,  # A missing gaze ray alone need not interrupt an expression.
+            "session_ready": session_ready,  # The XR session is a separate requirement.
+            "sample_valid": diagnostics["valid"],  # Do not confuse an invalid face with a missing gaze ray.
+            "gesture": diagnostics["gesture"],  # Observed expression before any hint is displayed.
+            "gate": diagnostics["blocker"],  # Keep the recognition gate even when a hint replaces its text.
+            "state": command.state,  # Distinguish a confirming candidate from a preview.
+            "target": command.target,  # A pending target does not imply an activation.
+            "hint": self._retry_coach.status()["hint"] if self._retry_coach else None,  # Never repoll the receiver.
+        }
+        if not self._practice_events:  # Establish a relative clock for this exercise.
+            self._practice_start = now_s  # Expose only relative timing for this exercise.
+        elif entry == self._practice_events[-1][1]:  # Ignore unchanged states.
+            return  # A long hold should not overwrite the transition that explains it.
+        elapsed_ms = round((now_s - self._practice_start) * 1000)  # Align the ray, gesture and handoff.
+        self._practice_events.append((elapsed_ms, entry))  # Oldest event drops out at the fixed limit.
+
+    def _update_retry_hint(self, diagnostics: dict, now_s: float) -> str | None:
+        """Read the existing display packet after the controller has published its command."""
+        config = self.controller.config  # Read the active profile, including any completed calibration.
+        gaze = self.host._gaze_locomotion.config  # Face preview alone can coexist with physical gaze controls.
+        if self.controller.command.state == "unavailable":  # A receiver interruption cancels any pending retry.
+            self._retry_coach = None  # An ineligible mode cannot retain a previous hint.
+            return None  # Do not mask an existing availability warning.
+        if self._retry_coach is None or self._retry_config != (config, gaze):  # New thresholds require new evidence.
+            self._retry_coach = EyeRetryCoach(config.neutral_s, config.max_sample_age_s)  # Match controller timing.
+            self._retry_config = (config, gaze)  # Both immutable configs describe this preview session.
+        sequence = getattr(self.sample, "eye_sequence", None)  # Mouth-only updates cannot advance eye evidence.
+        if type(sequence) is not int or sequence < 0:  # Older inputs have only a complete-face sequence.
+            sequence = self.sample.sequence  # Use the complete sample counter only as a fallback.
+        # The observer consumes this exact command once, after the host has applied its preview velocity.
+        # Consult the observer once on this tick and return just the display key.
+        return self._retry_coach.observe(self.controller.command, diagnostics, now_s, sequence)["hint"]
+
+    def _show_eye_diagnostics(
+        self, now_s: float, button_progress: float = 0.0, *, practice_event: str | None = None
+    ) -> None:
         """Display current validated signals and the guided phase using existing samples."""
         diagnostics = self.controller.recognition_diagnostics(self.sample, now_s=now_s)
         diagnostics["calibrated"] = self.calibrated
@@ -498,6 +558,7 @@ class FacialLocomotionIntegration:
                     if self.eye_sample.valid
                     else 0.0
                 )
+        allow_retry = False  # Give each existing safety and session warning priority over optional coaching.
         if (
             self.host._articulation_health_fault is not None
             or self.controller.command.state == "fault"
@@ -519,6 +580,18 @@ class FacialLocomotionIntegration:
             diagnostics["blocker"] = "brake"
         elif not self.enabled:
             diagnostics["blocker"] = "disabled"
+        else:
+            allow_retry = practice_event == "face"  # Skip toggles and other display-only ticks.
+        practice = practice_event is not None and self._practice_enabled()  # Include interrupted practice ticks.
+        hint = None  # Existing tracking, brake and session warnings always have priority.
+        if practice and allow_retry:  # Only the ordinary FACE update advances the observer.
+            hint = self._update_retry_hint(diagnostics, now_s)  # Only a controller update can contribute evidence.
+        else:
+            self._retry_coach = None  # Do not resume an interrupted exercise on the next good packet.
+        if practice:  # Keep diagnostic changes even when a fault interrupts advice.
+            self._record_practice(now_s, practice_event, diagnostics)  # Read the original blocker before replacement.
+        if hint:  # Use the original gate for every ordinary preview.
+            diagnostics["blocker"] = hint  # Leave the actual action label and every motion buffer unchanged.
         calibration = self.calibration.status()
         calibration["winks_updated"] = self._winks_updated
         calibration["button_progress"] = button_progress
@@ -555,6 +628,8 @@ class FacialLocomotionIntegration:
         """Disarm on timeline/reset/recenter events and discard incomplete gestures."""
         self.enabled = False
         self.controller.reset()
+        self._retry_coach = None  # Clear any previous hint on timeline changes and recentering.
+        self._practice_events.clear()  # Reset and scene closure end the local practice history.
         self.toggle.reset()
         self.calibration_toggle.reset()
         if self.calibration.status()["state"] == "running":
@@ -577,6 +652,9 @@ class FacialLocomotionIntegration:
             )
         self.enabled = enabled
         self.controller.reset()
+        self._retry_coach = None  # Disarming, stick overrides and calibration all end a retry.
+        if enabled or self.calibration.active:  # Retain a handoff until the next exercise begins.
+            self._practice_events.clear()  # A new session cannot inherit the last session's diagnosis.
         # Changing body ownership ends any fixation on the calibration button.
         # When it reappears, a valid look away must precede a fresh dwell.
         self.calibration_toggle.reset()
@@ -660,6 +738,8 @@ class FacialLocomotionIntegration:
             # when Steam Link loses the mouth. Only the receiver validates that view.
             self.sample = self.receiver.movement_snapshot(self.sample, now_s=now)
         ready = self._session_ready()
+        if self._retry_requested:  # Collect no extra tracking context for the normal launch path.
+            self._practice_tracking = (ray is not None, ready)  # Observe the existing dispatch with no new XR read.
         tracker = host._eye_gaze_tracker
         calibrate_hit = False
         calibrate_valid = ray is not None and not self.enabled
@@ -738,7 +818,8 @@ class FacialLocomotionIntegration:
             else:
                 self.set_enabled(not self.enabled)
                 # Do not let a different mode publish in the same switch tick.
-                self._show_eye_diagnostics(now, button_progress)
+                event = "toggle_on" if self.enabled else "toggle_off"  # Distinguish the two gaze handoffs.
+                self._show_eye_diagnostics(now, button_progress, practice_event=event)  # Preserve the handoff event.
                 return True
         host._gaze_controls.update_face_toggle(
             self.enabled, toggle.progress if toggle_hit else 0.0
@@ -760,7 +841,7 @@ class FacialLocomotionIntegration:
                 right[0] and abs(right[1]) > deadzone
             ):
                 self.set_enabled(False)
-                self._show_eye_diagnostics(now, button_progress)
+                self._show_eye_diagnostics(now, button_progress, practice_event="stick_override")  # Record takeover.
                 return True
 
         pose = None
@@ -795,7 +876,7 @@ class FacialLocomotionIntegration:
         host._gaze_controls.update_facial(
             command, forward_gesture=self.controller.config.forward_gesture
         )
-        self._show_eye_diagnostics(now, button_progress)
+        self._show_eye_diagnostics(now, button_progress, practice_event="face")  # Reuse the same validated sample.
         if command.activated_action is not None:
             carb.log_info(
                 f"Facial walking: {command.detail} (selection {command.activation_count})"
@@ -811,6 +892,10 @@ class FacialLocomotionIntegration:
         return {
             "available": True,
             "enabled": self.enabled,
+            "retry_coach": self._retry_coach.status() if self._retry_coach else None,  # Never advance on status reads.
+            "practice_events": [  # Copy entries so callers cannot corrupt the retained in-memory explanation.
+                {"elapsed_ms": elapsed, **entry} for elapsed, entry in self._practice_events
+            ],
             "preview": self.controller.config.preview,
             "control_mode": self.controller.config.control_mode,
             "forward_gesture": self.controller.config.forward_gesture,
