@@ -34,6 +34,26 @@ operating the project does not require building the whole simulator.
 [Facial locomotion](#facial-expression-locomotion) ·
 [Warehouse delivery challenge](#warehouse-delivery-challenge)
 
+## Current G1 checks
+
+The `today` branch includes [five review fixes](docs/humanoid-control.md#failure-recovery-and-placement-checks)
+at [`d8c37087`](https://github.com/soheilAppear/IsaacSim-HumanoidBehavior/commit/d8c3708714953ff4aaaadb2a351089587dce5bcb).
+Gaze selection recovers after a failed scene query. FACE clears pending movement
+even if its display fails. Calibration rejects a blink that would first trigger
+a turn. Delivery checks account for carton rotation, and the EEG panel closes
+when acquisition stops.
+
+That revision passed **1,562 offline humanoid tests** and **119 EEG tests**.
+In Isaac Sim 6.1, scripted inputs passed four gaze directions, six anchored
+facial previews and two carton deliveries. Headset fit, real gestures, hand
+placement and live EEG still need operator checks.
+
+**If a squint turns the robot**, start with [anchored preview](#start-the-humanoid-in-preview).
+Repeat the [full eye calibration](#calibrate-eyes-in-the-headset) for an older
+profile. Check gentle squints, both winks, ordinary blinks and release before
+enabling movement. [Timing experiments](docs/gesture-recovery.md#sensitivity-to-uneven-polling)
+show why a single successful trial can miss intermittent errors.
+
 [![G1 carton lift beside the operator's webcam view](docs/readme/g1-carton-lift-webcam.png)](docs/readme/g1-quest-webcam-highlights.mp4?raw=true)
 
 **[Watch the 43.5-second demonstration](docs/readme/g1-quest-webcam-highlights.mp4?raw=true)**
@@ -350,7 +370,7 @@ the documented working connection uses SteamVR with Steam Link.
    this branch checked out, continue with the installed simulator in step 2.
 
    ```powershell
-   git clone --branch experiment/warehouse-delivery https://github.com/soheilAppear/IsaacSim-HumanoidBehavior.git
+   git clone --branch today https://github.com/soheilAppear/IsaacSim-HumanoidBehavior.git
    cd IsaacSim-HumanoidBehavior
    git lfs install
    git lfs pull
