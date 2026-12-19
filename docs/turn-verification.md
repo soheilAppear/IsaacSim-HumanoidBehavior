@@ -23,8 +23,9 @@ For the separate [ten-cue headset study](gesture-study.md), start one of these W
 | --- | --- |
 | `.\tools\launch_gesture_study.bat` | Use the original recognizer, even if an earlier session enabled verification. |
 | `.\tools\launch_gesture_study.bat --verify-turns` | Enable the time check for this anchored study session. |
+| `.\tools\launch_gesture_study.bat --verify-turns --follow-up` | Keep the verified score and repeat up to three selected gestures after trial ten. |
 
-Both modes keep FACE and gaze in hold preview, select squint for Forward and disable retry coaching and recording.
+All modes keep FACE and gaze in hold preview, select squint for Forward and disable retry coaching and recording.
 The study launcher accepts no movement option. The extra time check is disabled for walking.
 
 ### Compare a single attempt
@@ -40,6 +41,19 @@ It cannot select a prompt, move the robot or update the panel. After the score a
 resetting the scene. Read [the paired table](gesture-study.md#compare-the-same-expression-under-two-rules)
 for onset changes, requested holds and unexpected actions on the same packets. A comparison
 on these packets cannot tell us how a wearer would have reacted to different feedback.
+
+### Check a later attempt
+
+Run `python -B tools/run_eye_study.py --demo --verify-turns --follow-up` to see a new attempt after the
+blocked turn. The starter example keeps **9/10 matched, 0 unexpected**. A fresh squint produces Forward
+and a right wink still turns right. The report counts **1/1 retries recovered, 1/1 controls retained**
+and **0 extra wrong actions**. The earlier pulse remains a miss. Both later gestures were scripted.
+
+The [follow-up rules](gesture-study.md#optional-follow-up) use the earliest eligible miss or short hold per
+gesture, require a clean release and pair it with a twice-matched gesture when available. The order is
+shuffled and the roles stay hidden during the cues. A repeat requires a new expression. The controller
+never substitutes another command. This selected sample cannot compare human accuracy between methods.
+If a follow-up stops early, read `--live` before restarting to preserve the ten-cue result and completed repeats.
 
 ## What changes during a wink?
 
@@ -202,10 +216,11 @@ an optimal threshold. The sustained tests illustrate why long, strong closures c
 | [Probe definitions 15–41](../tools/gesture_lab/closure_map.py#L15-L41), [packets 44–55](../tools/gesture_lab/closure_map.py#L44-L55) and [responses 58–104](../tools/gesture_lab/closure_map.py#L58-L104) | Choose the one closure to vary, preserve every other channel, check release and run both preview modes on identical packets. |
 | [Bands 24–49](../tools/gesture_lab/closure_report.py#L24-L49), [charts 52–114](../tools/gesture_lab/closure_report.py#L52-L114) and [tests 26–127](../tools/tests/test_gesture_closure_map_controls.py#L26-L127) | Group only consecutive equal outcomes, align the example marker and check each starter boundary, the diagram times and the read-only profile export. |
 | [Shared responses 122–161](../tools/gesture_lab/engine.py#L122-L161) | Collect actions once. Apply the original veto only to the ordinary stream, then score the same observations for each instruction. |
-| [Dispatch 534–569](../source/extensions/isaacsim.robot.policy.examples/isaacsim/robot/policy/examples/interactive/humanoid/facial_locomotion_integration.py#L534-L569), [scoring 167–262](../source/extensions/isaacsim.robot.policy.examples/isaacsim/robot/policy/examples/interactive/humanoid/eye_study.py#L167-L262) and [report 121–190](../tools/gesture_lab/study_report.py#L121-L190) | Run the original after dispatch. Count its responses on the displayed schedule, retain four scalar fields per cue and render each pair with its own delay. |
+| [Dispatch 550–588](../source/extensions/isaacsim.robot.policy.examples/isaacsim/robot/policy/examples/interactive/humanoid/facial_locomotion_integration.py#L550-L588), [scoring 224–309](../source/extensions/isaacsim.robot.policy.examples/isaacsim/robot/policy/examples/interactive/humanoid/eye_study.py#L224-L309) and [report 134–203](../tools/gesture_lab/study_report.py#L134-L203) | Run the original after dispatch. Count its responses on the displayed schedule, retain four scalar fields per cue and render each pair with its own delay. |
+| [Selection 10–38](../source/extensions/isaacsim.robot.policy.examples/isaacsim/robot/policy/examples/interactive/humanoid/eye_follow_up.py#L10-L38), [schedule 174–209](../source/extensions/isaacsim.robot.policy.examples/isaacsim/robot/policy/examples/interactive/humanoid/eye_study.py#L174-L209) and [repeat report 206–330](../tools/gesture_lab/study_report.py#L206-L330) | Choose retries and controls once, preserve their source numbers through shuffling and report recoveries separately. |
 | [facial_locomotion.py 144–157](../source/extensions/isaacsim.robot.policy.examples/isaacsim/robot/policy/examples/interactive/humanoid/facial_locomotion.py#L144-L157) and [361–386](../source/extensions/isaacsim.robot.policy.examples/isaacsim/robot/policy/examples/interactive/humanoid/facial_locomotion.py#L361-L386) | Default off, reject incompatible modes and clear per-turn evidence on reset. |
 | [915–939](../source/extensions/isaacsim.robot.policy.examples/isaacsim/robot/policy/examples/interactive/humanoid/facial_locomotion.py#L915-L939) and [997–1016](../source/extensions/isaacsim.robot.policy.examples/isaacsim/robot/policy/examples/interactive/humanoid/facial_locomotion.py#L997-L1016) | Apply start and release markers, remember competing lid tension and accumulate time between strong readings. |
-| [1402–1408](../source/extensions/isaacsim.robot.policy.examples/isaacsim/robot/policy/examples/interactive/humanoid/facial_locomotion.py#L1402-L1408) and [1140–1175](../source/extensions/isaacsim.robot.policy.examples/isaacsim/robot/policy/examples/interactive/humanoid/facial_locomotion.py#L1140-L1175) | Separate eye freshness from full-face confirmation, test the deadline and rearm after a withheld turn. |
+| [1408–1414](../source/extensions/isaacsim.robot.policy.examples/isaacsim/robot/policy/examples/interactive/humanoid/facial_locomotion.py#L1408-L1414) and [1140–1181](../source/extensions/isaacsim.robot.policy.examples/isaacsim/robot/policy/examples/interactive/humanoid/facial_locomotion.py#L1140-L1181) | Separate eye freshness from full-face confirmation, test the deadline and rearm after a withheld turn. |
 | [turn_experiment.py 27–63](../tools/gesture_lab/turn_experiment.py#L27-L63) and [66–113](../tools/gesture_lab/turn_experiment.py#L66-L113) | Score the verified controller independently of the prior veto. Pair successful latencies and keep pulse totals separate. |
 | [116–147](../tools/gesture_lab/turn_experiment.py#L116-L147) and [150–200](../tools/gesture_lab/turn_experiment.py#L150-L200) | Build the fixed grid and deadline peaks, then perturb the shared clock and count sampled pulses. |
 | [turn_report.py 14–76](../tools/gesture_lab/turn_report.py#L14-L76), [78–120](../tools/gesture_lab/turn_report.py#L78-L120) and [123–168](../tools/gesture_lab/turn_report.py#L123-L168) | Format paired delays, draw the fixed grid with exact counts, and render both timing tables in the terminal and HTML. |

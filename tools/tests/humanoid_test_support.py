@@ -182,7 +182,10 @@ EYE_CALIBRATION = importlib.util.module_from_spec(_eye_calibration_spec)
 sys.modules[_eye_calibration_spec.name] = EYE_CALIBRATION
 _eye_calibration_spec.loader.exec_module(EYE_CALIBRATION)
 EYE_RETRY = load_source("interactive/humanoid/eye_retry.py")  # Exercise production retry timing without XR.
-EYE_STUDY = load_source("interactive/humanoid/eye_study.py", Counter=Counter)  # Test real cue timing.
+EYE_FOLLOW_UP = load_source("interactive/humanoid/eye_follow_up.py")  # Load the production selection policy.
+EYE_STUDY = load_source(
+    "interactive/humanoid/eye_study.py", Counter=Counter, select_follow_up=EYE_FOLLOW_UP.select_follow_up
+)  # Test the same study and optional retest used in the anchored scene.
 FACIAL_LOCOMOTION = load_source(
     "interactive/humanoid/facial_locomotion.py",
     Real=Real,

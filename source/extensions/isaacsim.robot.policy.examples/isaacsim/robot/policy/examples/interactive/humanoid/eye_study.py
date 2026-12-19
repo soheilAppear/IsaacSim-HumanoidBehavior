@@ -8,6 +8,8 @@ import math  # Refuse to measure a hold across an invalid clock.
 import random  # Shuffle locally without changing the scene or policy's random state.
 from collections import Counter  # Keep counts of categorical recognition gates, never the underlying signals.
 
+from .eye_follow_up import select_follow_up  # The plan uses completed outcomes only, never live weights.
+
 _EXPECTED = {  # The controller never receives this answer key.
     "squint": "forward",  # Only a confirmed Forward preview counts.
     "wink_left": "turn_left",  # The robot turns toward the closed eye.
@@ -123,8 +125,16 @@ class EyeStudy:
     """
 
     def __init__(
-        self, neutral_s: float, max_gap_s: float, *, seed: int | None = None, compare_original: bool = False
+        self,
+        neutral_s: float,
+        max_gap_s: float,
+        *,
+        seed: int | None = None,
+        compare_original: bool = False,
+        follow_up: bool = False,
     ) -> None:
+        if follow_up and not compare_original:  # A retry must retain evidence from both verification streams.
+            raise ValueError("A follow-up requires the paired turn study.")
         rng = random.Random(seed)  # Use a private generator; deterministic tests supply their own seed.
         block = list(_EXPECTED)  # Each cue appears exactly once per block.
         rng.shuffle(block)  # Avoid beginning every run with a squint.
@@ -135,6 +145,9 @@ class EyeStudy:
         self._trial = _Trial(self._order[0])  # Do not reveal the first cue before the initial baseline.
         self._original = _Trial(self._trial.prompt) if compare_original else None  # No second schedule or panel.
         self._rows: list[dict] = []  # This run is bounded to ten aggregate rows.
+        self._retest_rng = rng if follow_up else None  # Keep the initial ten cues identical across modes.
+        self._plan: list[tuple[int, str]] = []  # Select sources only after the final primary release.
+        self._extra: list[dict] = []  # Link at most three repeats without changing either primary total.
         self._last_poll = self._last_fresh = self._sequence = None  # A cached poll cannot establish coverage.
         self._start = self._quiet = None  # Record phase entry and uninterrupted relaxation separately.
         self.phase = self.cue = "relax"  # The first visible instruction is always neutral.
@@ -142,7 +155,7 @@ class EyeStudy:
 
     def status(self) -> dict:
         """Expose copies so reading a score cannot change an ongoing trial."""
-        return {
+        summary = {
             "phase": self.phase,  # Distinguish guided activity from final feedback.
             "cue": self.cue,  # The current preauthored display key only.
             "reason": self._reason,  # Explain a stopped run without leaking paths or sensor data.
@@ -150,6 +163,50 @@ class EyeStudy:
             "unexpected": sum(row["unexpected"] is not None for row in self._rows),  # Count trials, not ticks.
             "results": [dict(row) for row in self._rows],  # Rows contain only immutable scalars.
         }
+        if self._retest_rng is not None:  # Old studies keep their existing public shape.
+            summary["follow_up"] = {  # Do not expose future instructions or the current trial's role.
+                "planned": len(self._plan),  # An interruption cannot turn an unseen cue into a failure.
+                "results": [dict(row) for row in self._extra],  # Keep caller edits out of the live score.
+                **self._extra_counts(),  # The panel and the terminal share one definition of recovery.
+            }
+        return summary  # A partially completed retest still has a full primary result.
+
+    def _extra_counts(self) -> dict[str, int]:
+        """Score successful retries, preserved controls and all new wrong actions independently."""
+        return {
+            "recovered": sum(row["matched"] and row["role"] == "retry" for row in self._extra),  # Missed before.
+            "retained": sum(row["matched"] and row["role"] == "control" for row in self._extra),  # Clean before.
+            "unexpected": sum(row["unexpected"] is not None for row in self._extra),  # Include lost controls.
+        }
+
+    def _finish_trial(self, row: dict, now: float) -> None:
+        """Lock the primary result before scheduling any fresh, role-hidden attempts."""
+        if len(self._rows) < len(self._order):  # The first ten observations always follow the same protocol.
+            self._rows.append(row)  # Commit once, after the complete release opportunity.
+            if len(self._rows) == len(self._order) and self._retest_rng is not None:
+                self._plan = select_follow_up(self._rows)  # Never reschedule based on a repeat's outcome.
+                self._retest_rng.shuffle(self._plan)  # Do not always present the failed gesture first.
+        else:  # Never let a successful retest rescue an earlier error.
+            source, role = self._plan[len(self._extra)]  # Bind the result to its displayed instruction.
+            self._extra.append(dict(row, source=source, role=role))  # Expose the role only after release.
+        if len(self._rows) < len(self._order):  # Continue the unchanged two-block schedule.
+            prompt = self._order[len(self._rows)]  # Count only primary outcomes here.
+        elif len(self._extra) < len(self._plan):  # Every repeat has its own preceding neutral reference.
+            source, _ = self._plan[len(self._extra)]  # Both roles receive exactly the same instructions.
+            prompt = self._rows[source - 1]["prompt"]  # Source numbers in reports begin at one.
+        else:  # A perfect run or a run without eligible misses ends after ten prompts.
+            self._enter("complete", now)  # Preserve the final observations until the next explicit restart.
+            self._pages = [f"score_{sum(r['matched'] for r in self._rows)}"]  # Always out of ten.
+            self._pages.append(f"wrong_{sum(r['unexpected'] is not None for r in self._rows)}")  # Primary only.
+            if self._extra:  # With no retry opportunity, never show a misleading zero recovered.
+                totals = self._extra_counts()  # No need to rescore on every idle display tick.
+                self._pages.extend((f"recovered_{totals['recovered']}", f"extra_wrong_{totals['unexpected']}"))
+            self.cue = self._pages[0]  # Keep the original result first.
+            return
+        self._trial = _Trial(prompt)  # Never carry evidence across trials or blocks.
+        if self._original is not None:  # Reset accumulators, preserving both recognizers' histories.
+            self._original = _Trial(prompt)  # Share only the cue and its clock.
+        self._enter("relax", now)  # Start a fresh neutral window even if the previous trial released cleanly.
 
     def interrupt(self, reason: str) -> None:
         """Require a deliberate FACE restart after a gap or change of input owner."""
@@ -197,15 +254,7 @@ class EyeStudy:
                     original_onset_ms=self._original.onset_ms,  # Compare first correct commands on the same clock.
                     original_longest_ms=round(self._original.longest_s * 1000),  # Preserve short holds as well.
                 )
-            self._rows.append(row)  # Save one bounded observation per displayed instruction.
-            if len(self._rows) == len(self._order):  # Finish exactly once.
-                self._enter("complete", now)  # Retain totals until an explicit restart.
-                self.cue = f"score_{self.status()['matched']}"  # Display the score immediately.
-            else:
-                self._trial = _Trial(self._order[len(self._rows)])  # Do not carry evidence across instructions.
-                if self._original is not None:  # Clear paired scoring while preserving both controllers' history.
-                    self._original = _Trial(self._trial.prompt)  # Follow the next displayed instruction exactly.
-                self._enter("relax", now)  # Require another independent neutral interval.
+            self._finish_trial(row, now)  # Keep primary and follow-up denominators independent.
 
     def observe(
         self,
@@ -224,10 +273,8 @@ class EyeStudy:
             self.interrupt("clock")  # A backward timestamp cannot establish a hold.
             return
         self._last_poll = now  # Compare even polls that reuse the previous eye packet.
-        if self.phase == "complete":  # Rotate the two preauthored summaries on the existing display clock.
-            key = "wrong" if int((now - self._start) / 2) % 2 else "score"  # Allow two seconds per label.
-            count = sum(bool(row["unexpected"]) if key == "wrong" else row["matched"] for row in self._rows)
-            self.cue = f"{key}_{count}"  # Do not start collecting more data after completion.
+        if self.phase == "complete":  # Rotate the preauthored summaries on the existing display clock.
+            self.cue = self._pages[int((now - self._start) / 2) % len(self._pages)]  # Two seconds per result.
             return
         if not diagnostic["valid"] or command.state in ("fault", "unavailable") or any(command.velocity):
             self.interrupt("input")  # Only a valid, motionless preview can support a result.

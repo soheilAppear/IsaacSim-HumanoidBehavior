@@ -1148,7 +1148,13 @@ class FacialLocomotion:
         if verify and fresh_eyes:  # Neither partial fields nor repeated reads can prove or erase an overlap.
             self._observe_turn(desired, values, now_s)  # Keep the independent eye and whole-face clocks separate.
         if not fresh:  # As before, the selected full-face or eye-only clock must also advance.
-            return self._publish("confirming", "Waiting for a fresh expression sample", target=desired)
+            # A conflicting eye pair can end an active hold before the mouth completes the new face sample.
+            return self._publish(
+                "confirming",
+                "Waiting for a fresh expression sample",
+                target=desired,  # A pending direction has no velocity.
+                stop_immediately=old_action is not None,  # Clear the old filter without starting the new timer.
+            )
         elapsed = now_s - self._candidate_since_s
         post_blink_wink = self._blink_blocked and desired.startswith("turn")
         confirmation_s = self._confirmation_for(desired)

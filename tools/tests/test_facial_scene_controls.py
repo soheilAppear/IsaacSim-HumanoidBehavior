@@ -292,6 +292,22 @@ class TestFacialSceneControls(unittest.TestCase):
         self.assertEqual(self.eye_label("Phase"), "HOLD A SQUINT")  # Keep the original instruction visible.
         self.assertNotIn("turn_withheld", FACE.FacialControlsScene._EYE_BLOCKERS)  # Instance-local labels only.
 
+    def test_follow_up_meshes_are_bounded_and_specific_to_the_paired_scene(self) -> None:
+        """Author only supported labels on the optional panel and never rebuild them in a tracking tick."""
+        flags = {"G1_FACE_VERIFY_TURNS": "1", "G1_FACE_FOLLOW_UP": "1"}  # Both opt-ins at construction.
+        with patch.dict(os.environ, flags):  # Leave global settings and ordinary preview unaffected.
+            self.create_study_panel()  # Resolve all bitmap glyphs on an in-memory stage.
+        self.scene.update_face_toggle(True, 0.0)  # Only an enabled preview may show these pages.
+        changes = self.observe_changes()  # Start monitoring after mesh construction.
+        for count in range(4):  # There are at most three distinct movement requests.
+            for key, label in (("recovered", "RECOVERED"), ("extra_wrong", "EXTRA WRONG")):
+                cue = f"{key}_{count}"  # Echo the live protocol's actual lookup key.
+                self.scene.update_eye_diagnostics(self.eye_diagnostics(study_cue=cue), now_s=1.0 + count / 100)
+                self.assertEqual(self.eye_label("Phase"), f"{count} {label}")  # Check selected USD geometry.
+                self.assertNotIn(cue, FACE.FacialControlsScene._STUDY_CUES)  # Never mutate the common table.
+        self.assertNotIn("recovered_4", self.scene._STUDY_CUES)  # No fabricated fourth retry.
+        self.assertFalse(any(resync for resync, _ in changes))  # Merely switch the preauthored selections.
+
     def test_study_cues_require_opted_in_preview(self) -> None:
         """No study meshes or cue selection in ordinary preview or physical mode."""
         for physical in (False, True):  # Ordinary preview exists before the explicit live-mode opt-in.

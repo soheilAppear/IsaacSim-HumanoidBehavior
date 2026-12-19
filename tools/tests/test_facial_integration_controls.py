@@ -47,6 +47,7 @@ class TestFacialIntegrationControls(unittest.TestCase):
             "G1_FACE_RETRY_PREVIEW": "0",  # Keep unrelated tests independent of the launcher's opt-in.
             "G1_FACE_STUDY_PREVIEW": "0",  # Isolate the guided check from any inherited launcher setting.
             "G1_FACE_VERIFY_TURNS": "0",  # Use ordinary confirmation except in the explicit comparison.
+            "G1_FACE_FOLLOW_UP": "0",  # Isolate tests from a previously requested retest.
             "G1_FACE_MODE": "hold",
             "G1_FACE_FORWARD_GESTURE": "jaw",
             "G1_FACE_CALIBRATION_FILE": "",
@@ -333,7 +334,8 @@ class TestFacialIntegrationControls(unittest.TestCase):
                     status = self.ex.start_facial_eye_calibration()
                 self.assertEqual(status["mode"], "full")
                 self.assertEqual(status["state"], "running")
-                start.assert_called_once_with(now_s=self.time)
+                retained = profile["overrides"] if profile_state == "valid" else None  # No unusable fallback.
+                start.assert_called_once_with(now_s=self.time, fallback_overrides=retained)  # Preserve full mode.
                 self.assertFalse(face.enabled)
                 self.assert_zero_buffers()
                 face.cancel_calibration()
@@ -361,7 +363,7 @@ class TestFacialIntegrationControls(unittest.TestCase):
             status = face.calibration.status()
             self.assertEqual(status["mode"], "full")
             self.assertEqual(status["state"], "running")
-            start.assert_called_once_with(now_s=self.time)
+            start.assert_called_once_with(now_s=self.time, fallback_overrides=face._eye_profile["overrides"])
             self.assertFalse(face.enabled)
             self.assert_zero_buffers()
 
@@ -527,6 +529,7 @@ class TestFacialIntegrationControls(unittest.TestCase):
                     saved_partial = path.read_text(encoding="utf-8")
                     partial = json.loads(saved_partial)
                     self.assertEqual(partial["wink_fit"]["source"], "labeled_samples")
+                    self.assertEqual(partial["wink_fit"]["wink_hold_s"], status["summary"]["wink_hold_s"])
                     for key, value in status["summary"]["validated_wink_overrides"].items():
                         self.assertEqual(getattr(face.controller.config, key), value)
                         self.assertEqual(partial["overrides"][key], value)
@@ -2023,6 +2026,21 @@ class TestFacialIntegrationControls(unittest.TestCase):
         self.assertTrue(status["practice_study"]["verify_turns"])  # Preserve it in the bounded result.
         self.assertIsNone(status["retry_coach"])  # Do not combine optional rules.
 
+    def test_follow_up_only_observes_a_paired_anchored_study(self) -> None:
+        """An inherited follow-up flag alone cannot extend the ten-cue protocol."""
+        for verify in ("0", "1"):  # Route the same request through both ten-cue variants.
+            self.use_retry_preview(
+                G1_FACE_STUDY_PREVIEW="1", G1_FACE_VERIFY_TURNS=verify, G1_FACE_FOLLOW_UP="1"
+            )  # Enable actual FACE dispatch with the preview's synthetic receiver.
+            status = self.ex.facial_locomotion_status()  # Read the first valid neutral observations.
+            study = status["practice_study"]  # Only the paired study can add the extra section.
+            self.assertEqual("follow_up" in study, verify == "1")  # No ordinary preview regression.
+            if verify == "1":
+                self.assertEqual(study["follow_up"]["planned"], 0)  # Never schedule from partial evidence.
+                self.assertEqual(study["follow_up"]["results"], [])  # New sessions start without old scores.
+            self.assertIsNone(status["retry_coach"])  # Never mix advisory hints and graded retests.
+            self.assert_zero_buffers()  # No additional velocity channel.
+
     def test_original_preview_receives_the_same_polls_without_driving_the_panel_or_robot(self) -> None:
         """A disputed closure should cause a turn only in the undisplayed comparison."""
         self.use_retry_preview(G1_FACE_STUDY_PREVIEW="1", G1_FACE_VERIFY_TURNS="1")  # Both anchored controls.
@@ -2562,6 +2580,42 @@ class TestFacialIntegrationControls(unittest.TestCase):
         self.assertTrue(self.ex.g1.forward.call_args.kwargs["defer_body_efforts"])
         self.assertGreater(float(self.ex.g1.forward.call_args.args[1][0]), 0)
         self.assertIsNone(self.ex._articulation_health_fault)
+
+    def test_turn_request_clears_filtered_forward_on_the_first_complete_eye_pair(self) -> None:
+        """A lagging mouth update must not leave the old walking request in the host filter."""
+        from test_face_tracking_input_controls import eye_frame, frame  # Use genuine Steam Link field groups.
+
+        face = self.ex._facial_input  # Retain the real dispatcher, command writer and movement buffers.
+        receiver = FACIAL_INPUT.SteamLinkFaceInput(require_squint=True)  # No socket or receiver thread.
+        packet = b""  # The synthetic sender chooses a complete packet before each input update.
+
+        def poll(*, now_s: float) -> FACIAL_INPUT.FaceTrackingSample:
+            self.assertTrue(receiver.ingest_packet(packet, now_s=now_s))  # Advance only the reported regions.
+            return receiver.snapshot(now_s=now_s)  # A recent lower face can remain valid after an eye update.
+
+        face.receiver.poll.side_effect = poll  # Replace transport alone.
+        face.controller = self.make_example(G1_FACE_FORWARD_GESTURE="squint")._facial_input.controller
+        self.ex._teleop_input_dt = 0.05  # Moving mode uses the input callback period for filtering.
+        for split in (False, True):  # Both packet orders should zero the same host buffers in one tick.
+            with self.subTest(split=split):
+                face.set_enabled(True)  # Discard any pending gestures from the other case.
+                packet = frame(LidTightenerL=0.0, LidTightenerR=0.0)  # Open eyes and a fresh quiet mouth.
+                for _ in range(4):  # Complete the initial neutral interval.
+                    self.tick()
+                packet = frame(LidTightenerL=0.8, LidTightenerR=0.8)  # Start a normal bilateral squint.
+                for _ in range(14):  # Allow time for recognition and a nonzero filtered command.
+                    command = self.tick()
+                    self.ex._smooth_base_command(self.ex._controller_command, 0.005)  # Filter actual intent.
+                self.assertEqual(command.target, "forward")  # The old gesture must be active.
+                self.assertGreater(float(self.ex._base_command[0]), 0.05)  # A stale filtered tail is measurable.
+                encode = eye_frame if split else frame  # Vary only the mouth update.
+                packet = encode(EyesClosedR=0.85, LidTightenerL=0.8, LidTightenerR=0.8)  # Wink during the squint.
+                pending = self.tick()  # Dispatch before the next filtered update.
+                self.assertEqual((pending.state, pending.target), ("confirming", "turn_right"))
+                self.assert_zero_buffers()  # An ordinary zero request alone would leave the old filter nonzero.
+                self.ex._smooth_base_command(self.ex._controller_command, 0.005)  # Match the next physics step.
+                self.assert_zero_buffers()  # The new turn has not been confirmed yet.
+                self.assertIsNone(self.ex._articulation_health_fault)  # Confirm that this was a normal stop.
 
 
 if __name__ == "__main__":

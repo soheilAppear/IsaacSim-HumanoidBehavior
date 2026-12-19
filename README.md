@@ -24,6 +24,7 @@ operating the project does not require building the whole simulator.
 [Setup and controls](HUMANOID_VR_CONTROL.md) ·
 [Gaze and squint walkthrough](docs/gaze-and-squint.md) ·
 [Ten-cue headset check](docs/gesture-study.md) ·
+[Calibration timing experiment](docs/hold-audit.md) ·
 [Turn verification and timing results](docs/turn-verification.md) ·
 [Squint and wink experiments](docs/gesture-lab.md) ·
 [Gesture practice and retries](docs/gesture-recovery.md) ·
@@ -47,11 +48,22 @@ before it. The robot stays anchored. Use one of these starting points.
 | --- | --- |
 | Scripted example without a headset | `python -B tools/run_eye_study.py --demo --html output/eye_study/demo.html` |
 | See both decisions on a single scripted squint | `python -B tools/run_eye_study.py --demo --verify-turns --html output/eye_study/paired.html` |
+| Repeat a missed command with a previously successful control | `python -B tools/run_eye_study.py --demo --verify-turns --follow-up --html output/eye_study/retest.html` |
+| Compare identical samples in two orders | `python -B tools/run_eye_study.py --audit-holds --html output/eye_study/holds.html` |
 | Measure missed winks and false turns at eight rates | `python -B tools/run_eye_study.py --compare-turns --html output/eye_study/turns.html` |
 | Vary the closure of one eye at a time | `python -B tools/run_eye_study.py --map-closures --html output/eye_study/closures.html` |
 | Guided practice after [VR setup](#start-the-humanoid-in-preview) | `.\tools\launch_gesture_study.bat` |
 | Compare on the same headset packets in anchored preview | `.\tools\launch_gesture_study.bat --verify-turns` |
+| Include a separately scored [follow-up](docs/gesture-study.md#optional-follow-up) | `.\tools\launch_gesture_study.bat --verify-turns --follow-up` |
 | Inspect the completed exercise while the scene is still open | `python -B tools/run_eye_study.py --live` |
+
+**Why can calibration pass while a wink does nothing?** At 20 Hz, four
+consecutive strong samples span just 150 ms. A gesture can look strong
+in 80% of samples and still break before confirmation. Calibration now
+times each wink and rejects sustained Forward requests in blink, neutral
+and wink captures. On [96 scripted replays](docs/hold-audit.md), agreement
+between calibration and ordinary preview rose from **59/96 to 96/96**.
+These cases isolate packet order. They cannot estimate wearer accuracy.
 
 **What causes an unwanted turn?** In [320 scripted trials](docs/gesture-study.md#reproducible-comparison),
 removing the gaze ray alone left FACE results unchanged. A short closure
@@ -76,6 +88,11 @@ reason it stays **opt-in and preview-only**. Long closures can still turn.
 The [timing results](docs/turn-verification.md#uneven-polling) include
 uneven sampling, delays and pulses that begin between polls.
 
+**What happens on a second attempt?** In the optional follow-up, a clean
+second squint produced Forward and a repeated right wink still turned.
+The original score stayed **9/10**. Repeating the same disputed squint
+still missed Forward. Both outcomes are covered by [replay tests](tools/tests/test_gesture_study_follow_up_controls.py).
+
 **If one wink works better than the other**, open the
 [closure map](docs/turn-verification.md#change-one-eye-at-a-time).
 It varies the opposite eye while holding the wink constant, then tests
@@ -87,7 +104,10 @@ where the controller changes its decision.
 The [recognition fixes](docs/gesture-study.md#other-fixes-in-this-revision)
 cover split blink and wink packets, gestures between calibration samples,
 and older profiles that could trigger Forward or a turn at carrying rest.
-**1,660 offline humanoid tests and 119 EEG tests passed locally.**
+On direction changes, the old gaze or FACE command now brakes to zero
+before the opposite direction accelerates. An eye update that conflicts
+with an active facial command stops it even when the mouth update arrives later.
+**1,698 offline humanoid tests and 119 EEG tests passed locally.**
 Scripted Isaac Sim 6.1 checks covered the guided study, six facial walking
 directions, four gaze directions and two carton deliveries. Headset fit,
 real expression accuracy and physical grasp quality still need direct checks.
@@ -816,8 +836,11 @@ prepare**. The whole sequence takes about **47 seconds**.
 | 5 | Small easy squint | Gently narrow both eyes for 4 s at an effort you could sustain while walking. |
 
 During the blink prompt, let both eyes reopen between ordinary blinks. This
-phase accepts fresh readings at up to 120 Hz so brief closures can be captured.
-The four steady-expression phases use a 30 Hz limit.
+phase fits amplitudes at up to 120 Hz so brief closures can be captured.
+The four steady-expression phases fit at up to 30 Hz. Timing checks use
+every fresh eye pair, including interruptions between those samples.
+Each wink must stay distinct long enough for its own confirmation delay.
+An unintended Forward during a blink or wink calls for another calibration.
 
 To cancel, look away from the button with valid gaze for **0.3 seconds**, then
 look at **CANCEL** for **1.5 seconds**. An interrupted fixation restarts the

@@ -199,6 +199,12 @@ class FacialControlsScene(GazeControlsScene):
         self._study_preview = self.preview and os.environ.get("G1_FACE_STUDY_PREVIEW", "").strip() == "1"
         if self._study_preview and os.environ.get("G1_FACE_VERIFY_TURNS", "").strip() == "1":
             self._EYE_BLOCKERS = {**self._EYE_BLOCKERS, "turn_withheld": "TURN BLOCKED RELAX"}  # Bitmap letters.
+            if os.environ.get("G1_FACE_FOLLOW_UP", "").strip() == "1":  # No extra meshes in normal preview.
+                self._STUDY_CUES = {  # Only the three distinct positive prompts can recur.
+                    **self._STUDY_CUES,  # Reuse identical prompts so the panel does not reveal their roles.
+                    **{f"recovered_{n}": f"{n} RECOVERED" for n in range(4)},  # Successful retries only.
+                    **{f"extra_wrong_{n}": f"{n} EXTRA WRONG" for n in range(4)},  # Include controls too.
+                }
 
     @property
     def eye_display_distance_m(self) -> float:

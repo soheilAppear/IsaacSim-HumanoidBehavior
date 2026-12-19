@@ -31,16 +31,24 @@ def _pose(cue: str, elapsed: float, spike: bool) -> tuple[float, ...]:
     return _POSES.get(cue, _REST)  # All other signals remain identical across conditions.
 
 
-def replay(config: FacialLocomotionConfig, hz: int, *, spike: bool, hide_ray: bool, seed: int = 42) -> dict:
+def replay(
+    config: FacialLocomotionConfig,
+    hz: int,
+    *,
+    spike: bool,
+    hide_ray: bool,
+    seed: int = 42,
+    follow_up: bool = False,
+) -> dict:
     """Respond to each visible instruction with independently controlled facial and gaze inputs."""
     stream = PreviewStream(config)  # One controller timeline across all ten responses.
     baseline = PreviewStream(replace(config, verify_turns=False)) if config.verify_turns else None  # Preview only.
     study = EyeStudy(  # Match the visible schedule across conditions and any comparison stream.
-        config.neutral_s, config.max_sample_age_s, seed=seed, compare_original=config.verify_turns
+        config.neutral_s, config.max_sample_age_s, seed=seed, compare_original=config.verify_turns, follow_up=follow_up
     )
     previous = None  # Detect label transitions after the controller has published its command.
     squints = 0  # The second squint is always an unmodified within-run reference.
-    for tick in range(1, 130 * hz + 1):  # Bound even a badly mismatched profile or a broken schedule.
+    for tick in range(1, (165 if follow_up else 130) * hz + 1):  # Allow up to three extra independent prompts.
         cue = study.cue  # Only this external stimulus generator receives the current instruction.
         if cue != previous:  # Start the response clock when an instruction first becomes visible.
             previous, entered = cue, tick - 1  # The previous poll displayed the new label.
@@ -53,17 +61,19 @@ def replay(config: FacialLocomotionConfig, hz: int, *, spike: bool, hide_ray: bo
             "t": tick / hz,  # Use elapsed seconds instead of a frame counter for confirmation.
         }
         command, diagnostic, now, _, _ = stream.step(frame)  # Run the production state machine exactly once.
-        ray = not (hide_ray and cue == "squint")  # Remove gaze only during both squint instructions.
+        ray = not (hide_ray and cue == "squint")  # Include every squint, even a separately graded retest.
         original = baseline.step(frame)[0] if baseline else None  # Compare the same samples on the same cue clock.
         study.observe(command, diagnostic, now, tick, ray, original=original)  # Only one command drives the score.
         if study.phase == "interrupted":  # An unarmed baseline cannot count as a successful negative control.
             raise ValueError(f"Exercise stopped ({study.status()['reason']}). Check the profile in anchored preview.")
         if study.phase == "complete":  # Return only the same bounded summary visible from Isaac.
             return {**study.status(), "verify_turns": config.verify_turns}  # Label the choice as the host does.
-    raise RuntimeError("The ten-prompt rehearsal did not finish within its time limit.")
+    raise RuntimeError("The rehearsal did not finish within its time limit.")
 
 
-def experiment(profile: Path | None, *, rates: tuple[int, ...] = RATES, verify_turns: bool = False) -> dict:
+def experiment(
+    profile: Path | None, *, rates: tuple[int, ...] = RATES, verify_turns: bool = False, follow_up: bool = False
+) -> dict:
     """Run matched 2 × 2 comparisons and retain one detailed example and a table of paired differences."""
     config, evidence = load_config(profile, as_launched=True)  # Use the launcher's migration rules without writes.
     config = replace(config, verify_turns=verify_turns)  # Mirror the explicit study choice on both gaze conditions.
@@ -72,9 +82,13 @@ def experiment(profile: Path | None, *, rates: tuple[int, ...] = RATES, verify_t
     for hz in rates:  # Use a common seed within and across all comparisons.
         counts = []  # Store matched and unexpected trial counts in the displayed condition order.
         for spike in (False, True):  # Change the first squint only, then repeat the same gaze intervention.
-            visible = replay(config, hz, spike=spike, hide_ray=False)  # Continuous gaze availability.
-            missing = replay(config, hz, spike=spike, hide_ray=True)  # Same expression timing, both squints lose gaze.
-            for left, right in zip(visible["results"], missing["results"], strict=True):  # Pair by actual cue order.
+            visible = replay(config, hz, spike=spike, hide_ray=False, follow_up=follow_up)  # Continuous gaze.
+            missing = replay(config, hz, spike=spike, hide_ray=True, follow_up=follow_up)  # Identical face samples.
+            pairs = zip(visible["results"], missing["results"], strict=True)  # Pair the fixed ten by cue order.
+            extras = ()  # A standard ten-prompt run has no follow-up evidence.
+            if follow_up:  # Check identical selection, ordering, scoring and timing on the new trial rows too.
+                extras = zip(visible["follow_up"]["results"], missing["follow_up"]["results"], strict=True)
+            for left, right in (*pairs, *extras):  # At most thirteen rows, always using the same seed.
                 differences = {key for key in left if left[key] != right[key]}  # Compare every derived field.
                 expected = {"ray_missing", "ray_delta_pp"} if left["prompt"] == "squint" else set()
                 if differences != expected:  # Detect both recognition changes and failure to capture the intervention.

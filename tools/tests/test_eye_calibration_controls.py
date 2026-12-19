@@ -148,6 +148,10 @@ class TestEyeCalibrationControls(unittest.TestCase):
         for i, row in enumerate(rows):
             row.update(EyesClosedR=0.05 if i < 8 else 0.40, EyesClosedL=0.30 if i >= 50 else 0.012)
         measured["right_wink"] = rows
+        with self.assertRaisesRegex(CALIBRATION.EyeCalibrationError, "Forward"):
+            CALIBRATION.fit_eye_calibration(measured)  # The first eight tight pairs span 7 × 4/53 seconds.
+        for row in rows[:8]:  # Keep the inconsistent closure onset without an unintended bilateral effort.
+            row["LidTightenerL"] = 0.05  # Weak closure alone still permits the later clear hold.
         result = CALIBRATION.fit_eye_calibration(measured)
         cfg = result["overrides"]
         self.assertEqual(sum(CALIBRATION._wink_detected(row, cfg, "right") for row in rows), 42)
@@ -227,11 +231,16 @@ class TestEyeCalibrationControls(unittest.TestCase):
                     self.assertAlmostEqual(status["summary"]["squint_hold_s"], 0.40)
 
     def _guided_at_rate(
-        self, hz: int, edit: Callable[[SimpleNamespace, str, int], None], *, refresh: bool = False
+        self,
+        hz: int,
+        edit: Callable[[SimpleNamespace, str, int], None],
+        *,
+        refresh: bool = False,
+        fallback: dict | None = None,
     ) -> dict:
         """Place brief events at exact receiver ticks relative to each capture window."""
         retained = CALIBRATION.fit_eye_calibration(captures())["overrides"] if refresh else None  # Reuse fitted turns.
-        self.session.start(now_s=0.0, retained_overrides=retained)  # Start each replay with an empty buffer.
+        self.session.start(now_s=0.0, retained_overrides=retained, fallback_overrides=fallback)  # New session.
         tick = 0  # Integer ticks avoid drifting across the preparation boundary.
         for phase, preparation, duration in self.session._phases:  # Exercise both full and refresh schedules.
             for index in range(1 - int(preparation * hz), int(duration * hz) + 1):  # Include each transition poll.
@@ -249,10 +258,179 @@ class TestEyeCalibrationControls(unittest.TestCase):
                 state = self.session.update(sample, now_s=now)  # Drive the real guided capture logic.
                 if not self.session.active:  # Return the first terminal diagnosis, including early failure.
                     self.assertFalse(self.session._evidence)  # No raw eye pairs may survive completion or failure.
-                    self.assertFalse(self.session._squint_times)  # Per-packet timestamps stay private to capture.
-                    self.assertFalse(self.session._squint_breaks)  # Each new hold starts with a clean history.
+                    self.assertFalse(self.session._evidence_times)  # Per-packet timestamps stay private to capture.
+                    self.assertFalse(self.session._evidence_breaks)  # Each new hold starts with a clean history.
+                    self.assertIsNone(self.session._fallback_overrides)  # Release the temporary mixed-fit reference.
                     return state
         self.fail("Calibration did not finish on schedule")  # A timing bug must not silently skip assertions.
+
+    def test_scattered_peak_percentage_does_not_establish_a_wink(self) -> None:
+        """Four of five high rows at 20 Hz never give more than 150 ms of uninterrupted support."""
+        for side in ("left", "right"):  # Exercise both independent confirmation delays.
+            phase = f"{side}_wink"  # Use an otherwise ordinary five-prompt capture.
+            with self.subTest(side=side):
+                measured = captures()  # Reset the other side to a long valid hold.
+                for index in range(2, 80, 5):  # Break every run before even the shorter 180 ms deadline.
+                    measured[phase][index] = values("neutral")  # Release both eyes and both lids.
+                with self.assertRaisesRegex(CALIBRATION.EyeCalibrationError, "through confirmation") as failure:
+                    CALIBRATION.fit_eye_calibration(measured)  # An 80% acceptance rate alone used to pass.
+                self.assertEqual(failure.exception.phase, phase)  # Ask to repeat the correct eye.
+                self.assertNotIn("validated_wink_overrides", failure.exception.summary)  # No partial fit.
+                accepted = CALIBRATION.fit_eye_calibration(measured, wink_delays=(0.15, 0.15, 0.50))
+                self.assertAlmostEqual(accepted["summary"]["wink_hold_s"][side], 0.15)  # Inclusive boundary.
+
+    def test_guided_wink_timing_uses_each_fresh_pair_and_the_active_delays(self) -> None:
+        """Interrupt a wink between fitting ticks with a dip, invalid packet or harmless cached poll."""
+        for side in ("left", "right"):  # Use a longer delay than the 115 ms available after a dip.
+            for kind in ("dip", "invalid", "duplicate"):
+                with self.subTest(side=side, kind=kind):
+                    self.session = CALIBRATION.EyeCalibration(wink_delays=(0.20, 0.30, 0.50))  # Custom launcher.
+                    target = side + "_wink"  # Leave all other gestures at their normal strength.
+
+                    def disturb(
+                        sample: SimpleNamespace, phase: str, index: int, *, chosen: str = target, event: str = kind
+                    ) -> None:
+                        if phase != chosen or index % 16 != 3:  # Alter one in sixteen polls on a 120 Hz clock.
+                            return
+                        if event == "invalid":  # Tracking loss must break a hold even for one poll.
+                            sample.valid = False
+                        elif event == "duplicate":  # An unchanged sequence cannot prove a new release.
+                            sample.sequence -= 1
+                        else:
+                            sample.weights = values("neutral")  # End the hold between 30 Hz amplitude samples.
+
+                    status = self._guided_at_rate(120, disturb)  # Start a real full calibration at the receiver rate.
+                    if kind == "duplicate":
+                        self.assertEqual(status["state"], "complete")  # A new pair still arrives within 17 ms.
+                        self.assertGreater(status["summary"]["wink_hold_s"][side], 3.9)  # Continuous elapsed time.
+                    else:
+                        self.assertEqual(status["state"], "failed")  # No timely confirmation is possible.
+                        self.assertEqual(status["failure_phase"], target)  # Keep the failure direction specific.
+
+    def test_wink_duration_respects_blink_tail_and_invalid_configuration(self) -> None:
+        """A partial reopening requires the longer delay until a clearly open pair intervenes."""
+        measured = captures()  # Preserve the same bilateral blink distribution across ordinary prompts.
+        row = values("blink", 0)  # A strong bilateral closure is excluded only from fitting.
+        for index in range(0, 80, 10):  # Nine unilateral observations span 400 ms after each blink.
+            measured["right_wink"][index] = dict(row)  # A new blink starts a new recovery interval.
+        with self.assertRaisesRegex(CALIBRATION.EyeCalibrationError, "through confirmation"):
+            CALIBRATION.fit_eye_calibration(measured)  # Neither 400 ms run reaches the default 500 ms.
+        result = CALIBRATION.fit_eye_calibration(measured, wink_delays=(0.18, 0.25, 0.40))
+        self.assertAlmostEqual(result["summary"]["wink_hold_s"]["right"], 0.40)  # Honor custom recovery timing.
+        for invalid in ((True, 0.25, 0.5), (0.18, math.nan, 0.5), (0.20, 0.20, 0.10), (0.18, 0.25)):
+            with self.subTest(invalid=invalid), self.assertRaisesRegex(CALIBRATION.EyeCalibrationError, "duration"):
+                CALIBRATION.fit_eye_calibration(captures(), wink_delays=invalid)  # Never fit malformed delays.
+
+    def test_calibrated_closure_offset_can_clear_the_longer_blink_delay(self) -> None:
+        """Released eyes with a small sensor offset must relax for the configured interval."""
+        settings = CALIBRATION.fit_eye_calibration(captures())["overrides"]  # Derive real release bands.
+        offset = dict(values("neutral"), EyesClosedL=0.11, EyesClosedR=0.10)  # Above the 0.07 mouth gate.
+        sequence = [values("blink"), *([offset] * 7), *([values("right_wink")] * 7)]  # Each hold spans 300 ms.
+        times = {"right_wink": [i / 20 for i in range(len(sequence))]}  # Exact 20 Hz receipt times.
+        for delay, expected in ((0.25, True), (0.4, False)):  # The same closure can remain blink-blocked.
+            runs = CALIBRATION._wink_runs(
+                "right_wink", {"right_wink": sequence}, settings, times, {}, (0.18, 0.25, 0.50), delay
+            )  # Apply the selected neutral delay without changing the subsequent wink.
+            self.assertEqual(any(confirmed for *_, confirmed in runs), expected)  # Expect only the short guard.
+
+    def test_non_squint_prompts_cannot_confirm_forward(self) -> None:
+        """Reject sustained bilateral tightening even when each intended gesture also succeeds."""
+        saved = CALIBRATION.fit_eye_calibration(captures())["overrides"]  # Retain the original turn pair.
+        for phase in ("blink", "left_wink", "right_wink"):
+            measured = captures()  # All three negative examples begin from an armed neutral face.
+            measured["blink"] = [values("blink", index) for index in range(120)]  # Six seconds at 20 Hz.
+            for row in measured[phase][:8]:  # Eight packets span exactly the 350 ms launcher delay.
+                row.update(EyesClosedL=0.12, EyesClosedR=0.11, LidTightenerL=0.30, LidTightenerR=0.30)
+            with self.subTest(phase=phase):
+                with self.assertRaisesRegex(CALIBRATION.EyeCalibrationError, "Forward") as err:
+                    CALIBRATION.fit_eye_calibration(measured, squint_confirm_s=0.35)  # Actual launcher delay.
+                self.assertEqual(err.exception.phase, phase)  # Identify the cue that produced the false request.
+                self.assertNotIn("validated_wink_overrides", err.exception.summary)  # No partial install.
+                if phase == "blink":  # A refresh must also inspect its newly measured blink prompt.
+                    with self.assertRaisesRegex(CALIBRATION.EyeCalibrationError, "Forward"):
+                        CALIBRATION.fit_squint_calibration(measured, saved, squint_confirm_s=0.35)
+                CALIBRATION.fit_eye_calibration(measured, squint_confirm_s=0.50)  # Too short for a slower profile.
+                measured[phase][7] = values(phase, 7)  # Seven consecutive packets span only 300 ms.
+                CALIBRATION.fit_eye_calibration(measured, squint_confirm_s=0.35)  # A brief onset remains acceptable.
+
+    def test_relaxed_closure_offsets_and_wink_release_use_runtime_rules(self) -> None:
+        """The open-eye exception matters even when ordinary squint symmetry would reject the pair."""
+        measured = captures()  # The fitted squint permits a closure difference of 0.06.
+        for row in measured["right_wink"][-12:]:  # Start with an unambiguous right wink.
+            row.update(EyesClosedL=0.14, EyesClosedR=0.05, LidTightenerL=0.30, LidTightenerR=0.30)
+        CALIBRATION.fit_eye_calibration(measured)  # After a wink both lids must release before Forward can start.
+        for left, right in ((0.02, 0.24), (0.19, 0.41)):  # Test continuing closure and opposite-eye tolerance.
+            with self.subTest(left=left, right=right):
+                held = measured["right_wink"][-13]  # Relax tightening while continuing the established turn.
+                held.update(EyesClosedL=left, EyesClosedR=right, LidTightenerL=0.05, LidTightenerR=0.05)
+                CALIBRATION.fit_eye_calibration(measured)  # A continuing wink still disarms the following tail.
+        measured["right_wink"][-13] = values("neutral")  # Re-arm between the turn and the same tight tail.
+        with self.assertRaisesRegex(CALIBRATION.EyeCalibrationError, "Forward"):
+            CALIBRATION.fit_eye_calibration(measured)  # Both closures are released despite the 0.09 difference.
+
+    def test_pending_and_active_winks_match_closure_and_opposite_gates(self) -> None:
+        """Release is strict during confirmation. Opposite-eye tolerance starts only after a turn begins."""
+        settings = CALIBRATION.fit_eye_calibration(captures())["overrides"]  # Use the fitted side-specific limits.
+        settings["wink_eye_difference"] = 0.03  # Isolate the exact release boundary from the difference gate.
+        for side, closed, opened in (("left", "EyesClosedL", "EyesClosedR"), ("right", "EyesClosedR", "EyesClosedL")):
+            with self.subTest(side=side):
+                wink = values(side + "_wink")  # Begin with a valid unilateral closure.
+                wink[closed] = settings[side + "_wink_release_threshold"]  # Equality never sustains a turn.
+                self.assertFalse(CALIBRATION._wink_detected(wink, settings, side, pending=True))
+                self.assertFalse(CALIBRATION._wink_detected(wink, settings, side, continuing=True))
+                wink[closed] += 0.01  # A release-band reading can sustain a candidate but cannot start it.
+                self.assertFalse(CALIBRATION._wink_detected(wink, settings, side))
+                self.assertTrue(CALIBRATION._wink_detected(wink, settings, side, pending=True))
+                wink[closed] = 0.70  # Give the opposite-eye gate the only possible reason to reject.
+                wink[opened] = settings[side + "_wink_opposite_threshold"] + 0.03
+                self.assertFalse(CALIBRATION._wink_detected(wink, settings, side, pending=True))
+                self.assertTrue(CALIBRATION._wink_detected(wink, settings, side, continuing=True))
+
+    def test_unintended_forward_uses_full_rate_timestamps_and_tracking_interruptions(self) -> None:
+        """Count the elapsed span of the original samples, including changes between fitted blink peaks."""
+        for condition in ("continuous", "duplicate", "dip", "invalid", "short"):
+            with self.subTest(condition=condition):
+                def edit(sample: SimpleNamespace, phase: str, index: int, condition: str = condition) -> None:
+                    end = 183 if condition == "short" else 184  # The last valid packet decides the boundary.
+                    if phase != "blink" or not 100 <= index <= end:
+                        return  # Preserve a complete blink and reopening elsewhere in the prompt.
+                    sample.weights.update(EyesClosedL=0.12, EyesClosedR=0.11, LidTightenerL=0.30, LidTightenerR=0.30)
+                    if index == 143:  # This observation falls between the 120 Hz fitting ticks.
+                        if condition == "invalid":
+                            sample.valid = False  # Explicit loss must break the unintended hold.
+                        elif condition == "dip":
+                            sample.weights["LidTightenerR"] = 0.05  # One lid falling breaks the pair.
+                        elif condition == "duplicate":
+                            sample.sequence -= 1  # Re-reading a valid frame cannot invent a break.
+                            sample.received_at -= 1 / 240  # Retain the previous packet's receipt time.
+                            sample.age_s = 1 / 240  # Keep the clock consistent.
+
+                self.session = CALIBRATION.EyeCalibration(squint_confirm_s=0.35)  # Match the launcher.
+                result = self._guided_at_rate(240, edit, refresh=True)  # Eighty-four intervals span 350 ms.
+                if condition in ("continuous", "duplicate"):
+                    self.assertEqual(result["failure_phase"], "blink")  # Wrong direction was confirmable.
+                    self.assertIn("Forward", result["detail"])  # Name the specific competing action.
+                else:
+                    self.assertEqual(result["state"], "complete", result["detail"])  # No uninterrupted conflict.
+
+    def test_fallback_winks_must_clear_the_previous_forward_settings(self) -> None:
+        """The original squint can survive a failed fit, so check the would-be mixed profile too."""
+        def edit(sample: SimpleNamespace, phase: str, index: int) -> None:
+            if phase == "squint":
+                sample.weights.update(LidTightenerL=0.055, LidTightenerR=0.055)  # Force a failed new squint.
+            if phase == "blink" and index < 8:  # This onset can start only the more sensitive saved profile.
+                sample.weights.update(EyesClosedL=0.12, EyesClosedR=0.11, LidTightenerL=0.30, LidTightenerR=0.30)
+
+        self.session = CALIBRATION.EyeCalibration(squint_confirm_s=0.35)  # Use the actual activation interval.
+        saved = CALIBRATION.fit_eye_calibration(captures())["overrides"]  # Previously validated Forward.
+        original = copy.deepcopy(saved)  # A failed fit must never mutate the previous configuration.
+        failed = self._guided_at_rate(20, edit, fallback=saved)  # Retain the more sensitive Forward.
+        self.assertEqual(failed["failure_phase"], "squint")  # Keep the initial failure diagnosis.
+        self.assertNotIn("validated_wink_overrides", failed["summary"])  # Reject the unsafe combination.
+        self.assertEqual(saved, original)  # The caller's profile stayed intact.
+        saved.update(squint_threshold=0.4, right_squint_threshold=0.4)  # Both markers exceed the disputed onset.
+        clear = self._guided_at_rate(20, edit, fallback=saved)  # Independent winks remain useful when safe.
+        self.assertIn("validated_wink_overrides", clear["summary"])  # The fallback is still available.
 
     def test_guided_turn_detection_is_independent_of_fit_tick(self) -> None:
         """One activation can start a turn below the next sampled activation threshold."""
@@ -509,6 +687,11 @@ class TestEyeCalibrationControls(unittest.TestCase):
             row.update(LidTightenerL=0.0, LidTightenerR=0.0)
         for index, row in enumerate(measured["squint"]):
             row.update(LidTightenerL=0.060 + (index % 5) * 0.001, LidTightenerR=0.065 + (index % 5) * 0.001)
+        with self.assertRaisesRegex(CALIBRATION.EyeCalibrationError, "Forward"):
+            CALIBRATION.fit_squint_calibration(measured, saved)  # Original blink rest equals both new markers.
+        for row in measured["blink"]:  # Use the same zero baseline at every reopening.
+            if row["EyesClosedL"] == 0.05:
+                row.update(LidTightenerL=0.0, LidTightenerR=0.0)  # Preserve real bilateral blink peaks.
         result = CALIBRATION.fit_squint_calibration(measured, saved)
         self.assertAlmostEqual(result["overrides"]["squint_threshold"], 0.05)
         self.assertAlmostEqual(result["overrides"]["right_squint_threshold"], 0.05)
@@ -940,6 +1123,11 @@ class TestEyeCalibrationControls(unittest.TestCase):
             row.update(LidTightenerL=0.0, LidTightenerR=0.0)
         for index, row in enumerate(measured["squint"]):
             row.update(LidTightenerL=0.08 + (index % 5) * 0.001, LidTightenerR=0.08 + (index % 3) * 0.001)
+        with self.assertRaisesRegex(CALIBRATION.EyeCalibrationError, "Forward"):
+            CALIBRATION.fit_eye_calibration(measured)  # A 0.05 blink rest meets the proposed activation floor.
+        for row in measured["blink"]:  # Keep the deliberate, gentle squint distinct from the blink rest.
+            if row["EyesClosedL"] == 0.05:
+                row.update(LidTightenerL=0.0, LidTightenerR=0.0)  # Match the new neutral baseline.
         result = CALIBRATION.fit_eye_calibration(measured)
         self.assertEqual(result["summary"]["mode"], "full")
         self.assertEqual(set(result["summary"]["phases"]), set(CALIBRATION.CAPTURE_PHASES))

@@ -246,3 +246,147 @@ class TestStudyReport(unittest.TestCase):
             with redirect_stdout(io.StringIO()):
                 self.assertEqual(cli.main(args), 0)  # Report the ten synthetic observations.
             self.assertIn("Scripted Isaac Sim validation", target.read_text(encoding="utf-8"))  # Label provenance.
+
+
+class TestFollowUpReport(unittest.TestCase):
+    """Keep optional retests separate, validated and traceable to the first ten cues."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.config = replace(STARTER, verify_turns=True)  # Follow-up requires the simultaneous ordinary preview.
+        cls.study = replay(cls.config, 20, spike=True, hide_ray=True, follow_up=True)  # One miss, one stable control.
+
+    def test_native_follow_up_reconciles_shuffled_repeats_and_filters_metadata(self) -> None:
+        follow = deepcopy(self.study["follow_up"])  # Leave the replay fixture available to other tests.
+        follow["results"].reverse()  # Validate the selection without depending on the shuffled presentation order.
+        for row in follow["results"]:  # Exclude extra keys on nested trial records.
+            row.update(weights={"EyesClosedL": "private"}, owner="<script>private</script>")
+        data = dict(
+            passed=True,  # Native validation status, independent of a missed gesture.
+            study_preview_passed=True,  # The complete primary exercise passed its scripted checks.
+            verify_turns=True,  # The ordinary reference was also active.
+            follow_up=True,  # Mark this export as a selected follow-up.
+            study_results=self.study["results"],  # Keep ten primary cues.
+            study_follow_up=follow,  # Supply the separately observed repeats.
+        )
+        with TemporaryDirectory() as root:  # Do not touch an existing run.
+            path = Path(root) / "private.json"  # Never export the input path.
+            target = Path(root) / "result.html"  # Read back the real offline page.
+            path.write_text(json.dumps(data), encoding="utf-8")  # Send the complete envelope through the CLI.
+            with redirect_stdout(io.StringIO()) as stream:
+                self.assertEqual(cli.main(["--validation", str(path), "--html", str(target)]), 0)
+            console, page = stream.getvalue(), target.read_text(encoding="utf-8")  # Both exports need the same data.
+        for display in (console, page):
+            self.assertIn("9/10 matched", display)  # Recovery cannot overwrite the primary miss.
+            self.assertIn("Retries matched 1/1. Controls matched 1/1.", display)  # Conditional denominators.
+            self.assertIn("Unexpected actions affected 0 of 2 completed repeats.", display)
+            self.assertNotIn("private", display)  # No injected fields, local names or HTML.
+        self.assertTrue(console.isascii())  # Support redirection to a Windows pipe.
+        self.assertIn("5 | Retry | Squint | No response - Turn right blocked | Matched | Forward", console)
+        self.assertIn("3 | Control | Right wink | Matched | Matched | Turn right", console)  # Contested side.
+
+    def test_follow_up_demo_and_no_eligible_cues(self) -> None:
+        run = partial(experiment, rates=(20,))  # Use the real four conditions at a single rate.
+        with patch("gesture_lab.study_replay.experiment", side_effect=run), redirect_stdout(io.StringIO()) as out:
+            self.assertEqual(cli.main(["--demo", "--verify-turns", "--follow-up"]), 0)
+        self.assertIn("Retries matched 1/1.", out.getvalue())  # Label the retry separately from the matrix.
+        clean = replay(self.config, 20, spike=False, hide_ray=False, follow_up=True)  # No misses to repeat.
+        for display in render(clean, "Test"):
+            self.assertIn("10/10 matched", display)  # A perfect primary exercise still has only ten cues.
+            self.assertIn("No cue qualified", display)  # Avoid inventing a second score.
+            self.assertNotIn("Retries matched", display)
+            self.assertNotIn("0/0", display)  # An empty denominator cannot support a rate.
+
+    def test_follow_up_wrong_action_cannot_be_hidden_by_a_correct_start(self) -> None:
+        study = deepcopy(self.study)  # Keep one successful retry, add an error to a stable control.
+        follow = study["follow_up"]  # A control can lose its earlier recognition even after the requested onset.
+        control = next(row for row in follow["results"] if row["role"] == "control")
+        control.update(matched=False, verdict="unexpected", unexpected="turn_left", original_unexpected="back")
+        follow.update(retained=0, unexpected=1)  # Count only the displayed error in the follow-up total.
+        console, page = render(study, "Test")  # Show the hidden error separately.
+        self.assertIn("9/10 matched - 0 unexpected", console)  # Do not conflate the initial and later incidents.
+        self.assertIn("Retries matched 1/1. Controls matched 0/1.", console)
+        self.assertIn("Unexpected - Turn left | Turn right", console)  # Keep both the late and initial actions.
+        self.assertIn("Backward", page)  # Reference error has its own column.
+        self.assertIn("Unexpected actions affected 1 of 2 completed repeats.", page)
+
+    def test_three_distinct_misses_leave_no_stable_control(self) -> None:
+        study = deepcopy(self.study)  # Keep both blocks balanced while creating a miss on each wink.
+        first = study["results"]  # The first block already contains a missed squint.
+        repeats = []  # Use only positive prompts, each once.
+        for source, row in enumerate(first[:5], 1):  # The second block provides clean repeat observations.
+            if row["expected"] is None:  # Quiet controls stay outside the retest.
+                continue
+            row.update(first=None, onset_ms=None, longest_ms=0, matched=False, verdict="missed")  # Released miss.
+            clean = next(r for r in first[5:] if r["prompt"] == row["prompt"])  # Same instruction, clean response.
+            repeats.append(dict(clean, source=source, role="retry"))  # No previously stable gesture remains.
+        study.update(matched=7, follow_up=dict(planned=3, results=repeats, recovered=3, retained=0, unexpected=0))
+        for display in render(study, "Test"):
+            self.assertIn("7/10 matched", display)  # Follow-up does not rewrite the first block.
+            self.assertIn("Retries matched 3/3. No control qualified.", display)  # No artificial control rate.
+            self.assertNotIn("0/0", display)  # Avoid zero denominators in both formats.
+
+    def test_interrupted_follow_up_preserves_only_observed_trials(self) -> None:
+        study = deepcopy(self.study)  # Leave the original ten untouched.
+        study.update(phase="interrupted", reason="private")  # Never echo additional diagnostic text.
+        follow = study["follow_up"]  # Partial follow-up is allowed only after a complete primary block.
+        retry = next(row for row in follow["results"] if row["role"] == "retry")
+        follow.update(results=[retry], retained=0)  # Only one of the two prompts finished.
+        for display in render(study, "Test"):
+            self.assertIn("Follow-up interrupted after 1 of 2 repeats.", display)
+            self.assertIn("9/10 matched", display)  # Original score survives.
+            self.assertNotIn("Controls matched", display)  # No completed control estimate.
+            self.assertNotIn("Retries matched", display)  # The selected exercise never finished.
+            self.assertNotIn("private", display)  # Filter the arbitrary interruption reason.
+        follow.update(results=[], recovered=0)  # Even the first repeat might not have finished.
+        self.assertIn("Follow-up interrupted after 0 of 2 repeats.", render(study, "Test")[0])
+        study["phase"] = "complete"  # An incomplete selection cannot claim final status.
+        with self.assertRaises(ValueError):
+            render(study, "Test")
+
+    def test_follow_up_rejects_invalid_plans_counts_and_partial_reference_streams(self) -> None:
+        for changes in (  # Every count must agree with the actual selected and graded observations.
+            {"planned": 2.0},
+            {"planned": 1},
+            {"retained": True},
+            {"recovered": 0},
+            {"unexpected": False},
+            {"results": []},
+            {"results": [None, None]},
+        ):
+            with self.subTest(changes=changes), self.assertRaises(ValueError):
+                study = deepcopy(self.study)  # Start with valid balanced blocks and two successful repeats.
+                study["follow_up"].update(changes)
+                render(study, "Test")
+        for changes in (  # Preserve totals while attacking source pairing or observation consistency.
+            {"source": True},
+            {"source": 5.0},
+            {"source": 8},  # Same gesture, wrong original trial.
+            {"role": "control"},
+            {"role": "private"},
+            {"prompt": "wink_left"},
+            {"matched": 1},
+            {"original_onset_ms": True},
+            {"released": 1},
+            {"first": "private"},
+            {"samples": 0},
+            {"longest_ms": 1},  # Too brief for its claimed match.
+            {"withheld": "forward"},
+        ):
+            with self.subTest(changes=changes), self.assertRaises(ValueError):
+                study = deepcopy(self.study)  # Corrupt only the selected retry.
+                next(row for row in study["follow_up"]["results"] if row["role"] == "retry").update(changes)
+                render(study, "Test")
+        for scenario in ("unverified", "duplicate", "reference", "interruption"):
+            with self.subTest(scenario=scenario), self.assertRaises(ValueError):
+                study = deepcopy(self.study)
+                repeats = study["follow_up"]["results"]  # Both requests originally had valid observations.
+                if scenario == "unverified":
+                    study["verify_turns"] = 1  # A numeric flag is insufficient.
+                elif scenario == "duplicate":
+                    repeats[1] = repeats[0]  # A duplicated selection cannot stand in for the other role.
+                elif scenario == "reference":
+                    del repeats[0]["original_first"]  # No complete comparison is possible.
+                else:
+                    study["phase"] = "interrupted"  # No work remains to justify partial reporting.
+                render(study, "Test")  # Fail before exporting misleading totals.

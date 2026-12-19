@@ -52,15 +52,39 @@ In [`_update_controller_command`][dispatch], the gaze profile first offers one r
 integration. When that integration handles the tick, the caller returns. Otherwise it selects hybrid
 or gaze-only control. The dedicated controller profile enters a separate stick reader.
 
+### What happens on a reversal
+
+A small residual command can survive an ordinary release. Previously, a change of sign could use
+the fast release rate for the whole tick, producing a sudden start in the new direction.
+[The command filter][ramp] now divides that tick at zero for gaze and FACE. A conflicting
+[split FACE update](gaze-and-squint.md#4-decide-whether-a-squint-is-forward) can clear the
+filtered command immediately, before the replacement gesture has been confirmed.
+
+| Lines | How the filter handles a reversal |
+| --- | --- |
+| 4194–4228 | Clear stationary preview commands. Read the attack and release times and identify the active input. |
+| 4229–4245 | Use the active FACE attack time when applicable. Identify yaw corrections during translation separately from deliberate turns. |
+| 4246–4262 | Select the elapsed interval, honor the translation brake, and compare the requested and previous signs on each axis. |
+| 4263–4269 | Give heading corrections their own attack time. Apply the split only to the gaze path, which also carries FACE commands. |
+| 4270–4275 | Compute the time to zero as `release × log(1 + abs(previous / requested))`. Continue slowing if zero lies beyond this tick. Otherwise accelerate from zero for just the remaining time. |
+| 4276–4277 | Keep the existing single exponential for other cases, including stick control. |
+| 4279–4307 | Compute the separate walking stop correction using measured motion. |
+
+[Regression tests](../tools/tests/test_command_reversal_controls.py#L33-L110) check tiny residuals,
+unequal tick lengths covering the same 120 ms, heading corrections, a custom FACE attack time and
+stick takeover. The zero crossing describes a command. A moving G1 can take longer to stop.
+
+### A stick input through the policy
+
 For a concrete example, use the [controller walking launcher][controller-launch] and center both sticks.
 Then move only the left stick forward to 0.575.
 
 | Source | Calculation |
 | --- | --- |
-| [`humanoid_example.py` 8235–8286][sticks] | Require tracked controller grips and finite stick actions. Switching to optical hands invalidates residual controller actions. |
+| [`humanoid_example.py` 8246–8297][sticks] | Require tracked controller grips and finite stick actions. Switching to optical hands invalidates residual controller actions. |
 | [`controller_locomotion.py` 41–111][controller] | Require neutral at startup and after tracking loss or a callback gap over 0.25 wall seconds. Remove the 0.15 dead zone. |
 | [`controller_locomotion.py` 112–127][controller] | Forward becomes `(0.575 - 0.15) / 0.85 = 0.5`. Negate horizontal stick axes for body-left and yaw-left, then cap diagonal translation at unit magnitude. |
-| [`humanoid_example.py` 8287–8297][sticks] | The controller profile's 0.65 m/s forward cap gives a 0.325 m/s request. Returning both sticks to neutral clears the filtered base command. |
+| [`humanoid_example.py` 8298–8308][sticks] | The controller profile's 0.65 m/s forward cap gives a 0.325 m/s request. Returning both sticks to neutral clears the filtered base command. |
 | [`g1.py` 936–1010][policy-step] | Map observed joints and driven joints separately. At a scheduled 50 Hz update, express angular velocity and gravity in body coordinates and read measured joint motion. |
 | [`g1_decoupled_policy.py` 257–291][infer] | Build one 86-value frame. Six frames make 516 inputs. Select balance or walk by command magnitude, validate 15 outputs and convert them into leg and waist position targets. |
 | [`g1.py` 812–868][efforts] | For all 29 body joints, compute stiffness times position error minus damping times velocity. Add optional gravity compensation to the 14 arm joints, clip torque per motor and write the efforts. |
@@ -72,21 +96,21 @@ simulation time before reporting a walking speed. Even at zero command the physi
 
 | Source in [`humanoid_example.py`][host] | What it controls |
 | --- | --- |
-| 7365–7407 | `_update_g1_fingers` reads physical contacts even during XR loss. Complete loss of input clears finger state and commands opening. |
-| 7408–7438 | For each hand, prefer optical curls, then an eligible trigger. Standard launchers disable the optional webcam fallback. Check for explicit release before smoothing. Keep requested and contact-limited curls separate. |
-| 7439–7456 | Send both hands' contacts and intent to the [bimanual monitor][bimanual]. It looks for sustained opposing contacts on the same object. It estimates vertical support capacity separately. |
-| 7457–7521 | Check the release latch and measurement validity. Convert a common angular limit into a per-joint fraction of travel to bound closing at contact. |
-| 7224–7290 | `_update_g1_arms_from_hand_tracking` checks arm ownership and selects each arm's source. Optical hands provide a palm pose. The controller grip establishes a relative movement reference. Switching sources clears old reference poses. |
-| 7291–7329 | Compute palm targets and solve inverse kinematics, the conversion from a desired hand pose to joint angles. Hold inactive arms at a captured pose in physical mode, smooth the angles and constrain inward motion at contacts. |
-| 7330–7364 | Releasing the grip clears the arm reference. A valid trigger can keep the fingers closed while the arm holds position. |
+| 7376–7418 | `_update_g1_fingers` reads physical contacts even during XR loss. Complete loss of input clears finger state and commands opening. |
+| 7419–7449 | For each hand, prefer optical curls, then an eligible trigger. Standard launchers disable the optional webcam fallback. Check for explicit release before smoothing. Keep requested and contact-limited curls separate. |
+| 7450–7466 | Send both hands' contacts and intent to the [bimanual monitor][bimanual]. It looks for sustained opposing contacts on the same object. It estimates vertical support capacity separately. |
+| 7468–7532 | Check the release latch and measurement validity. Convert a common angular limit into a per-joint fraction of travel to bound closing at contact. |
+| 7235–7301 | `_update_g1_arms_from_hand_tracking` checks arm ownership and selects each arm's source. Optical hands provide a palm pose. The controller grip establishes a relative movement reference. Switching sources clears old reference poses. |
+| 7302–7339 | Compute palm targets and solve inverse kinematics, the conversion from a desired hand pose to joint angles. Hold inactive arms at a captured pose in physical mode, smooth the angles and constrain inward motion at contacts. |
+| 7341–7374 | Releasing the grip clears the arm reference. A valid trigger can keep the fingers closed while the arm holds position. |
 | 2982–3041, 3716–3737 | Remove the headset's initial heading while preserving pitch and roll. Rotate the visible head around the neck, then express the eye's arc in the stabilized robot frame. Physical room translation is excluded. |
 | 3826–3866 | Use the [comfort filter][camera] for robot travel and heading. A calibrated eye height removes vertical gait bob on the level factory floor. |
 
-The [arm solver][ik] has a useful debugging sequence. Lines 6557–6614 compute palm position error in world
-coordinates. Lines 6615–6655 select the correct Jacobian rows and columns for the fixed or floating base
-and account for the palm's offset from the wrist. Lines 6656–6728 solve for a bounded reach, retrying
-with the remaining joints when one hits a limit. Lines 6729–6840 use the remaining freedom to rotate
-the wrist and bias the arm toward its default posture. The four-joint fallback at 6922–6985 handles
+The [arm solver][ik] has a useful debugging sequence. Lines 6568–6625 compute palm position error in world
+coordinates. Lines 6626–6666 select the correct Jacobian rows and columns for the fixed or floating base
+and account for the palm's offset from the wrist. Lines 6667–6739 solve for a bounded reach, retrying
+with the remaining joints when one hits a limit. Lines 6740–6851 use the remaining freedom to rotate
+the wrist and bias the arm toward its default posture. The four-joint fallback at 6933–6995 handles
 position only. A hand that reaches the right point with the wrong wrist angle warrants checking that path.
 
 ## What earns a delivery
@@ -131,13 +155,13 @@ grasp mode and rates. With `--no-recording`, the practice session skips these be
 
 | Collector in [`humanoid_example.py`][host] | Data and interpretation |
 | --- | --- |
-| 5376–5397 | Advance one shared counter. Scalar samples target 100 Hz of simulation time, every second walking tick or every stationary tick. |
-| 4694–4801 | `behavior.csv` includes filtered `cmd_*`, headset pose, robot pose and measured joints. Stop corrections can change what reaches the actor. |
-| 5038–5169 | `hand_tracking.csv` separates finger source, requested curl, applied target, contact evidence and estimated capacity. |
-| 5170–5240 | `gaze.csv` distinguishes real eye tracking from headset-forward estimates. Check `gaze_valid`, `gaze_source` and `gaze_hit_valid` separately. |
-| 5241–5375 | `object_states.csv` contains one row per observed rigid object per logging step. Physical support and assisted attachment have separate fields. |
-| 4971–5018 | `frame_timestamps.csv` points to PNGs at a nominal 10 Hz. Align by nearest `sim_time` within a continuous interval. The timestamp describes capture in the callback. |
-| 4802–4934 | Submit batches every 2.5 simulated seconds to an [ordered CSV writer][writer]. Close drains accepted jobs and retries buffered rows. Check warnings for failures retained only in memory. |
+| 5387–5408 | Advance one shared counter. Scalar samples target 100 Hz of simulation time, every second walking tick or every stationary tick. |
+| 4705–4811 | `behavior.csv` includes filtered `cmd_*`, headset pose, robot pose and measured joints. Stop corrections can change what reaches the actor. |
+| 5049–5179 | `hand_tracking.csv` separates finger source, requested curl, applied target, contact evidence and estimated capacity. |
+| 5181–5250 | `gaze.csv` distinguishes real eye tracking from headset-forward estimates. Check `gaze_valid`, `gaze_source` and `gaze_hit_valid` separately. |
+| 5252–5385 | `object_states.csv` contains one row per observed rigid object per logging step. Physical support and assisted attachment have separate fields. |
+| 4982–5028 | `frame_timestamps.csv` points to PNGs at a nominal 10 Hz. Align by nearest `sim_time` within a continuous interval. The timestamp describes capture in the callback. |
+| 4813–4944 | Submit batches every 2.5 simulated seconds to an [ordered CSV writer][writer]. Close drains accepted jobs and retries buffered rows. Check warnings for failures retained only in memory. |
 
 For a suspected drop, filter object rows to `Box_20` and join them to hand and behavior rows by
 session and `step_index`. Compare `contact_health`, `contact_supported` and `pos_z` across the lift.
@@ -170,21 +194,22 @@ simulation time, preserves signal provenance and separates training and evaluati
 [weights]: ../source/extensions/isaacsim.robot.policy.examples/isaacsim/robot/policy/examples/robots/data/README.md
 [host]: ../source/extensions/isaacsim.robot.policy.examples/isaacsim/robot/policy/examples/interactive/humanoid/humanoid_example.py
 [tick]: ../source/extensions/isaacsim.robot.policy.examples/isaacsim/robot/policy/examples/interactive/humanoid/humanoid_example.py#L2170-L2319
-[dispatch]: ../source/extensions/isaacsim.robot.policy.examples/isaacsim/robot/policy/examples/interactive/humanoid/humanoid_example.py#L8602-L8640
+[dispatch]: ../source/extensions/isaacsim.robot.policy.examples/isaacsim/robot/policy/examples/interactive/humanoid/humanoid_example.py#L8613-L8651
+[ramp]: ../source/extensions/isaacsim.robot.policy.examples/isaacsim/robot/policy/examples/interactive/humanoid/humanoid_example.py#L4194-L4307
 [controller-launch]: ../tools/launch_controller_walking.bat
-[sticks]: ../source/extensions/isaacsim.robot.policy.examples/isaacsim/robot/policy/examples/interactive/humanoid/humanoid_example.py#L8235-L8297
+[sticks]: ../source/extensions/isaacsim.robot.policy.examples/isaacsim/robot/policy/examples/interactive/humanoid/humanoid_example.py#L8246-L8308
 [controller]: ../source/extensions/isaacsim.robot.policy.examples/isaacsim/robot/policy/examples/interactive/humanoid/controller_locomotion.py#L41-L127
 [policy-step]: ../source/extensions/isaacsim.robot.policy.examples/isaacsim/robot/policy/examples/robots/g1.py#L936-L1010
 [infer]: ../source/extensions/isaacsim.robot.policy.examples/isaacsim/robot/policy/examples/robots/g1_decoupled_policy.py#L257-L291
 [efforts]: ../source/extensions/isaacsim.robot.policy.examples/isaacsim/robot/policy/examples/robots/g1.py#L812-L868
 [bimanual]: ../source/extensions/isaacsim.robot.policy.examples/isaacsim/robot/policy/examples/interactive/humanoid/bimanual_grasp.py#L177-L297
 [camera]: ../source/extensions/isaacsim.robot.policy.examples/isaacsim/robot/policy/examples/interactive/humanoid/comfort_camera.py#L117-L196
-[ik]: ../source/extensions/isaacsim.robot.policy.examples/isaacsim/robot/policy/examples/interactive/humanoid/humanoid_example.py#L6557-L6985
+[ik]: ../source/extensions/isaacsim.robot.policy.examples/isaacsim/robot/policy/examples/interactive/humanoid/humanoid_example.py#L6568-L6995
 [delivery-launch]: ../tools/launch_warehouse_delivery.bat
 [observer]: ../source/extensions/isaacsim.robot.policy.examples/isaacsim/robot/policy/examples/interactive/humanoid/warehouse_delivery.py#L36-L118
 [signs]: ../source/extensions/isaacsim.robot.policy.examples/isaacsim/robot/policy/examples/interactive/humanoid/warehouse_delivery_scene.py#L133-L152
 [score]: ../source/extensions/isaacsim.robot.policy.examples/isaacsim/robot/policy/examples/interactive/humanoid/carton_delivery.py#L102-L174
 [delivery-update]: ../source/extensions/isaacsim.robot.policy.examples/isaacsim/robot/policy/examples/interactive/humanoid/warehouse_delivery.py#L120-L166
 [validator]: ../tools/validate_warehouse_delivery.py
-[session]: ../source/extensions/isaacsim.robot.policy.examples/isaacsim/robot/policy/examples/interactive/humanoid/humanoid_example.py#L4547-L4693
+[session]: ../source/extensions/isaacsim.robot.policy.examples/isaacsim/robot/policy/examples/interactive/humanoid/humanoid_example.py#L4558-L4703
 [writer]: ../source/extensions/isaacsim.robot.policy.examples/isaacsim/robot/policy/examples/interactive/humanoid/behavioral_csv_writer.py#L72-L212

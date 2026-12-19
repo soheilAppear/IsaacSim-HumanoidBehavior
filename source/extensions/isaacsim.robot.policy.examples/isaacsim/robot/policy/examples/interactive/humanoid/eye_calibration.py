@@ -12,11 +12,13 @@ the validated settings to the facial controller.
 from __future__ import annotations
 
 import math
+from collections.abc import Iterator  # Share one receipt clock for positive and negative gesture checks.
 from copy import deepcopy
 from dataclasses import replace  # Validate legacy adjustments against the immutable FACE configuration.
 from numbers import Real
 
 EYE_FIELDS = ("EyesClosedL", "EyesClosedR", "LidTightenerL", "LidTightenerR")
+_DEFAULT_WINK_DELAYS = (0.18, 0.25, 0.50)  # Left, right and post-blink seconds in the FACE launcher.
 PROFILE_FIELDS = frozenset(
     (
         "wink_threshold",
@@ -305,7 +307,9 @@ def _prepare_fitting(captures: dict, stats: dict) -> tuple[dict, dict, float, di
     return filtered, _summarize_captures(filtered), blink_floor, excluded_counts
 
 
-def _wink_detected(row: dict, overrides: dict, side: str) -> bool:
+def _wink_detected(
+    row: dict, overrides: dict, side: str, *, pending: bool = False, continuing: bool = False
+) -> bool:
     """Match the fitted wink predicate used ahead of squint recognition."""
     if side == "left":
         closed, opened = "EyesClosedL", "EyesClosedR"
@@ -313,9 +317,16 @@ def _wink_detected(row: dict, overrides: dict, side: str) -> bool:
     else:
         closed, opened = "EyesClosedR", "EyesClosedL"
         activation, opposite = overrides["right_wink_threshold"], overrides["right_wink_opposite_threshold"]
+    if continuing:  # Only an active turn can tolerate slightly more closure in the other eye.
+        other = overrides["right_wink_threshold" if side == "left" else "wink_threshold"]
+        opposite = min(opposite + 0.05, other - 0.02)  # Preserve separation from the other turn's onset.
+    if pending or continuing:
+        closed_enough = row[closed] > overrides[f"{side}_wink_release_threshold"]  # Equality ends a hold.
+    else:
+        closed_enough = row[closed] >= activation  # A new direction must cross its own higher marker.
     return (
-        row[closed] >= activation
-        and row[opened] <= opposite
+        closed_enough  # A pending wink and an active turn share only the closed-side release rule.
+        and row[opened] <= opposite  # Confirmation still needs the stricter opposite-eye gate.
         and row[closed] - row[opened] >= overrides["wink_eye_difference"]
     )
 
@@ -428,25 +439,140 @@ def _fit_winks(captures: dict, stats: dict) -> tuple[dict, float]:
     return overrides, wink_difference
 
 
+def _timed_rows(
+    phase: str, rows: list[dict], times: list[float] | None, breaks: set[int] | None
+) -> Iterator[tuple[dict, float, bool]]:
+    """Yield complete rows and indicate when elapsed time must restart before the current observation."""
+    if times is None:
+        duration = next(length for name, _, length in PHASES if name == phase)  # Blinks occupy six seconds.
+        times = [index * duration / len(rows) for index in range(len(rows))]  # Offline fixtures fill the prompt.
+    if len(times) != len(rows) or not all(_finite(t) for t in times):
+        raise EyeCalibrationError("samples", f"Missing or invalid {phase} timestamps", phase=phase)
+    previous = None  # Never inherit timing from a different prompt.
+    for index, (row, now) in enumerate(zip(rows, times, strict=True)):  # Locate the next packet after each outage.
+        interrupted = breaks is not None and index in breaks  # A short invalid interval can fit between two receipts.
+        gap = previous is not None and not 0 < now - previous <= MAX_SAMPLE_AGE_S  # Include reversed clocks.
+        yield row, now, interrupted or gap  # Let the current observation begin the next continuous run.
+        previous = now  # The next gap is always measured between adjacent packets.
+
+
+def _released_pair(row: dict, settings: dict) -> bool:
+    """Match the calibrated open-eye exception shared by blink recovery and squint activation."""
+    left, right = row["EyesClosedL"], row["EyesClosedR"]  # Both wink release bounds must be satisfied.
+    return (
+        left <= settings["left_wink_release_threshold"]  # Reject even a slight remaining unilateral hold.
+        and right <= settings["right_wink_release_threshold"]
+        and max(left, right) <= settings["squint_max_eye_closure"]  # Preserve the common hard ceiling.
+        and (
+            max(left, right) <= settings["eye_open_threshold"]  # Either both eyes are clearly open...
+            or abs(left - right) <= 0.75 * settings["wink_eye_difference"]  # ...or safely below wink contrast.
+        )
+    )
+
+
+def _wink_runs(
+    phase: str,
+    evidence: dict,
+    settings: dict,
+    times: dict,
+    breaks: dict,
+    wink_delays: tuple[float, float, float],
+    neutral_s: float = 0.25,  # The launcher can adjust release-band blink recovery independently.
+) -> Iterator[tuple[dict, float, bool, str | None, float, bool]]:
+    """Follow one uninterrupted eye-only wink for both the intended and unintended action checks."""
+    if (
+        not isinstance(wink_delays, tuple)  # Reject malformed settings before reading any packets.
+        or len(wink_delays) != 3
+        or not all(_finite(t) and 0.08 <= t <= limit for t, limit in zip(wink_delays, (1, 1, 5), strict=True))
+        or wink_delays[2] < wink_delays[0]  # Match the ordinary controller's post-blink minimum.
+        or not _finite(neutral_s)  # A malformed delay can never establish sustained relaxation.
+        or not 0.10 <= neutral_s <= 1.0
+    ):
+        raise EyeCalibrationError("profile", "Unsupported wink confirmation durations", phase=phase)
+    delays = {"left": wink_delays[0], "right": wink_delays[1]}  # Each eye uses its own confirmation window.
+    side = held = None  # Separate a pending turn from a previously confirmed but briefly paused one.
+    start = None  # A lone activation contributes zero elapsed seconds.
+    relaxed = None  # Track a relaxed interval even if a headset gives a small nonzero closure offset.
+    blink = confirmed = False  # Each capture begins from an independent preparation period.
+    for row, now, interrupted in _timed_rows(phase, evidence[phase], times.get(phase), breaks.get(phase)):
+        if interrupted:  # Do not join fragments through a receiver outage or an invalid observation.
+            side = held = start = None  # Forget even an established turn after tracking loss.
+            relaxed = None  # A receiver gap also ends evidence for recovery after a blink.
+            blink = confirmed = False  # New packets must establish a new hold.
+        left, right = row["EyesClosedL"], row["EyesClosedR"]  # Compare both closures on the same packet.
+        if left >= settings["wink_threshold"] and right >= settings["right_wink_threshold"]:
+            blink = True  # A one-sided tail after bilateral closure must last longer.
+        elif left <= min(settings["eye_open_threshold"], settings["left_wink_release_threshold"]) and right <= min(
+            settings["eye_open_threshold"], settings["right_wink_release_threshold"]
+        ):
+            blink = False  # A clearly open pair restores normal confirmation.
+        if (
+            blink  # Additional recovery only matters for a preceding bilateral closure.
+            and "squint_max_eye_closure" in settings  # A wink-only fit has no qualified squint envelope.
+            and _released_pair(row, settings)  # Both closures must stay inside their own release bands.
+            and row["LidTightenerL"] <= settings["squint_release_threshold"]  # Both lids also relax.
+            and row["LidTightenerR"] <= settings["right_squint_release_threshold"]
+        ):
+            relaxed = now if relaxed is None else relaxed  # Begin only at the first released sample.
+            if now - relaxed >= neutral_s:  # Use the same recovery clock as a calibrated preview.
+                blink = False  # The next unilateral closure can use its ordinary delay.
+        else:
+            relaxed = None  # A new closure or tightening breaks the interval.
+        if held and (left if held == "left" else right) <= settings[f"{held}_wink_release_threshold"]:
+            held = None  # Release ends permission to resume a paused turn.
+        previous = side  # A new direction must cross its activation marker.
+        side = None  # Silence interrupts a pending timer.
+        for candidate in ("left", "right"):  # Preserve the production classifier's priority order.
+            if _wink_detected(
+                row,  # Evaluate the same complete pair for both sides.
+                settings,  # Keep the proposed markers fixed across the entire capture.
+                candidate,  # Each eye has its own activation and opposite limits.
+                pending=candidate in (previous, held),  # A paused hold may resume above release.
+                continuing=confirmed and previous == candidate,  # Only active turns allow extra opposite closure.
+            ):
+                side = candidate  # Only one side can qualify on a given eye pair.
+                break
+        if side is None or side != previous:  # A resumed turn must earn confirmation time again.
+            start = now if side else None  # Exclude the pause from the measured interval.
+            confirmed = False  # Restore the strict opposite-eye limit until the new hold qualifies.
+        duration = now - start if start is not None else 0.0  # Use actual time across fresh observations.
+        if side is not None:  # Delay applies to the unilateral portion only.
+            required = max(delays[side], wink_delays[2] if blink else 0.0)  # Never shorten a side's own delay.
+            if duration + 1e-12 >= required:  # Include equality at floating-point timer boundaries.
+                confirmed = True  # Allow the established turn to use the larger opposite-eye limit.
+                held = side  # A transient conflict may now pause this particular direction.
+                blink = False  # The longer one-sided confirmation has been demonstrated.
+        yield row, now, interrupted, side, duration, confirmed  # Share the same evidence with the Forward check.
+
+
+def _check_wink_holds(
+    evidence: dict, settings: dict, times: dict, breaks: dict, wink_delays: tuple[float, float, float], neutral_s: float
+) -> dict[str, float]:
+    """Check both deliberate turns before making either available as a fallback."""
+    longest = {}  # Persist durations only, never timestamps or individual measurements.
+    for side in ("left", "right"):  # A good right wink must not conceal a failed left one.
+        phase = f"{side}_wink"  # Use the untrimmed prompt including blinks and release samples.
+        runs = _wink_runs(phase, evidence, settings, times, breaks, wink_delays, neutral_s)  # Shared timing.
+        best = max((dt for _, _, _, eye, dt, confirmed in runs if eye == side and confirmed), default=0.0)
+        if not best:  # A high activation percentage can still consist entirely of short flashes.
+            raise EyeCalibrationError(
+                "wink_overlap", f"Hold the {side} wink steadily through confirmation", phase=phase
+            )
+        longest[side] = best  # Store only the longest confirmed interval for this direction.
+    return longest  # A partial pair cannot reach a saved fit.
+
+
 def _check_squint_hold(
     rows: list[dict], times: list[float] | None, confirm_s: float, thresholds: dict, breaks: set[int] | None = None
 ) -> float:
     """Check untrimmed pairs in order, including interruptions omitted from the amplitude fit."""
     if not _finite(confirm_s) or not 0.30 <= confirm_s <= 1.0:
         raise EyeCalibrationError("profile", "Unsupported squint confirmation duration", phase="squint")
-    if times is None:
-        # Untimed offline fixtures represent one evenly sampled four-second prompt.
-        duration = next(duration for phase, _, duration in PHASES if phase == "squint")
-        times = [index * duration / len(rows) for index in range(len(rows))]
-    if len(times) != len(rows) or not all(_finite(t) for t in times):
-        raise EyeCalibrationError("samples", "Missing or invalid squint timestamps", phase="squint")
-    start = previous = None
-    longest = 0.0
-    for index, (row, now) in enumerate(zip(rows, times, strict=True)):  # Locate the next packet after each outage.
-        interrupted = breaks is not None and index in breaks  # A short invalid interval can fit between two receipts.
-        if interrupted or (previous is not None and not 0 < now - previous <= MAX_SAMPLE_AGE_S):
+    start = None  # A new pair must start this clock.
+    longest = 0.0  # A single pair covers zero seconds.
+    for row, now, interrupted in _timed_rows("squint", rows, times, breaks):
+        if interrupted:
             start = None  # Do not count confirmation time across lost tracking or a stalled receiver.
-        previous = now
         if not _squint_pair_matches(row, thresholds):
             start = None
             continue
@@ -469,6 +595,56 @@ def _squint_pair_matches(row: dict, thresholds: dict) -> bool:
         and max(left, right) <= thresholds["squint_max_eye_closure"]
         and abs(left - right) <= thresholds["squint_max_eye_difference"]
     )
+
+
+def _can_start_forward(row: dict, settings: dict) -> bool:
+    """Mirror the hold controller's open-eye exception when checking for unintended Forward."""
+    if _squint_pair_matches(row, settings):  # The ordinary calibrated closure envelope already qualifies.
+        return True
+    return (
+        row["LidTightenerL"] >= settings["squint_threshold"]  # Only activation can begin a new command.
+        and row["LidTightenerR"] >= settings["right_squint_threshold"]  # Both lids must qualify together.
+        and _released_pair(row, settings)  # Keep a slightly offset but released closure eligible.
+    )
+
+
+def _forward_conflict(
+    evidence: dict,
+    settings: dict,
+    times: dict,
+    breaks: dict,
+    confirm_s: float,
+    wink_delays: tuple[float, float, float] = _DEFAULT_WINK_DELAYS,  # Use the selected confirmation delays.
+    neutral_s: float = 0.25,  # Keep post-blink behavior consistent with the active hold profile.
+) -> EyeCalibrationError | None:
+    """Check whether a non-squint cue could confirm Forward from an initially armed face."""
+    if not _finite(confirm_s) or not 0.30 <= confirm_s <= 1.0:  # Reject malformed durations before comparison.
+        return EyeCalibrationError("profile", "Unsupported squint confirmation duration", phase="squint")
+    for phase in ("neutral", "blink", "left_wink", "right_wink"):
+        if phase not in evidence:  # A three-prompt refresh has no new deliberate winks.
+            continue
+        start = None  # Every negative example must span the actual confirmation period.
+        armed = True  # Replay each prompt independently from a relaxed pose.
+        runs = _wink_runs(phase, evidence, settings, times, breaks, wink_delays, neutral_s)  # Same turn timeline.
+        for row, now, interrupted, side, _, _ in runs:  # Pending and confirmed winks both take priority.
+            if interrupted:  # Never accumulate support across invalid or stale packets.
+                start = None
+            if side is not None:  # Include release-band evidence while the same turn is still held.
+                armed = False  # A clear turn wins and its tightening cannot become a new Forward request.
+            elif (
+                row["LidTightenerL"] <= settings["squint_release_threshold"]
+                and row["LidTightenerR"] <= settings["right_squint_release_threshold"]
+            ):
+                armed = True  # Both lids have released since any preceding wink.
+            if not armed or not _can_start_forward(row, settings):
+                start = None  # Discard shorter runs and isolated high samples.
+            elif start is None:
+                start = now  # Begin at the first eligible observation, exactly as in hold preview.
+            elif now - start + 1e-12 >= confirm_s:  # Include equality at the configured deadline.
+                issue = {"neutral": "neutral", "blink": "blink_samples"}.get(phase, "wink_overlap")
+                label = phase.replace("_", " ").capitalize()  # Keep measurements out of the diagnosis.
+                return EyeCalibrationError(issue, f"{label} can trigger squint Forward", phase=phase)
+    return None  # No uninterrupted unintended squint reached confirmation.
 
 
 def _fit_squint(captures: dict, stats: dict, wink_overrides: dict, blink_floor: float) -> dict:
@@ -521,6 +697,8 @@ def fit_eye_calibration(
     *,
     squint_times: list[float] | None = None,
     squint_confirm_s: float = 0.50,
+    wink_delays: tuple[float, float, float] = _DEFAULT_WINK_DELAYS,  # Mirror the active hold controller.
+    neutral_s: float = 0.25,  # Blink recovery after a sustained released pose.
 ) -> dict:
     """Fit all eye controls from the five labeled captures.
 
@@ -528,12 +706,15 @@ def fit_eye_calibration(
     percent on the left and 45 percent on the right, with a cross-eye margin.
     Gentle squint uses 6 and 15 percent with explicit margins above relaxation.
     Neither turn may start during another prompted gesture, including blink
-    transitions and relaxation. Squint must also remain distinct from blinking.
+    transitions and relaxation. A sustained Forward must occur only during
+    the squint prompt. Other offline prompts cover their full duration uniformly.
 
     Args:
         captures: Phase-labeled rows of the four eye channels.
         squint_times: Receipt times in seconds. Omit only for uniformly sampled full-prompt fixtures.
         squint_confirm_s: Confirmation interval used by the facial controller.
+        wink_delays: Required left, right and post-blink confirmation times in seconds.
+        neutral_s: Continuous relaxed time required after a blink when closure offsets remain.
 
     Returns:
         Complete controller overrides and aggregate phase statistics.
@@ -542,15 +723,19 @@ def fit_eye_calibration(
         EyeCalibrationError: A capture is invalid or its gestures overlap.
     """
     # Offline callers supply a single complete set of rows for fitting and verification.
-    return _fit_full(captures, captures, squint_times, squint_confirm_s)
+    times = {"squint": squint_times} if squint_times is not None else {}  # Preserve explicit offline timing.
+    return _fit_full(captures, captures, times, squint_confirm_s, {}, wink_delays=wink_delays, neutral_s=neutral_s)
 
 
 def _fit_full(
     captures: dict,
     evidence: dict,
-    squint_times: list[float] | None,
+    times: dict[str, list[float]],
     squint_confirm_s: float,
-    breaks: set[int] | None = None,
+    breaks: dict[str, set[int]],
+    fallback_overrides: dict | None = None,  # An existing squint may remain enabled after a failed fit.
+    wink_delays: tuple[float, float, float] = _DEFAULT_WINK_DELAYS,  # No change to the saved marker schema.
+    neutral_s: float = 0.25,  # Active recovery delay.
 ) -> dict:
     """Fit amplitudes at the established cadence and verify every observed eye pair."""
     stats = _validated_statistics(captures, CAPTURE_PHASES)
@@ -565,15 +750,32 @@ def _fit_full(
     conflict = _wink_conflict(evidence, CAPTURE_PHASES, wink_overrides)  # Protect both full and fallback fits.
     try:
         squint_overrides = _fit_squint(fitting_rows, fit_stats, wink_overrides, blink_floor)
-        if conflict is not None:  # An otherwise successful squint fit cannot excuse a wrong turn.
+        proposed = {**wink_overrides, **squint_overrides}  # Match the complete proposed controller.
+        conflict = conflict or _forward_conflict(
+            evidence, proposed, times, breaks, squint_confirm_s, wink_delays, neutral_s
+        )  # Verify the combined settings, including post-blink recovery.
+        if conflict is not None:  # A valid intended hold cannot excuse a second, unintended action.
             raise conflict
         summary["squint_hold_s"] = _check_squint_hold(
-            evidence["squint"], squint_times, squint_confirm_s, {**wink_overrides, **squint_overrides}, breaks
+            evidence["squint"], times.get("squint"), squint_confirm_s, proposed, breaks.get("squint")
         )
     except EyeCalibrationError as error:
         error.summary = dict(summary)
+        mixed = {**(fallback_overrides or {}), **wink_overrides}  # Only a qualified prior Forward can survive.
+        if conflict is None and fallback_overrides is not None:  # Check the profile that would actually remain.
+            conflict = _forward_conflict(evidence, mixed, times, breaks, squint_confirm_s, wink_delays, neutral_s)
         if conflict is None:  # Offer the independent wink pair only when every negative example passed.
-            error.summary["validated_wink_overrides"] = wink_overrides
+            try:  # The fallback may have different lid-release markers from a failed candidate.
+                error.summary["wink_hold_s"] = _check_wink_holds(evidence, mixed, times, breaks, wink_delays, neutral_s)
+            except EyeCalibrationError:  # Preserve the original squint diagnosis when both fits fail.
+                pass  # Neither wink is offered without continuous evidence on both sides.
+            else:
+                error.summary["validated_wink_overrides"] = wink_overrides  # Never save the rejected squint.
+        raise
+    try:  # Qualify each positive gesture against the exact markers the launcher would install.
+        summary["wink_hold_s"] = _check_wink_holds(evidence, proposed, times, breaks, wink_delays, neutral_s)
+    except EyeCalibrationError as error:
+        error.summary = dict(summary)  # No fallback from an unconfirmed turn.
         raise
     return {
         "overrides": {**wink_overrides, **squint_overrides},
@@ -642,31 +844,38 @@ def fit_squint_calibration(
         EyeCalibrationError: The old profile or new measurements cannot support a distinct squint.
     """
     # Offline refreshes verify the same complete rows used for estimating the new thresholds.
-    return _fit_refresh(captures, retained_overrides, captures, squint_times, squint_confirm_s)
+    times = {"squint": squint_times} if squint_times is not None else {}  # Use the same offline timing contract.
+    return _fit_refresh(captures, retained_overrides, captures, times, squint_confirm_s, {})  # Uniform other cues.
 
 
 def _fit_refresh(
     captures: dict,
     retained_overrides: dict,
     evidence: dict,
-    squint_times: list[float] | None,
+    times: dict[str, list[float]],
     squint_confirm_s: float,
-    breaks: set[int] | None = None,
+    breaks: dict[str, set[int]],
+    wink_delays: tuple[float, float, float] = _DEFAULT_WINK_DELAYS,  # No new deliberate winks on a refresh.
+    neutral_s: float = 0.25,  # Negative observations still follow the current recovery profile.
 ) -> dict:
     """Recheck retained turn markers against the full stream while refreshing the squint fit."""
     overrides = _validated_retained_overrides(retained_overrides)
     stats = _validated_statistics(captures, tuple(name for name, _, _ in SQUINT_PHASES))
+    evidence = {phase: evidence[phase] for phase in stats}  # A refresh only observes these three new prompts.
     summary = {"mode": "squint", "phases": stats}
     try:
         fitting_rows, fit_stats, blink_floor, excluded = _prepare_fitting(captures, stats)
         summary.update(fit_phases=fit_stats, blink_reference=blink_floor, blink_excluded_counts=excluded)
         squint_overrides = _fit_squint(fitting_rows, fit_stats, overrides, blink_floor)
         conflict = _wink_conflict(evidence, tuple(stats), overrides)  # Check even brief crossings of a saved marker.
-        if conflict is not None:  # Never refresh Forward on evidence that can also start a turn.
+        overrides.update(squint_overrides)  # Work on the validated copy, leaving the retained profile intact.
+        conflict = conflict or _forward_conflict(
+            evidence, overrides, times, breaks, squint_confirm_s, wink_delays, neutral_s
+        )  # Check neutral and blink observations with the retained winks.
+        if conflict is not None:  # Check retained turns and new Forward against the same three prompts.
             raise conflict
-        overrides.update(squint_overrides)
         summary["squint_hold_s"] = _check_squint_hold(
-            evidence["squint"], squint_times, squint_confirm_s, overrides, breaks  # Include every interruption.
+            evidence["squint"], times.get("squint"), squint_confirm_s, overrides, breaks.get("squint")
         )
     except EyeCalibrationError as error:
         error.summary = {**summary, **(error.summary or {})}
@@ -999,10 +1208,20 @@ class EyeCalibration:
 
     Args:
         squint_confirm_s: Required continuous hold in seconds, from the active controller.
+        wink_delays: Left, right and post-blink confirmation times in seconds.
+        neutral_s: Required relaxed time when released eye offsets remain after a blink.
     """
 
-    def __init__(self, *, squint_confirm_s: float = 0.50) -> None:
+    def __init__(
+        self,
+        *,
+        squint_confirm_s: float = 0.50,
+        wink_delays: tuple[float, float, float] = _DEFAULT_WINK_DELAYS,
+        neutral_s: float = 0.25,
+    ) -> None:
         self._squint_confirm_s = squint_confirm_s
+        self._wink_delays = wink_delays  # Check both sides against their actual configured delays.
+        self._neutral_s = neutral_s  # Preserve the user's recovery delay across calibration restarts.
         self.state = "idle"
         self.mode = "full"
         self.issue = ""
@@ -1015,6 +1234,7 @@ class EyeCalibration:
         self._phases = PHASES
         self._completed_phases: list[str] = []
         self._retained_overrides: dict | None = None
+        self._fallback_overrides: dict | None = None  # Full fits may retain a previously enabled squint.
         self._phase_index = 0
         self._phase_started_s = 0.0
         self._started_s = 0.0
@@ -1026,24 +1246,38 @@ class EyeCalibration:
         self._captures: dict[str, list[dict[str, float]]] = {}
         self._capture_times: dict[str, list[float]] = {}
         self._evidence: dict[str, list[dict[str, float]]] = {}  # Keep each fresh pair for turn checks.
-        self._squint_times: list[float] = []  # Time holds from the full stream of squint observations.
-        self._squint_breaks: set[int] = set()  # Repeated invalid polls need just one boundary per gap.
+        self._evidence_times: dict[str, list[float]] = {}  # Time each fresh pair, including negative examples.
+        self._evidence_breaks: dict[str, set[int]] = {}  # Multiple invalid polls need one boundary per gap.
 
     @property
     def active(self) -> bool:
         """Return whether an explicitly started session is still running."""
         return self.state == "running"
 
-    def start(self, *, now_s: float, retained_overrides: dict | None = None) -> dict:
-        """Start full calibration or a three-phase squint refresh with saved winks."""
+    def start(
+        self, *, now_s: float, retained_overrides: dict | None = None, fallback_overrides: dict | None = None
+    ) -> dict:
+        """Start a full calibration or a three-phase squint refresh.
+
+        Args:
+            now_s: Monotonic time when the first instruction appears.
+            retained_overrides: Select the three-phase refresh and retain the saved winks.
+            fallback_overrides: During a full fit, check any separate winks against this retained Forward profile.
+        """
         if not _finite(now_s):
             raise ValueError("Calibration time must be finite")
+        if retained_overrides is not None and fallback_overrides is not None:
+            raise ValueError("A squint refresh cannot install separate winks")  # These are distinct protocols.
+        fallback = _validated_retained_overrides(fallback_overrides) if fallback_overrides is not None else None
         retained = _validated_retained_overrides(retained_overrides) if retained_overrides is not None else None
         last_failure = self.last_failure
         last_cancellation = self.last_cancellation
-        self.__init__(squint_confirm_s=self._squint_confirm_s)
+        self.__init__(
+            squint_confirm_s=self._squint_confirm_s, wink_delays=self._wink_delays, neutral_s=self._neutral_s
+        )  # Preserve all controller delays while discarding previous capture state.
         self.last_failure = last_failure
         self.last_cancellation = last_cancellation
+        self._fallback_overrides = fallback  # The prior profile cannot affect the new full fit itself.
         if retained is not None:
             self.mode = "squint"
             self._phases = SQUINT_PHASES
@@ -1053,6 +1287,8 @@ class EyeCalibration:
         self._captures = {phase: [] for phase, _, _ in self._phases}
         self._capture_times = {phase: [] for phase, _, _ in self._phases}
         self._evidence = {phase: [] for phase in self._captures}  # Refresh sessions have no deliberate wink rows.
+        self._evidence_times = {phase: [] for phase in self._captures}  # Align times and complete eye rows.
+        self._evidence_breaks = {phase: set() for phase in self._captures}  # Never share gaps across prompts.
         return self.status()
 
     def cancel(self, reason: str = "cancelled") -> dict:
@@ -1097,8 +1333,9 @@ class EyeCalibration:
         self._captures.clear()
         self._capture_times.clear()
         self._evidence.clear()  # Release every full-rate row on success, failure or cancellation.
-        self._squint_times.clear()  # Retain only the aggregate longest qualifying hold.
-        self._squint_breaks.clear()  # Never carry an interruption into another session.
+        self._evidence_times.clear()  # Keep no individual observation timestamps.
+        self._evidence_breaks.clear()  # Never carry an interruption into another session.
+        self._fallback_overrides = None  # Discard the in-memory copy of the previous profile.
 
     def _fail(self, issue: str, detail: str, *, phase: str = "", summary: dict | None = None) -> dict:
         """Keep aggregate diagnostics and identify the failed capture without applying a profile."""
@@ -1172,16 +1409,15 @@ class EyeCalibration:
         elapsed = now_s - self._phase_started_s
         if elapsed < preparation_s:  # Preparatory poses are outside the labeled window.
             return self.status()
-        if phase == "squint" and (gap or not valid):  # Invalid frames can be shorter than one fitting interval.
-            self._squint_breaks.add(len(self._squint_times))  # Restart at the next valid observation.
+        if gap or not valid:  # An interruption in any prompt can be shorter than one fitting interval.
+            self._evidence_breaks[phase].add(len(self._evidence[phase]))  # Restart at the next valid pair.
         start = self._phase_started_s + preparation_s  # A closing poll may deliver an earlier in-window packet.
         in_window = row is not None and start <= sample.received_at < start + capture_s
         if in_window:  # Check receipt time before changing phases, including at the very last poll.
             if len(self._evidence[phase]) >= MAX_EVIDENCE_PER_PHASE:  # Never silently truncate a prompt.
                 return self._fail("samples", f"Too many fresh samples to verify {phase}")
             self._evidence[phase].append(row)  # One packet can seed a turn below the next activation threshold.
-            if phase == "squint":  # Only the bilateral hold check needs per-observation timestamps.
-                self._squint_times.append(float(sample.received_at))  # Include short dips between fit ticks.
+            self._evidence_times[phase].append(float(sample.received_at))  # Include dips between fit ticks.
         if elapsed >= preparation_s + capture_s:
             if capture_s:
                 times = self._capture_times[phase]
@@ -1194,12 +1430,16 @@ class EyeCalibration:
                 try:
                     checks = {
                         "evidence": self._evidence,  # Keep all negative examples, including between fit ticks.
-                        "squint_times": self._squint_times,  # Align one receipt time to every fresh squint row.
-                        "breaks": self._squint_breaks,  # Split holds at explicit tracking failures.
+                        "times": self._evidence_times,  # Align one receipt time to every complete eye pair.
+                        "breaks": self._evidence_breaks,  # Split holds at explicit tracking failures.
                         "squint_confirm_s": self._squint_confirm_s,
+                        "wink_delays": self._wink_delays,  # Include the longer post-blink confirmation.
+                        "neutral_s": self._neutral_s,  # A sustained neutral after a blink restores normal timing.
                     }
                     if self._retained_overrides is None:
-                        self.result = _fit_full(self._captures, **checks)  # Validate new winks before offering them.
+                        self.result = _fit_full(
+                            self._captures, fallback_overrides=self._fallback_overrides, **checks  # Full capture.
+                        )
                     else:
                         self.result = _fit_refresh(self._captures, self._retained_overrides, **checks)  # Saved winks.
                     self.result["summary"]["duration_s"] = now_s - self._started_s

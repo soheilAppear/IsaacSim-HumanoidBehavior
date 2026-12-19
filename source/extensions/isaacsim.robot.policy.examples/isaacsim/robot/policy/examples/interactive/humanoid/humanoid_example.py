@@ -4203,6 +4203,8 @@ class HumanoidExample(BaseSample):
         So accelerating uses the slow attack, and anything that reduces the command —
         releasing, reversing a turn, braking — uses a much faster release. The brake
         bypasses this entirely (see ``_locomotion_brake``) and zeroes the command outright.
+        Gaze and FACE reversals brake until the command reaches zero, then accelerate
+        in the new direction for the remaining fraction of the same input interval.
         """
         if self._base_command is None:
             return
@@ -4246,23 +4248,32 @@ class HumanoidExample(BaseSample):
             # simulation time here multiplied its delay in a slow VR session.
             # Motor dynamics and joint-speed limits still use physics time.
             dt = self._teleop_input_dt
+        elapsed = max(float(dt), 0.0)  # Use the same nonnegative input interval on every axis.
+        # Enabling FACE resets the hybrid selector to gaze. A stick takeover has its own independent response.
+        gaze_or_face = self._gaze_walking_enabled and self._hybrid_locomotion.selection.source == "gaze"
         current = self._base_command
         for axis in range(3):
             if self._locomotion_brake and axis < 2:
                 current[axis] = 0.0
                 continue
             target_axis = target_command[axis]
-            # Toward zero, or reversing sign: that is a release, and it should be quick.
-            decelerating = abs(float(target_axis)) < abs(float(current[axis])) or (
-                float(target_axis) * float(current[axis]) < 0.0
-            )
+            requested, previous = float(target_axis), float(current[axis])  # Read each tensor scalar only once.
+            reversing = requested * previous < 0.0  # Both values must be nonzero and have opposite signs.
+            decelerating = abs(requested) < abs(previous) or reversing  # Preserve the fast approach to zero.
             # Heading feedback corrects an observed error, so its yaw component
             # responds faster as translation requests increase. Translation and
             # deliberate turns keep their owner's attack setting; stale gaze/face
             # state cannot affect a different owner.
             heading_correction = gaze_heading_correction or facial_heading_correction
             axis_attack = 0.30 / self._teleop_speed_scale if axis == 2 and heading_correction else attack
-            alpha = 1.0 - math.exp(-max(float(dt), 0.0) / (release if decelerating else axis_attack))
+            if reversing and gaze_or_face:  # Keep the existing stick, keyboard and gesture response.
+                # Solve the release exponential for the exact zero crossing, even for tiny signed residuals.
+                crossing = release * math.log1p(abs(previous / requested))  # Time spent braking under this request.
+                remaining = elapsed - crossing  # Negative means the old direction is still slowing down.
+                ramp = release if remaining < 0.0 else axis_attack  # Accelerate only after crossing zero.
+                current[axis] = -requested * math.expm1(-remaining / ramp)  # Avoid cancellation near zero.
+                continue  # The whole interval has been applied, including any post-crossing fraction.
+            alpha = 1.0 - math.exp(-elapsed / (release if decelerating else axis_attack))  # Single segment.
             current[axis] = current[axis] + (target_axis - current[axis]) * alpha
 
     def _walking_stop_command(self, dt: float, operator_command):

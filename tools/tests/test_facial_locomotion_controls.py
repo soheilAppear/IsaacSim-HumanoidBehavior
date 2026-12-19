@@ -2249,6 +2249,35 @@ class TestFacialLocomotionControls(unittest.TestCase):
         self.assertEqual(result.velocity, (0, 0, 0))
         self.assertTrue(result.stop_immediately)
 
+    def test_opposite_eye_intent_stops_an_active_hold_before_mouth_completion(self) -> None:
+        from test_face_tracking_input_controls import eye_frame, frame  # Decode real split OSC bundles in memory.
+
+        lids = dict(LidTightenerL=0.7, LidTightenerR=0.7)  # Supply both channels required by the squint mode.
+        right = frame(EyesClosedR=0.75, **lids)  # A new right turn must earn its own 250 ms confirmation.
+        for previous, packet in (("forward", frame(**lids)), ("turn_left", frame(EyesClosedL=0.75, **lids))):
+            for split in (False, True):  # Compare a full gesture change and eyes arriving ahead of the mouth.
+                with self.subTest(previous=previous, split=split):
+                    receiver, _ = self._arm_split_osc()  # Begin with a fully tracked, moving configuration.
+                    for _ in range(12):  # Exceed both the left wink and squint confirmation times.
+                        prior, active = self._osc_tick(receiver, packet)
+                    self.assertEqual((active.state, active.target), ("active", previous))  # No preview shortcut.
+                    self.assertTrue(any(active.velocity))  # Confirm a real request existed before the switch.
+                    change = eye_frame(EyesClosedR=0.75, **lids) if split else right  # Keep the eyes identical.
+                    sample, waiting = self._osc_tick(receiver, change)  # Stop at the first conflicting eye pair.
+                    self.assertEqual(sample.eye_sequence, prior.eye_sequence + 1)  # The eyes always refresh.
+                    self.assertEqual(sample.sequence, prior.sequence + int(not split))  # The mouth may lag.
+                    self.assertEqual((waiting.state, waiting.target), ("confirming", "turn_right"))
+                    self.assertTrue(waiting.stop_immediately)  # Preserve the motion engine's hard stop.
+                    self.assertEqual(waiting.velocity, (0, 0, 0))  # Never overlap the old and new direction.
+                    if split:  # Stop immediately, but count only complete observations toward the new turn.
+                        _, waiting = self._osc_tick(receiver, right)  # This is the first complete new pose.
+                        self.assertEqual(waiting.progress, 0.0)  # The eye-only update gave no head start.
+                    for _ in range(4):  # Four intervals of 50 ms remain below the right-eye deadline.
+                        _, pending = self._osc_tick(receiver, right)
+                        self.assertFalse(any(pending.velocity))  # No early request in either packet order.
+                    _, confirmed = self._osc_tick(receiver, right)  # The fifth interval completes the hold.
+                    self.assertEqual(confirmed.activated_action, "turn_right")  # Normal confirmation still works.
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -35,15 +35,25 @@ def _validation(path: Path) -> dict:
         or report.get("study_preview_passed") is not True
     ):
         raise ValueError("Choose a successful native --study-preview validation JSON file.")
-    return {  # Drop all paths, measurements and other session data.
+    study = {  # Drop all paths, measurements and other session data.
         "phase": "complete",  # The validator passed every required phase.
         "results": report.get("study_results"),  # Export only the ten rows.
         "verify_turns": report.get("verify_turns") is True,  # Do not pool two different controller settings.
     }
+    if report.get("follow_up") is True:  # Require the native check to include the requested extra observations.
+        study["follow_up"] = report["study_follow_up"]  # The renderer separately validates the source links.
+    elif "study_follow_up" in report:  # Never suppress recorded errors through a mismatched method flag.
+        raise ValueError("Check the follow-up setting in the validation file.")
+    return study  # Older ten-prompt reports require no migration.
 
 
 def _summary(args: argparse.Namespace) -> tuple[str, str]:
     """Prepare both output formats before creating anything on disk."""
+    if args.audit_holds:  # This experiment depends only on synthetic capture order.
+        from gesture_lab.hold_audit import audit_holds  # Fit and replay each independent pair.
+        from gesture_lab.hold_report import render_audit  # Report decisions and mark intervals only.
+
+        return render_audit(audit_holds())  # Never mix a saved wearer's settings with synthetic refits.
     if args.map_closures:  # Isolate one source of interference without changing a profile.
         from gesture_lab.closure_map import map_closures  # Sweep synthetic closures on both previews.
         from gesture_lab.closure_report import render_map  # Show observed responses at every input level.
@@ -64,7 +74,7 @@ def _summary(args: argparse.Namespace) -> tuple[str, str]:
     if args.demo:
         from gesture_lab.study_replay import experiment  # Simulate each pre-cue and prompt on a real preview.
 
-        demo = experiment(args.profile, verify_turns=args.verify_turns)  # Keep the original comparison local.
+        demo = experiment(args.profile, verify_turns=args.verify_turns, follow_up=args.follow_up)  # Local replay.
         study = demo["study"]  # Report one representative run alongside the paired matrix.
         profile = "saved profile" if args.profile else "starter"  # Never print the selected path.
         source = f"Scripted pulse and missing rays · {demo['hz']} Hz · {profile}"
@@ -88,6 +98,7 @@ def main(argv: list[str] | None = None) -> int:
     sources.add_argument("--demo", action="store_true", help="Run eight rates and four scripted conditions offline.")
     sources.add_argument("--compare-turns", action="store_true", help="Measure false turns and missed winks offline.")
     sources.add_argument("--map-closures", action="store_true", help="Vary one scripted eye closure at a time.")
+    sources.add_argument("--audit-holds", action="store_true", help="Reorder identical packets in synthetic fits.")
     sources.add_argument(
         "--live", action="store_true", help="Read the finished check in the running local Isaac scene."
     )
@@ -95,11 +106,16 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(  # A live or saved run already chose its own controller at startup.
         "--verify-turns", action="store_true", help="Run --demo with an ordinary and a verified preview together."
     )
+    parser.add_argument(  # This never changes a recorded run or an already active headset session.
+        "--follow-up", action="store_true", help="Retest missed holds and stable controls in --demo --verify-turns."
+    )
     parser.add_argument("--profile", type=Path, help="Use a local schema 1 profile for an offline experiment.")
     parser.add_argument("--html", type=Path, help="Write a new, local .html file. Existing files are protected.")
     args = parser.parse_args(argv)  # Refuse mixed or implicit input sources.
     if args.verify_turns and not args.demo:  # Never relabel live or archived decisions with a different rule.
         parser.error("--verify-turns requires --demo. Choose the study launcher option for a headset run.")
+    if args.follow_up and not args.verify_turns:  # Reject before loading a profile or connecting to local Kit.
+        parser.error("--follow-up requires --demo --verify-turns.")
     if args.profile and not (args.demo or args.compare_turns or args.map_closures):  # Recorded settings are fixed.
         parser.error("--profile requires --demo, --compare-turns or --map-closures.")
     if args.html and (args.html.suffix.lower() != ".html" or args.html.exists()):  # Reject before reading Kit.

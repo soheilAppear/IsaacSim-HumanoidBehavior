@@ -78,6 +78,7 @@ class FacialLocomotionIntegration:
         heading = host._gaze_locomotion.config
         self._study_requested = os.environ.get("G1_FACE_STUDY_PREVIEW", "").strip() == "1"  # Explicit study.
         verify = os.environ.get("G1_FACE_VERIFY_TURNS", "").strip() == "1"  # Separate comparison opt-in.
+        self._follow_up = os.environ.get("G1_FACE_FOLLOW_UP", "").strip() == "1"  # Only paired studies use it.
         config = FacialLocomotionConfig(
             verify_turns=self._study_requested and heading.preview and heading.control_mode == "hold" and verify,
             preview=host._gaze_locomotion.config.preview
@@ -168,7 +169,15 @@ class FacialLocomotionIntegration:
             ),
             neutral_s=float(os.environ.get("G1_FACE_NEUTRAL_S", "0.25")),
         )
-        self.calibration = EyeCalibration(squint_confirm_s=config.squint_confirm_s)
+        self.calibration = EyeCalibration(  # Measure sustained holds using the actual active controller delays.
+            squint_confirm_s=config.squint_confirm_s,  # Preserve the existing bilateral requirement.
+            neutral_s=config.neutral_s,  # Use the launcher's actual post-blink recovery interval.
+            wink_delays=(  # Do not assume both eyes use the same confirmation time.
+                config.confirm_s,  # Left wink delay.
+                config.right_wink_confirm_s or config.confirm_s,  # Follow the controller's right-eye fallback.
+                config.post_blink_wink_confirm_s,  # A freshly closed pair requires a longer unilateral hold.
+            ),
+        )
         self.calibration_audio = CalibrationAudio(
             device_name=os.environ.get(
                 "G1_FACE_CALIBRATION_AUDIO_DEVICE",
@@ -338,7 +347,11 @@ class FacialLocomotionIntegration:
             **profile,
             "overrides": {**profile["overrides"], **winks},
             "requires_recalibration": needs_forward,
-            "wink_fit": {"source": "labeled_samples", "squint_issue": status["issue"]},
+            "wink_fit": {  # Keep the source of the new turn evidence distinct from the retained squint summary.
+                "source": "labeled_samples",  # These markers come from the latest full capture.
+                "squint_issue": status["issue"],  # Explain why the corresponding Forward fit was rejected.
+                "wink_hold_s": summary.get("wink_hold_s"),  # Keep only the two measured durations.
+            },
         }
         updated = self._validated_profile(config, profile)
         self.controller = FacialLocomotion(replace(updated, squint_enabled=not needs_forward))
@@ -469,7 +482,10 @@ class FacialLocomotionIntegration:
         self.calibration_issue = ""
         self.calibration_audio.reset()
         try:
-            self.calibration.start(now_s=time.monotonic())
+            retained = self._eye_profile if not self.calibration_required else None  # Only an eligible prior fit.
+            self.calibration.start(  # Check any candidate fallback winks against the actual retained Forward.
+                now_s=time.monotonic(), fallback_overrides=retained["overrides"] if retained is not None else None
+            )
         except ValueError as error:
             self.calibration_issue = "profile"
             raise RuntimeError(
@@ -542,7 +558,10 @@ class FacialLocomotionIntegration:
             return
         if self._study is None:  # Create a schedule only on a valid FACE tick.
             self._study = EyeStudy(  # One clock and one set of visible instructions for the entire comparison.
-                config.neutral_s, config.max_sample_age_s, compare_original=config.verify_turns
+                config.neutral_s,  # Keep the same neutral hold even during a repeat.
+                config.max_sample_age_s,  # Use the actual face stream's expiration limit.
+                compare_original=config.verify_turns,  # Compare on exactly the same receiver packets.
+                follow_up=config.verify_turns and self._follow_up,  # Never alter ordinary preview or walking.
             )
             self._study_config = (config, gaze)  # The immutable pair identifies these preview settings.
             if config.verify_turns:  # The reference differs only in how it confirms disputed turns.

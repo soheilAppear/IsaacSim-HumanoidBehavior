@@ -1031,9 +1031,14 @@ directly to another valid button replaces the hold request in the same callback,
 without an intervening off-all-buttons sample. A positive dwell override starts
 a fresh dwell for the new target. Looking outside all buttons
 ramps the requested velocity toward zero through the existing 0.06-second release
-filter; eye loss, button occlusion, a callback gap, or session failure requests
-zero immediately. Movement uses the existing 0.30-second attack filter; both
-filter constants use wall time. Physical braking still takes time. A valid look
+filter. Eye loss, button occlusion, a callback gap, or session failure requests
+zero immediately. Gaze acceleration takes 0.30 seconds times the selected
+speed scale. FACE has its own 0.30-second default. Both use wall time.
+On reversal the faster release applies only up to the zero crossing. Any
+time left in that tick uses the active input's acceleration setting.
+The [reversal tests](../tools/tests/test_command_reversal_controls.py) cover
+tiny residuals, direct reversals, heading correction and stick takeover.
+Physical braking still takes time. A valid look
 outside all buttons rearms the next selection without a separate gaze settling
 wait. Startup/reset, tracking loss, occlusion, session loss and callback gaps still
 disarm gaze and require a fresh valid off-all-buttons sample; direct switching
@@ -2236,6 +2241,13 @@ hold preview. A failed comparison interrupts the exercise. Normal preview
 and moving sessions do not allocate a second controller. For the automated
 check, [run the native validator](gesture-study.md#verification) with both
 `--study-preview` and `--verify-turns`.
+
+Append `--follow-up` to the verified launcher or native validator to select
+`G1_FACE_FOLLOW_UP=1`. The [follow-up](gesture-study.md#optional-follow-up)
+retains the primary ten rows, then verifies new prompts on separate neutral
+windows. The native fixture observes 40 panel states and measures motion
+during each additional hold. For a separate [offline calibration check](hold-audit.md),
+run `python -B tools/run_eye_study.py --audit-holds` from the project root.
 
 ### Full humanoid suite
 

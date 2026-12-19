@@ -796,6 +796,13 @@ launch a new session with `.\tools\launch_gesture_study.bat --verify-turns`.
 Release both lids. Check for missed intentional winks as well as unwanted
 turns in the report. The walking launcher does not enable this experiment.
 
+To [repeat selected misses](docs/gesture-study.md#optional-follow-up), use
+`.\tools\launch_gesture_study.bat --verify-turns --follow-up`. Keep following
+the same prompts until the score appears. The panel can add up to three more
+holds. **RECOVERED** counts successful retries. **EXTRA WRONG** counts new
+wrong actions, including mistakes on control prompts. The first score always
+uses the original ten cues. Save the report before enabling FACE again.
+
 #### Practice a second attempt
 
 Use `.\tools\launch_gesture_practice.bat` without arguments. It starts the
@@ -1121,6 +1128,17 @@ eye clearly open and the **0.25-second** confirmation with the launcher defaults
 With a saved profile, opposite-eye start limits are learned independently. Their
 continuation limit adds at most **0.05**, bounded below the opposite eye's activation
 threshold. The fitted closure-difference requirement also keeps the wink unilateral.
+
+Calibration now [checks actual hold time](docs/hold-audit.md) on each side
+and tests whether a blink or wink could sustain a Forward request. Brief
+interruptions can break a hold even if most samples look good. If one wink
+fails, relax, check its opposite-eye bar and try the full five prompts again.
+When a squint fit fails, new winks must also clear any retained Forward settings.
+
+During a direction change, a conflicting eye update clears the active FACE
+request immediately, even when a mouth update lags. The new direction must
+still confirm. Opposite gaze or FACE requests brake to zero before building
+speed in the new direction. The simulated body takes time to respond.
 
 The in-headset status identifies what recognition needs:
 

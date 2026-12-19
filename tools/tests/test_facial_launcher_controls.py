@@ -75,6 +75,21 @@ class TestFacialLauncherControls(unittest.TestCase):
         result, values, _ = self._run_launcher("--move", practice=True)  # No options are forwarded.
         self.assertEqual((result.returncode, values), (2, {}))  # Reject before calling the VR entry point.
 
+    def test_follow_up_requires_both_explicit_flags_and_keeps_the_study_anchored(self) -> None:
+        """Protect the optional retest against inherited state and mixed launch options."""
+        env = {"G1_FACE_FOLLOW_UP": "1"}  # Simulate a terminal left over from another comparison.
+        for flags in ((), ("--verify-turns",)):  # Neither existing launch command should change duration.
+            _, values, _ = self._run_launcher(*flags, study=True, overrides=env)  # Stub only the Kit entry.
+            self.assertEqual(values["G1_FACE_FOLLOW_UP"], "0")  # No implicit collection of extra trials.
+        args = ("--verify-turns", "--follow-up")  # The only two-option form the wrapper accepts.
+        result, values, tail = self._run_launcher(*args, study=True, exit_code=17)  # Check error propagation.
+        self.assertEqual((result.returncode, tail), (17, "--no-recording"))  # Forward no study flags to Kit.
+        for name in ("FACE_VERIFY_TURNS", "FACE_STUDY_PREVIEW", "FACE_FOLLOW_UP", "FACE_PREVIEW", "GAZE_PREVIEW"):
+            self.assertEqual(values[f"G1_{name}"], "1")  # Require both anchored previews and both opt-ins.
+        for flags in (("--follow-up",), args[::-1], (*args, "--move")):  # Refuse unsupported combinations.
+            result, values, _ = self._run_launcher(*flags, study=True)  # Never launch on invalid options.
+            self.assertEqual((result.returncode, values), (2, {}))  # Preserve the original bad-usage exit code.
+
     def test_study_is_anchored_without_retry_hints_or_recording(self) -> None:
         """Verify preview, explicit isolation, failure propagation and rejection of motion flags."""
         inherited = {  # Simulate an environment left over from a live walk and practice.

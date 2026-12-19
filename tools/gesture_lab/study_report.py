@@ -59,7 +59,9 @@ def _integer(value: object) -> int:
 
 def rows_for_display(study: dict) -> list[tuple[str, ...]]:
     """Build a fresh allowlisted representation without copying a complete input dictionary."""
-    if not isinstance(study, dict) or study.get("phase") != "complete":  # Never invent a partial score.
+    if not isinstance(study, dict) or not (
+        study.get("phase") == "complete" or (study.get("phase") == "interrupted" and "follow_up" in study)
+    ):  # A stopped repeat can preserve an already complete ten-cue result.
         raise ValueError("Finish all ten cues in study preview. If interrupted, toggle FACE off and on.")
     rows = study.get("results")  # Ignore any unrelated metadata.
     if not isinstance(rows, list) or len(rows) != 10 or not all(isinstance(row, dict) for row in rows):
@@ -67,6 +69,13 @@ def rows_for_display(study: dict) -> list[tuple[str, ...]]:
     for start in (0, 5):  # A high score is meaningless if one gesture is absent.
         if Counter(row["prompt"] for row in rows[start : start + 5]) != Counter(_CUES.keys()):
             raise ValueError("Each block must cover all five cues once.")
+    if "follow_up" in study:  # An interrupted run qualifies only if a real repeat plan was interrupted.
+        _validate_follow_up(study)  # Reconstruct the plan from the original ten before accepting any counts.
+    return _display_rows(rows)  # Keep the ten-cue denominator independent of the number of repeats.
+
+
+def _display_rows(rows: list[dict]) -> list[tuple[str, ...]]:
+    """Apply the same observation and verdict checks to scheduled trials and selected repeats."""
     output = []  # Retain only approved scalar text for rendering.
     for index, row in enumerate(rows, 1):  # Preserve the actual randomized order.
         before, during = _integer(row["baseline_samples"]), _integer(row["samples"])  # Independent denominators.
@@ -103,6 +112,10 @@ def rows_for_display(study: dict) -> list[tuple[str, ...]]:
 
 def guidance(study: dict) -> str:
     """Choose one follow-up based on the actual failure pattern, without changing a threshold."""
+    if study["phase"] == "interrupted":  # Only the first ten trials have a final result.
+        return "The follow-up stopped early. Stay in preview and restart FACE for a new comparison."
+    if study.get("follow_up", {}).get("unexpected"):  # Keep a late directional error visible in the headline.
+        return "An unexpected action occurred during the follow-up. Stay in preview and check the flagged direction."
     rows = study["results"]  # Use the same completed run as the table.
     if any(row["unexpected"] is not None for row in rows):  # Never hide a wrong direction behind the total.
         return "Stay in preview. Repeat the unexpected cue after relaxing both eyes. Check the direction before moving."
@@ -190,12 +203,141 @@ def _paired_previews(study: dict, console: list[str]) -> str:
 <div class="scroll"><table><thead><tr>{header}</tr></thead><tbody>{''.join(body)}</tbody></table></div>"""
 
 
+def _check_paired_trial(row: dict) -> None:
+    """Require complete observations before using an action or verdict to select or score a repeat."""
+    if not _ORIGINAL.issubset(row) or type(row.get("released")) is not bool:
+        raise ValueError("Follow-up requires both previews and a recorded release.")  # No implicit successful release.
+    if row.get("withheld") not in (None, "turn_left", "turn_right"):  # Never accept an arbitrary blocked command.
+        raise ValueError("Invalid withheld turn in follow-up.")
+    if "expected" in row and row["expected"] != _TARGETS.get(row["prompt"]):  # Labels cannot redefine the task.
+        raise ValueError("Inconsistent follow-up target.")
+    _response(row, "original_")  # Verify the ordinary controller's commands and times without grading it.
+    _, _, hold, onset = _response(row, "")  # Only the displayed preview has a matched verdict.
+    verdict = row["verdict"]  # The shared display validator checks the error and matched flags separately.
+    if verdict == "unexpected":  # An unexpected action takes precedence over timing and release.
+        return
+    if row["prompt"] in _TARGETS:  # Misses and brief responses are meaningful only for requested actions.
+        if onset is None:  # No onset must also imply a zero hold.
+            if verdict != "missed":
+                raise ValueError("Missing response in follow-up.")
+            return
+        if verdict == "brief" and hold <= 250:  # A hold just under the boundary may round to 250 ms.
+            return
+        if hold < 250:  # A short action cannot count as matched or as an otherwise successful release.
+            raise ValueError("Inconsistent follow-up hold.")
+    elif (row["prompt"], verdict) in (("blink", "blink_unverified"), ("rest", "rest_disturbed")):
+        return  # A failed quiet control has its own label independent of release.
+    if verdict != ("matched" if row["released"] else "release"):  # Protect both sources and repeat outcomes.
+        raise ValueError("Inconsistent follow-up release.")
+
+
+def _validate_follow_up(study: dict) -> None:
+    """Verify the shuffled selection against the same rule used by the running exercise."""
+    from gesture_lab.runtime.eye_follow_up import select_follow_up  # Older reports need no selection logic.
+
+    follow = study["follow_up"]  # Never infer a plan from the presence of unsuccessful cues.
+    if study.get("verify_turns") is not True or not isinstance(follow, dict):
+        raise ValueError("Follow-up requires a verified study.")  # Exclude other controller settings.
+    planned = _integer(follow.get("planned"))  # Reject flags and fractional counts as well as missing fields.
+    repeats = follow.get("results")  # Keep the selected trial list separate from the original ten.
+    if (
+        not isinstance(repeats, list)  # An absent block differs from an intentionally empty selection.
+        or not len(repeats) <= planned <= 3  # Only three distinct positive gestures can qualify.
+        or not all(isinstance(r, dict) for r in repeats)  # Never interpret a primitive as an observed trial.
+    ):
+        raise ValueError("Invalid follow-up rows.")  # Bound inspection before reading any trial content.
+    if (study["phase"] == "interrupted") != (len(repeats) < planned):  # Require actual unfinished work.
+        raise ValueError("Follow-up completion does not match the study phase.")
+    first = study["results"]  # The two five-cue blocks were checked before this call.
+    try:
+        for row in (*first, *repeats):  # A boolean, partial row or invalid command cannot establish a repeat.
+            _check_paired_trial(row)  # Validate both action streams and the displayed grade.
+        _display_rows(repeats)  # Apply coverage and verdict consistency checks even to a partial run.
+        remaining = Counter(select_follow_up(first))  # Compare multisets because order is deliberately shuffled.
+    except (KeyError, TypeError):  # Do not expose input keys or malformed values through exception text.
+        raise ValueError("Incomplete follow-up trial.") from None
+    if planned != sum(remaining.values()):  # A dropped retry cannot improve the apparent result.
+        raise ValueError("Follow-up count differs from the selected plan.")
+    matches = Counter()  # Recompute matched trials by role, independent of order.
+    for row in repeats:
+        source = _integer(row.get("source"))  # Match one original trial number, never a cue label alone.
+        role = row.get("role")  # Do not use a free-form label in the report.
+        if role not in ("retry", "control") or remaining[source, role] < 1:
+            raise ValueError("Unexpected or duplicate follow-up selection.")  # Also rejects out-of-range indices.
+        if row["prompt"] != first[source - 1]["prompt"]:  # Source numbers are one-based.
+            raise ValueError("Follow-up cue differs from its source.")
+        remaining[source, role] -= 1  # Only interrupted runs may leave planned entries unobserved.
+        matches[role] += row["matched"]  # The shared validator requires a literal boolean.
+    wrong = sum(row["unexpected"] is not None for row in repeats)  # Include late errors after a correct start.
+    for key, value in (("recovered", matches["retry"]), ("retained", matches["control"]), ("unexpected", wrong)):
+        if _integer(follow.get(key)) != value:  # Reconcile all counts even when no cue qualified.
+            raise ValueError("Follow-up totals disagree with the observed trials.")
+
+
+def _follow_up(study: dict, first: list[tuple[str, ...]], console: list[str]) -> str:
+    """Show selected repeats and their source outcomes without changing the primary score."""
+    if "follow_up" not in study:  # Preserve all legacy exports.
+        return ""
+    follow = study["follow_up"]  # Already validated against the original selection and observed trial counts.
+    planned, rows = follow["planned"], follow["results"]  # The plan can be empty after a clean exercise.
+    title = "Selected follow-up"  # Keep the optional result outside the ten-cue score.
+    if not planned:  # An empty plan has no denominator or separate score.
+        note = "No cue qualified for a retry. The ten-cue score stands on its own."
+        console.extend((title, note))  # Avoid displaying an artificial zero percent.
+        return f"<h2>{title}</h2><p>{note}</p>"
+    if study["phase"] == "interrupted":  # Report only actual observations from the incomplete plan.
+        details = [f"Follow-up interrupted after {len(rows)} of {planned} repeats."]  # No final recovery estimate.
+    else:
+        retries = sum(row["role"] == "retry" for row in rows)  # Conditional denominator of selected failures.
+        controls = len(rows) - retries  # A prior success may be unavailable for comparison.
+        details = [f"Retries matched {follow['recovered']}/{retries}."]  # Never pool retries and controls.
+        details.append(f"Controls matched {follow['retained']}/{controls}." if controls else "No control qualified.")
+    if rows:  # Partial studies may have stopped before a single repeat finished.
+        details.append(f"Unexpected actions affected {follow['unexpected']} of {len(rows)} completed repeats.")
+    summary = " ".join(details)  # Share the same counts with both export surfaces.
+    note = (
+        "A retry tests a gesture that was missed or held too briefly. A control checks one that matched twice. "
+        "These selected results leave the ten-cue score unchanged. Source gives the earlier trial number. "
+        "Only the displayed preview receives a grade. Reference errors come from the hidden original preview."
+    )
+    console.extend((title, summary, note))  # Explain why the two groups differ.
+    page = f"<h2>{title}</h2><p><strong>{escape(summary)}</strong></p><p>{note}</p>"
+    if not rows:  # The operator may have stopped before the first complete repeat.
+        return page
+    headings = (
+        "Source",  # The original trial number from the first table.
+        "Type",  # Retry or previously stable control.
+        "Cue",  # The same gesture at both time points.
+        "Earlier outcome",  # Make the initial miss or stable match visible.
+        "Repeat outcome",  # Preserve both withheld and unexpected turns.
+        "First action",  # Distinguish a correct start from a later error.
+        "Hold ms",  # Longest continuous requested action during this repeat.
+        "Reference error",  # A separate decision from the ordinary, hidden preview.
+    )
+    console.append(" | ".join(headings))  # Follow the displayed order of the repeat trials.
+    header = "".join(f'<th scope="col">{escape(label)}</th>' for label in headings)  # Fixed columns only.
+    body = []  # Keep the same rows in both outputs.
+    for row, shown in zip(rows, _display_rows(rows), strict=True):  # Reuse validated outcome and action labels.
+        source = row["source"]  # An integer already matched against the reconstructed plan.
+        role = "Retry" if row["role"] == "retry" else "Control"  # No untrusted role text.
+        reference = _ACTIONS[row["original_unexpected"]]  # Keep any hidden error separate from the grade.
+        cells = (role, shown[1], first[source - 1][3], shown[3], shown[2], shown[5], reference)  # Include late errors.
+        console.append(" | ".join((str(source), *cells)))  # The caller converts non-ASCII label punctuation.
+        values = "".join(f"<td>{escape(cell)}</td>" for cell in cells)  # Exclude all other metadata.
+        style = "" if row["matched"] else ' class="flag"'  # Also name the failure explicitly in text.
+        body.append(f'<tr{style}><th scope="row">{source}</th>{values}</tr>')  # Associate the source and repeat.
+    table = f'<table><thead><tr>{header}</tr></thead><tbody>{"".join(body)}</tbody></table>'  # One compact table.
+    return page + f'<div class="scroll">{table}</div>'  # Retain horizontal access on narrow screens.
+
+
 def render(study: dict, source: str, demo: dict | None = None) -> tuple[str, str]:
     """Produce an accessible terminal summary and a self-contained, printable HTML report."""
     rows = rows_for_display(study)  # Isolate all input field handling before rendering.
     matched = sum(row["matched"] for row in study["results"])  # Derive totals from the displayed trials.
     wrong = sum(row["unexpected"] is not None for row in study["results"])  # Count affected trials only once.
     title = f"{matched}/10 matched · {wrong} unexpected"  # Distinguish misses from wrong actions.
+    if study["phase"] == "interrupted":  # Never label the entire exercise complete after a stopped repeat.
+        title = f"Follow-up interrupted · First ten cues · {title}"  # Preserve the completed original result.
     advice = guidance(study)  # Keep recommendations independent of gaze availability.
     headings = (
         "#",
@@ -212,6 +354,7 @@ def render(study: dict, source: str, demo: dict | None = None) -> tuple[str, str
     console = [source, title, advice, " | ".join(headings)]  # No connection or raw sensor details.
     console.extend(" | ".join(row) for row in rows)  # Suitable for terminal-only use.
     paired = _paired_previews(study, console)  # Compare actual simultaneous observations only when available.
+    repeat = _follow_up(study, rows, console)  # Keep the conditional result separate from the original ten.
     header = "".join(f'<th scope="col">{escape(heading)}</th>' for heading in headings)  # Describe each column.
     body = []  # Accessible text and color carry the same status.
     for row in rows:  # Alternate the two blocks with a heavier separator.
@@ -237,7 +380,7 @@ def render(study: dict, source: str, demo: dict | None = None) -> tuple[str, str
 <p>Squint for Forward. Wink to turn toward the closed eye. Blink and rest should produce no command.
 Onset includes reaction time. Hold is the longest uninterrupted correct preview.</p>
 <div class="scroll"><table><thead><tr>{header}</tr></thead><tbody>{''.join(body)}</tbody></table></div>
-{paired}
+{paired}{repeat}
 <h2>How often was gaze unavailable?</h2>
 <p>Rest lost and Cue lost count absent gaze rays per fresh eye sample.
 Δ pp is the change in that fraction in percentage points. A positive value means more missing rays during the cue.
