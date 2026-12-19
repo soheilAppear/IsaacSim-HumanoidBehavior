@@ -38,6 +38,20 @@ translation. Bent arrows indicate yaw. The panel centers and selectable
 rectangles are unchanged. The optical-only validation scene omits the optional
 FACE switch. The facial launcher adds it to the lower right.
 
+### Recover from inactive XR
+
+In an isolated walking simulation the test disabled the XR session, display
+and viewport while the timeline stayed active. The camera shows **LIVE WALK**
+and **START XR** together. The last selection still reads **FORWARD**, but the
+controller reported `unavailable`, no current target and zero filtered velocity.
+
+![G1 with a live walking base and the START XR instruction while the display is off](images/g1-motion/start-xr.png)
+
+Restoring the simulated session directly on Forward kept the activation count
+at four. The controller waited for a look away, then returned to READY. This
+check runs at the [end of the camera exercise](../tools/validate_gaze_walking.py#L689-L708)
+without changing any real headset settings.
+
 ## Four movement captures
 
 | Back | Turn left |

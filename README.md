@@ -62,7 +62,7 @@ python -B tools/check_gaze_session.py
 - **BASE LOCKED** means the current launch can only preview directions.
   Save your work, close Isaac and run `.\tools\launch_facial_walking.bat --move --no-recording`
   with `--move` first. The guided study always keeps the base anchored.
-- **START XR** means the headset session, display or viewport needs attention.
+- [**START XR**](docs/images/g1-motion/start-xr.png) means the headset session, display or viewport needs attention.
   Load the Humanoid example, press **Play**, then click **Start XR**.
 - **LIVE WALK** enables simulated motion. Keep **FACE OFF**, center both sticks,
   look between the buttons, then hold a direction. Look away to end the request.
@@ -80,7 +80,7 @@ travel after releasing Back fell from **71.34 to 63.76 cm**. Forward net travel
 after tracking loss increased by about 2 cm. One additional baseline run exceeded
 the 5 cm lateral limit. See the [experiment and source walkthrough](docs/g1-motion.md),
 [clock comparison](docs/g1-motion.md#timing-control),
-[measurements](docs/g1-motion-trials.md) and [file-by-file revision guide](docs/g1-revision-files.md).
+[measurements](docs/g1-motion-trials.md) and [guide to all 99 changed files](docs/g1-revision-files.md).
 
 ## Current G1 checks
 

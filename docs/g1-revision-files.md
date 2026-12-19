@@ -58,6 +58,7 @@ and personal calibration profiles stay outside this index.
 | [`test_gaze_trial_controls.py`](../tools/tests/test_gaze_trial_controls.py) | Verify incompatible flags stop before startup and a failed capture leaves the stage intact. |
 | [`test_summarize_gaze_trials_controls.py`](../tools/tests/test_summarize_gaze_trials_controls.py) | Reject invalid groups and repeated evidence. Check units, ordering and aggregate values. |
 | [Preview Forward](images/g1-motion/preview.png) | Confirm the amber base lock and selected button. |
+| [Start XR](images/g1-motion/start-xr.png) | Distinguish a disabled headset session from an anchored robot or a normal blink. |
 | [Live Forward](images/g1-motion/live.png) | Locate the current request and the most recent selection. |
 | [Back](images/g1-motion/back.png) | Watch the stance during the first retreat from the shelf. |
 | [Left turn](images/g1-motion/turn-left.png) | Inspect the foot positions partway through a left turn. |
