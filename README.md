@@ -23,6 +23,7 @@ operating the project does not require building the whole simulator.
 
 [Setup and controls](HUMANOID_VR_CONTROL.md) ·
 [Gaze and squint walkthrough](docs/gaze-and-squint.md) ·
+[Ten-cue headset check](docs/gesture-study.md) ·
 [Squint and wink experiments](docs/gesture-lab.md) ·
 [Gesture practice and retries](docs/gesture-recovery.md) ·
 [G1 control and delivery walkthrough](docs/humanoid-system-walkthrough.md) ·
@@ -36,6 +37,31 @@ operating the project does not require building the whole simulator.
 
 ## Current G1 checks
 
+**Try the [ten-cue eye check](docs/gesture-study.md)** to see whether a
+missed squint coincides with losing the gaze ray or previewing a different
+command. It compares each prompt with the relaxed interval immediately
+before it. The robot stays anchored. Use one of these starting points.
+
+| Goal | Command from the repository root |
+| --- | --- |
+| Scripted example without a headset | `python -B tools/run_eye_study.py --demo --html output/eye_study/demo.html` |
+| Guided practice after [VR setup](#start-the-humanoid-in-preview) | `.\tools\launch_gesture_study.bat` |
+| Inspect the completed exercise while the scene is still open | `python -B tools/run_eye_study.py --live` |
+
+The new checks passed **1,600 offline humanoid tests** and **119 EEG
+tests**. Scripted Isaac Sim 6.1 checks covered the ten cues, six facial
+walking directions and four gaze directions. In [320 controlled trials](docs/gesture-study.md#reproducible-comparison),
+losing the gaze ray alone left FACE results unchanged. A brief right-eye
+closure during a squint could still cause an unwanted right turn. The
+exercise measures that error and keeps it visible after a correction.
+
+This revision also fixes [three sources of inconsistency](docs/gesture-study.md#other-fixes-in-this-revision)
+in blink timing, calibration between samples and older box-carrying profiles.
+Headset fit and real gesture accuracy remain open checks.
+
+<details>
+<summary>Earlier review fixes and baseline results</summary>
+
 The `today` branch includes [five review fixes](docs/humanoid-control.md#failure-recovery-and-placement-checks)
 at [`d8c37087`](https://github.com/soheilAppear/IsaacSim-HumanoidBehavior/commit/d8c3708714953ff4aaaadb2a351089587dce5bcb).
 Gaze selection recovers after a failed scene query. FACE clears pending movement
@@ -47,6 +73,8 @@ That revision passed **1,562 offline humanoid tests** and **119 EEG tests**.
 In Isaac Sim 6.1, scripted inputs passed four gaze directions, six anchored
 facial previews and two carton deliveries. Headset fit, real gestures, hand
 placement and live EEG still need operator checks.
+
+</details>
 
 **If a squint turns the robot**, start with [anchored preview](#start-the-humanoid-in-preview).
 Repeat the [full eye calibration](#calibrate-eyes-in-the-headset) for an older

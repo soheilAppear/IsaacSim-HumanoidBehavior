@@ -21,7 +21,7 @@ import sys
 import tempfile
 import time
 import types
-from collections import deque
+from collections import Counter, deque  # The guided check counts distinct recognition gates.
 from copy import deepcopy
 from dataclasses import dataclass, replace
 from numbers import Real
@@ -182,6 +182,7 @@ EYE_CALIBRATION = importlib.util.module_from_spec(_eye_calibration_spec)
 sys.modules[_eye_calibration_spec.name] = EYE_CALIBRATION
 _eye_calibration_spec.loader.exec_module(EYE_CALIBRATION)
 EYE_RETRY = load_source("interactive/humanoid/eye_retry.py")  # Exercise production retry timing without XR.
+EYE_STUDY = load_source("interactive/humanoid/eye_study.py", Counter=Counter)  # Test real cue timing.
 FACIAL_LOCOMOTION = load_source(
     "interactive/humanoid/facial_locomotion.py",
     Real=Real,
@@ -202,13 +203,11 @@ FACIAL_INTEGRATION = load_source(
     GazeLocomotionConfig=GAZE_LOCOMOTION.GazeLocomotionConfig,
     EyeCalibration=EYE_CALIBRATION.EyeCalibration,
     EyeRetryCoach=EYE_RETRY.EyeRetryCoach,  # Use the actual advisory observer for preview tests.
+    EyeStudy=EYE_STUDY.EyeStudy,  # Inject the same observer as the normal extension import.
     MIN_SAMPLES=EYE_CALIBRATION.MIN_SAMPLES,
     PROFILE_FIELDS=EYE_CALIBRATION.PROFILE_FIELDS,
     SQUINT_PROFILE_FIELDS=EYE_CALIBRATION.SQUINT_PROFILE_FIELDS,
-    SQUINT_ACTIVATION_FRACTION=EYE_CALIBRATION.SQUINT_ACTIVATION_FRACTION,
-    SQUINT_RELEASE_FRACTION=EYE_CALIBRATION.SQUINT_RELEASE_FRACTION,
-    ease_right_wink_calibration=EYE_CALIBRATION.ease_right_wink_calibration,
-    ease_squint_calibration=EYE_CALIBRATION.ease_squint_calibration,
+    resolve_legacy_profile=EYE_CALIBRATION.resolve_legacy_profile,  # Match offline and simulator migrations.
     calibration_profile_mismatch=EYE_CALIBRATION.calibration_profile_mismatch,
     CalibrationAudio=lambda **kwargs: Mock(
         status=Mock(return_value={"error": None, "enabled": True})

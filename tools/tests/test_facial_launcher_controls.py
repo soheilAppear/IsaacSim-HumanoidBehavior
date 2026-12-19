@@ -20,7 +20,8 @@ class TestFacialLauncherControls(unittest.TestCase):
     """Verify motion opt-in across wrappers and preservation of existing controls."""
 
     def _run_launcher(
-        self, *args: str, overrides: dict[str, str] | None = None, exit_code: int = 0, practice: bool = False
+        self, *args: str, overrides: dict[str, str] | None = None, exit_code: int = 0,
+        practice: bool = False, study: bool = False,  # Select which fixed launcher wraps the regular FACE profile.
     ) -> tuple[subprocess.CompletedProcess[str], dict[str, str], str]:
         """Run the actual wrapper chain against a base-launcher reporting stub."""
         env = {key: value for key, value in os.environ.items() if not key.upper().startswith("G1_")}
@@ -28,12 +29,17 @@ class TestFacialLauncherControls(unittest.TestCase):
         env["FACE_STUB_EXIT_CODE"] = str(exit_code)
         with tempfile.TemporaryDirectory(prefix="facial launcher ") as directory:
             root = Path(directory)
-            for name in ("launch_gesture_practice.bat", "launch_facial_walking.bat", "launch_gaze_walking.bat"):
+            for name in (  # Copy the real launch chain into a temporary path containing spaces.
+                "launch_gesture_practice.bat", "launch_gesture_study.bat",  # Two independent anchored workflows.
+                "launch_facial_walking.bat", "launch_gaze_walking.bat",  # Shared setup for both previews.
+            ):
                 shutil.copyfile(TOOLS / name, root / name)
             (root / "launch_isaac_vr.bat").write_text(
                 "@echo off\nset G1_\necho FACE_STUB_ARGS=%*\nexit /b %FACE_STUB_EXIT_CODE%\n", encoding="ascii"
             )
             launcher = root / ("launch_gesture_practice.bat" if practice else "launch_facial_walking.bat")
+            if study:  # Run the real wrapper, replacing only the simulator entry point.
+                launcher = root / "launch_gesture_study.bat"
             # Only fixed test fixtures enter this command. /s encloses the full
             # invocation, with inner quotes protecting the launcher path.
             tail = " " + subprocess.list2cmdline(args) if args else ""
@@ -68,6 +74,26 @@ class TestFacialLauncherControls(unittest.TestCase):
         self.assertEqual(values["G1_FACE_RETRY_PREVIEW"], "1")  # Enable the optional observer for this session.
         result, values, _ = self._run_launcher("--move", practice=True)  # No options are forwarded.
         self.assertEqual((result.returncode, values), (2, {}))  # Reject before calling the VR entry point.
+
+    def test_study_is_anchored_without_retry_hints_or_recording(self) -> None:
+        """Verify preview, explicit isolation, failure propagation and rejection of motion flags."""
+        inherited = {  # Simulate an environment left over from a live walk and practice.
+            "G1_FACE_PREVIEW": "0", "G1_GAZE_PREVIEW": "0",  # Both modes previously allowed movement.
+            "G1_FACE_MODE": "step", "G1_GAZE_MODE": "step",  # Both controls need sustained holds.
+            "G1_FACE_FORWARD_GESTURE": "jaw", "G1_FACE_RETRY_PREVIEW": "1",  # Incompatible exercise settings.
+        }
+        result, values, args = self._run_launcher(study=True, overrides=inherited, exit_code=21)  # Stub Kit.
+        self.assertEqual((result.returncode, args), (21, "--no-recording"))  # Preserve errors and privacy.
+        for mode in ("FACE", "GAZE"):  # Require both switches even when inherited settings requested motion.
+            self.assertEqual(values[f"G1_{mode}_PREVIEW"], "1")  # Anchor the base.
+            self.assertEqual(values[f"G1_{mode}_MODE"], "hold")  # Observe continuous commands.
+        self.assertEqual(values["G1_FACE_STUDY_PREVIEW"], "1")  # Enable scored instructions.
+        self.assertEqual(values["G1_FACE_RETRY_PREVIEW"], "0")  # Avoid simultaneous retry coaching.
+        self.assertEqual(values["G1_FACE_FORWARD_GESTURE"], "squint")  # Require both eyelids.
+        result, values, _ = self._run_launcher("--move", study=True)  # Never forward a movement flag.
+        self.assertEqual((result.returncode, values), (2, {}))  # The simulator stub did not run.
+        _, values, _ = self._run_launcher(practice=True, overrides={"G1_FACE_STUDY_PREVIEW": "1"})
+        self.assertEqual(values["G1_FACE_STUDY_PREVIEW"], "0")  # Practice must still use the retry coach.
 
     def test_default_preview_overrides_inherited_motion(self) -> None:
         result, values, forwarded = self._run_launcher(

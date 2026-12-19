@@ -8,6 +8,8 @@ if not "%~1"=="" (
     exit /b 2
 )
 REM Keep feedback on the original FACE panel and preserve all fitted thresholds.
+set "G1_FACE_STUDY_PREVIEW=0"
+REM The retry coach and the scheduled prompts are separate exercises.
 set "G1_FACE_RETRY_PREVIEW=1"
 REM The observer uses sustained facial commands.
 set "G1_FACE_MODE=hold"

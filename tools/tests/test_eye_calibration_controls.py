@@ -9,6 +9,7 @@ import copy
 import importlib.util
 import math
 import unittest
+from collections.abc import Callable  # The rate fixture accepts an edit of one synthetic receiver sample.
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -210,6 +211,105 @@ class TestEyeCalibrationControls(unittest.TestCase):
                     self.assertEqual(status["failure_phase"], "squint")
                 else:
                     self.assertAlmostEqual(status["summary"]["squint_hold_s"], 0.40)
+
+    def _guided_at_rate(
+        self, hz: int, edit: Callable[[SimpleNamespace, str, int], None], *, refresh: bool = False
+    ) -> dict:
+        """Place brief events at exact receiver ticks relative to each capture window."""
+        retained = CALIBRATION.fit_eye_calibration(captures())["overrides"] if refresh else None  # Reuse fitted turns.
+        self.session.start(now_s=0.0, retained_overrides=retained)  # Start each replay with an empty buffer.
+        tick = 0  # Integer ticks avoid drifting across the preparation boundary.
+        for phase, preparation, duration in self.session._phases:  # Exercise both full and refresh schedules.
+            for index in range(1 - int(preparation * hz), int(duration * hz) + 1):  # Include each transition poll.
+                tick += 1  # The eye stream continues across prompts.
+                now = tick / hz  # Use the same monotonic clock for receipt and polling.
+                sample = SimpleNamespace(  # Match the fields consumed by the receiver adapter.
+                    valid=True,  # Start with uninterrupted tracking.
+                    weights=values(phase, index),  # Supply known, distinct bilateral signals.
+                    received_at=now,  # Anchor each packet to its exact capture tick.
+                    age_s=0.0,  # The synthetic receiver has no transport delay.
+                    sequence=tick,  # Count each fresh packet exactly once.
+                )
+                if index >= 0:  # Include the closing poll, which may still deliver an in-window packet.
+                    edit(sample, phase, index)  # Inject a known interruption before the fitter sees this packet.
+                state = self.session.update(sample, now_s=now)  # Drive the real guided capture logic.
+                if not self.session.active:  # Return the first terminal diagnosis, including early failure.
+                    self.assertFalse(self.session._evidence)  # No raw eye pairs may survive completion or failure.
+                    self.assertFalse(self.session._squint_times)  # Per-packet timestamps stay private to capture.
+                    self.assertFalse(self.session._squint_breaks)  # Each new hold starts with a clean history.
+                    return state
+        self.fail("Calibration did not finish on schedule")  # A timing bug must not silently skip assertions.
+
+    def test_guided_turn_detection_is_independent_of_fit_tick(self) -> None:
+        """One activation can start a turn below the next sampled activation threshold."""
+        for hz, offset, side, refresh in ((60, 0, "R", False), (60, 1, "R", False), (120, 3, "L", True)):
+            with self.subTest(hz=hz, offset=offset, side=side):  # Compare neighboring ticks and a saved wink fit.
+                def spike(  # Bind the eye and offset to this individual replay.
+                    sample: SimpleNamespace, phase: str, index: int, side: str = side, offset: int = offset
+                ) -> None:
+                    if phase == "squint":  # Keep both lids tight while one eye closes more strongly.
+                        sample.weights.update(EyesClosedL=0.02, EyesClosedR=0.02)  # Leave the other eye open.
+                        sample.weights["EyesClosed" + side] = 0.24  # Sustains a turn once the threshold is crossed.
+                        if index == offset:  # Only one fresh packet reaches the fitted activation threshold.
+                            sample.weights["EyesClosed" + side] = 0.28 if side == "R" else 0.48
+
+                status = self._guided_at_rate(hz, spike, refresh=refresh)  # Verify the entire capture and fit.
+                self.assertEqual(status["issue"], "squint_overlap")  # No sample alignment may hide a turn.
+                self.assertIsNone(status["result"])  # Refuse to publish this profile.
+                self.assertNotIn("validated_wink_overrides", status["summary"])  # Also refuse fallback turns.
+
+    def test_guided_squint_needs_uninterrupted_full_rate_evidence(self) -> None:
+        """Regular interleaved dips or loss of tracking prevent a continuous confirmation."""
+        for hz, kind in ((60, "dip"), (120, "invalid"), (120, "duplicate")):  # Repeated polls are harmless.
+            with self.subTest(hz=hz, kind=kind):
+                def interrupt(  # Bind one receiver cadence and failure.
+                    sample: SimpleNamespace, phase: str, index: int, hz: int = hz, kind: str = kind
+                ) -> None:
+                    if phase == "squint" and index % (hz // 5) == 1:  # Interrupt every 0.20 s between fit rows.
+                        if kind == "dip":  # A fresh but released right lid must reset confirmation.
+                            sample.weights["LidTightenerR"] = 0.05
+                        elif kind == "invalid":  # Even brief explicit tracking losses split the hold.
+                            sample.valid = False
+                        else:  # Polling an unchanged valid packet neither advances nor resets the hold.
+                            sample.sequence -= 1
+                            sample.received_at -= 1 / hz  # Preserve the timestamp of the cached packet.
+                            sample.age_s = 1 / hz  # Match the duplicate's true age.
+
+                status = self._guided_at_rate(hz, interrupt, refresh=kind == "invalid")  # Test both fit modes.
+                if kind == "duplicate":  # A valid hold still spans the actual first and last packets.
+                    self.assertEqual(status["state"], "complete")
+                    self.assertAlmostEqual(status["summary"]["squint_hold_s"], 4 - 1 / hz)
+                else:  # The sampled amplitude alone would incorrectly accept both traces.
+                    self.assertEqual(status["issue"], "squint_overlap")
+                    self.assertIsNone(status["result"])  # An interrupted squint cannot replace a profile.
+
+    def test_blink_checks_packets_between_peak_samples(self) -> None:
+        """Protect blink onset even above the 120 Hz amplitude sampling limit."""
+
+        for onset in (1, 6 * 240):  # Check the first skipped fit tick and a delayed last packet.
+            with self.subTest(onset=onset):
+                def asymmetric_blink(sample: SimpleNamespace, phase: str, index: int, onset: int = onset) -> None:
+                    if phase == "blink" and index == onset:  # Only one packet can seed the wrong turn.
+                        sample.weights = values("right_wink")  # A unilateral blink onset crosses the turn marker.
+                        sample.age_s = 0.001  # The closing poll delivers a packet from inside the prompt.
+                        sample.received_at -= sample.age_s  # Use receipt time to assign the evidence.
+
+                status = self._guided_at_rate(240, asymmetric_blink)  # Retain ordinary blink peaks around the onset.
+                self.assertEqual(status["issue"], "blink_samples")  # The conflict belongs to the blink prompt.
+                self.assertNotIn("validated_wink_overrides", status["summary"])  # Neither turn is safe to offer.
+
+    def test_full_rate_verification_preserves_fit_cadence(self) -> None:
+        """Safe fluctuations between fit ticks must not reweight the threshold estimates."""
+
+        def vary_lid(sample: SimpleNamespace, phase: str, index: int) -> None:
+            if phase == "squint" and index % 2:  # Perturb only samples between the 30 Hz fit ticks.
+                sample.weights["LidTightenerR"] = 0.90  # Stay safely above the fitted activation level.
+
+        status = self._guided_at_rate(60, vary_lid)  # Retain the longer observed span for timing.
+        self.assertEqual(status["state"], "complete")  # Both eyes remained active.
+        self.assertEqual(status["result"]["overrides"], CALIBRATION.fit_eye_calibration(captures())["overrides"])
+        self.assertEqual(status["summary"]["phases"]["squint"]["count"], 120)  # Preserve aggregate semantics.
+        self.assertAlmostEqual(status["summary"]["squint_hold_s"], 239 / 60)  # Include the final fresh row.
 
     def test_saved_wink_easing_requires_the_legacy_fit_and_protects_squint(self) -> None:
         source = CALIBRATION.fit_eye_calibration(captures())
@@ -946,6 +1046,20 @@ class TestEyeCalibrationControls(unittest.TestCase):
         self.assertGreaterEqual(counts["blink"]["count"], 715)
         self.assertLessEqual(counts["neutral"]["count"], 120)
 
+    def test_full_rate_overflow_rejects_instead_of_dropping_fresh_rows(self) -> None:
+        """A burst exceeding the evidence budget cannot produce a truncated profile."""
+        self.session.start(now_s=self.now)  # Begin the normal four-second neutral capture.
+        for _ in range(5):  # Reach the first capture tick without crossing the update timeout.
+            self.tick(dt=1.0)
+        for _ in range(CALIBRATION.MAX_EVIDENCE_PER_PHASE - 1):  # Fill precisely to capacity.
+            self.tick(dt=0.001)  # Deliver a burst faster than a typical receiver.
+        self.assertEqual(len(self.session._evidence["neutral"]), CALIBRATION.MAX_EVIDENCE_PER_PHASE)
+        status = self.tick(dt=0.001)  # Even one more unseen packet might contain a hazardous turn.
+        self.assertEqual(status["issue"], "samples")  # Surface the failure during the affected phase.
+        self.assertEqual(status["failure_phase"], "neutral")  # Identify the capture that exceeded its budget.
+        self.assertIsNone(status["result"])  # Never publish a partly checked profile.
+        self.assertFalse(self.session._evidence)  # Release the full buffer immediately.
+
     def test_duplicate_sequences_and_stale_or_malformed_samples_abort(self) -> None:
         for changes in (
             {"age_s": 0.30},
@@ -1004,6 +1118,7 @@ class TestEyeCalibrationControls(unittest.TestCase):
                 self.assertIn(state["state"], ("cancelled", "failed"))
                 self.assertIsNone(state["result"])
                 self.assertEqual(self.session._captures, {})
+                self.assertFalse(self.session._evidence)  # Cancellation also releases interleaved raw samples.
 
     def test_sparse_fresh_samples_cannot_complete_capture(self) -> None:
         self.session.start(now_s=self.now)

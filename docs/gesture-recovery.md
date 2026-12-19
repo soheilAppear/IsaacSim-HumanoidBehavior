@@ -18,6 +18,7 @@ Run commands from the repository root.
 | --- | --- |
 | Reproduce the experiment with Python 3.10+ and no headset | `python -B tools/run_gesture_lab.py --recovery` |
 | Practice in Isaac Sim 6.1 on Windows | `.\tools\launch_gesture_practice.bat` |
+| [Measure ten instructed gestures](gesture-study.md) in anchored preview without retry hints | `.\tools\launch_gesture_study.bat` |
 | Compare terminal hints with silent observation after closing Isaac | `python -B tools/run_gesture_lab.py --recovery --source osc --repeats 1` |
 
 The first command opens no socket. The two interactive paths share a
@@ -245,24 +246,24 @@ order to trace a sample from the launcher or terminal to its final score.
 
 | Source lines | Responsibility |
 | --- | --- |
-| [Practice launcher](../tools/launch_gesture_practice.bat) | Scope the environment to this process, reject arguments and pass the two fixed flags through the existing wrapper chain. |
+| [Practice launcher](../tools/launch_gesture_practice.bat) | Enable retry hints, disable scheduled cues and keep both modes in hold. Reject arguments and pass only `--preview --no-recording` to the existing wrappers. |
 | [CLI 56–111](../tools/run_gesture_lab.py#L56-L111) | Select the protocol, validate the input options, create a new result folder and return after exporting one experiment. |
 | [Traces 20–77](../tools/gesture_lab/retry_traces.py#L20-L77) | Define the gestures and both matched pairs. Keep eye closure and lid tightening distinct. |
 | [Traces 78–125](../tools/gesture_lab/retry_traces.py#L78-L125) | Schedule cue, release, loss and retry on one clock. Reuse the seed for matched inputs. |
 | [Acquisition 23–46](../tools/gesture_lab/acquisition.py#L23-L46) and [74–92](../tools/gesture_lab/acquisition.py#L74-L92) | Poll at measured times, skip missed deadlines, limit startup to ten seconds and release the receiver on cancellation. |
-| [Preview 61–112](../tools/gesture_lab/engine.py#L61-L112) | Carry the packet clock and age into the real hold recognizer. Reject backwards time, a fault or nonzero velocity. |
+| [Preview 67–117](../tools/gesture_lab/engine.py#L67-L117) | Carry the packet clock and age into the real hold recognizer. Reject backwards time, a fault or nonzero velocity. |
 | [Guard 13–87](../source/extensions/isaacsim.robot.policy.examples/isaacsim/robot/policy/examples/interactive/humanoid/eye_retry.py#L13-L87) | Require fresh, sustained closure support when the two lid signals compete with a wink. The original lab imports this same class. |
 | [Observer 90–173](../source/extensions/isaacsim.robot.policy.examples/isaacsim/robot/policy/examples/interactive/humanoid/eye_retry.py#L90-L173) | Initialize the timers, expose a copied status, end a single retry and identify persistent blocked starts. |
 | [Observer 174–191](../source/extensions/isaacsim.robot.policy.examples/isaacsim/robot/policy/examples/interactive/humanoid/eye_retry.py#L174-L191) | Check support after an accepted turn. A short dip or duplicate eye packet cannot produce a warning by itself. |
 | [Observer 192–278](../source/extensions/isaacsim.robot.policy.examples/isaacsim/robot/policy/examples/interactive/humanoid/eye_retry.py#L192-L278) | Handle split eye and mouth updates, stale tracking, neutral timing, early attempts, expiry and independent confirmation. |
-| [Integration 493–605](../source/extensions/isaacsim.robot.policy.examples/isaacsim/robot/policy/examples/interactive/humanoid/facial_locomotion_integration.py#L493-L605) | Restrict advice to eligible preview. Save the original gate and defer to fault, session, tracking and brake messages. |
-| [Dispatch 709–898](../source/extensions/isaacsim.robot.policy.examples/isaacsim/robot/policy/examples/interactive/humanoid/facial_locomotion_integration.py#L709-L898) | Use the host's ray and control readiness, handle handoffs, publish the existing command, then copy recent practice events on status reads. |
-| [Labels 69–74](../source/extensions/isaacsim.robot.policy.examples/isaacsim/robot/policy/examples/interactive/humanoid/facial_controls_scene.py#L69-L74) and [refresh 517–529](../source/extensions/isaacsim.robot.policy.examples/isaacsim/robot/policy/examples/interactive/humanoid/facial_controls_scene.py#L517-L529) | Select existing scene text and clear obsolete advice immediately on an interruption. |
+| [Integration 482–618](../source/extensions/isaacsim.robot.policy.examples/isaacsim/robot/policy/examples/interactive/humanoid/facial_locomotion_integration.py#L482-L618) | Restrict advice to eligible preview. Save the original gate and defer to fault, session, tracking and brake messages. |
+| [Dispatch 740–919](../source/extensions/isaacsim.robot.policy.examples/isaacsim/robot/policy/examples/interactive/humanoid/facial_locomotion_integration.py#L740-L919) | Use the host's ray and control readiness, handle handoffs, publish the existing command, then copy recent practice events on status reads. |
+| [Labels 70–75](../source/extensions/isaacsim.robot.policy.examples/isaacsim/robot/policy/examples/interactive/humanoid/facial_controls_scene.py#L70-L75) and [refresh 541–566](../source/extensions/isaacsim.robot.policy.examples/isaacsim/robot/policy/examples/interactive/humanoid/facial_controls_scene.py#L541-L566) | Select existing scene text and clear obsolete advice immediately on an interruption. |
 | [Live study 22–91](../tools/gesture_lab/retry_study.py#L22-L91) | Shuffle both conditions, align **NOW**, show only the assigned prompts and reject a missing start or release tail. |
 | [Observer records 14–48](../tools/gesture_lab/recovery.py#L14-L48) | Retain the derived preview and guarded responses alongside timing evidence. No cue label reaches the recognizer. |
 | [Scoring 50–145](../tools/gesture_lab/recovery.py#L50-L145) | Locate the first invitation, count all direction errors, verify a fresh release and calculate elapsed times. |
 | [Export 93–145](../tools/gesture_lab/retry_study.py#L93-L145) and [report](../tools/gesture_lab/retry_report.py) | Count every request, separate the two live conditions and write categorical scores to local CSV, JSON and offline HTML. |
-| [Native validation 259–328](../tools/validate_facial_walking.py#L259-L328) | Inject the scripted eye sequence, verify the selected USD text and actual target, interrupt tracking and check the bounded event history. |
+| [Native validation 410–479](../tools/validate_facial_walking.py#L410-L479) | Inject the scripted eye sequence, verify the selected USD text and actual target, interrupt tracking and check the bounded event history. |
 
 ## Repeat the validation
 

@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import math
+import os  # Read the guided preview opt-in once when constructing the scene.
 
 from isaacsim.robot.policy.examples.interactive.humanoid.gaze_controls_scene import (
     GazeControlsScene,
@@ -122,6 +123,24 @@ class FacialControlsScene(GazeControlsScene):
         "failed_squint": "CHECK SQUINT CAPTURE",
         "cancelled": "CALIBRATION CANCELLED",
     }
+    _STUDY_CUES = {
+        "relax": "RELAX BOTH EYES",  # Arm from a neutral expression before each cue.
+        "squint": "HOLD A SQUINT",  # A sustained effort is required for Forward.
+        "wink_left": "HOLD LEFT WINK",  # Use the wearer's own left and right sides.
+        "wink_right": "HOLD RIGHT WINK",  # Explicit direction avoids an ambiguous wink prompt.
+        "blink": "BLINK ONCE",  # A single blink is distinct from the calibration sequence.
+        "rest": "KEEP EYES OPEN",  # Observe unintended commands at rest.
+        "release": "RELAX NOW",  # Mark the start of the release window.
+        "interrupted": "RESTART FACE",  # Require an explicit restart after interruption.
+        **{f"score_{n}": f"{n} OF 10 MATCHED" for n in range(11)},  # Predefine every ten-cue outcome.
+        **{f"wrong_{n}": f"{n} UNEXPECTED" for n in range(11)},  # Separate wrong actions from misses.
+    }
+    # An urgent blocker must clear any ongoing instruction even while the receiver still reports valid eyes.
+    _STUDY_INTERRUPTS = (
+        "fault", "session", "brake", "disabled",  # Body control and XR session interruptions.
+        "tracking", "eye_feed", "eye_confidence",  # Invalid or incomplete expression coverage.
+        "calibration", "audio", "profile", "invalid_range", "save_failed",  # Active calibration issues.
+    )
     _STATUS_DESCRIPTIONS = {
         **GazeControlsScene._STATUS_DESCRIPTIONS,
         "face_idle": ("FACE READY", "ready"),
@@ -176,6 +195,8 @@ class FacialControlsScene(GazeControlsScene):
             root_path=root_path,
             display_distance_m=display_distance_m,
         )
+        # Capture the launch setting once. A later environment change cannot switch a live walking scene into a study.
+        self._study_preview = self.preview and os.environ.get("G1_FACE_STUDY_PREVIEW", "").strip() == "1"
 
     @property
     def eye_display_distance_m(self) -> float:
@@ -330,9 +351,12 @@ class FacialControlsScene(GazeControlsScene):
             0.003,
             "default",
         )
-        self._create_eye_labels(
-            "Phase", self._CALIBRATION_PHASES, 0.0, 0.465, 0.0038, "ready"
-        )
+        self._normal_phase = "ready"  # Restore the latest calibration outcome on disarm, even without a new poll.
+        phases = self._CALIBRATION_PHASES  # Leave ordinary and physical scenes unchanged.
+        if self._study_preview:  # Author additional meshes only for the explicitly requested preview.
+            phases = phases.copy()  # Never modify a different scene's calibration labels.
+            phases.update({f"study_{cue}": text for cue, text in self._STUDY_CUES.items()})  # Avoid key collisions.
+        self._create_eye_labels("Phase", phases, 0.0, 0.465, 0.0038, "ready")  # Reuse the original phase row.
         for name, (label, y) in self.EYE_ROWS.items():
             row_path = f"{path}/Bars/{name}"
             UsdGeom.Xform.Define(self._stage, row_path)
@@ -468,15 +492,15 @@ class FacialControlsScene(GazeControlsScene):
     def update_eye_diagnostics(
         self, diagnostics: dict, *, calibration: dict | None = None, now_s: float
     ) -> None:
-        """Update normalized signal bars and preauthored guidance at most ten times per second.
+        """Update normalized signal bars and preauthored guidance at a nominal ten times per second.
 
-        Tracking loss and calibration-state changes update immediately. A brief
+        Tracking loss, study cues and calibration-state changes update immediately. A brief
         blink remains labelled for 0.45 seconds so it can be read after reopening.
         The bars show normalized tracker weights. The confirmed squint label
         requires the controller to accept Forward in movement or preview mode.
 
         Args:
-            diagnostics: Current tracker readings, thresholds, and controller state.
+            diagnostics: Current tracker readings, thresholds, controller state and optional study cue.
             calibration: Guided phase and outcome for the headset. None selects
                 the idle calibration display.
             now_s: Monotonic time used to throttle display updates and retain blink feedback.
@@ -516,8 +540,22 @@ class FacialControlsScene(GazeControlsScene):
             gesture = "blink"
         previous = self._eye_label_selection["Blocker"]  # Clear stale retry instructions without display lag.
         leaving_retry = previous.startswith("retry_") and previous != diagnostics.get("blocker")
+        cue = diagnostics.get("study_cue")  # The protocol owns timing and intent. This panel only renders the cue.
+        study_phase = None  # Missing, invalid and unknown cues restore the normal phase immediately.
+        if (
+            self._study_preview and self.preview and face_enabled and valid  # Require armed, valid preview input.
+            and diagnostics.get("preview", True) is True  # An explicit live mode always rules out a study cue.
+            and not running and not calibration_required  # Calibration always owns the panel while active.
+            and diagnostics.get("state") not in ("active", "stopping", "fault", "unavailable")  # No live motion.
+            and diagnostics.get("blocker") not in self._STUDY_INTERRUPTS  # Keep emergency feedback unambiguous.
+            and isinstance(cue, str) and cue in self._STUDY_CUES  # Never author arbitrary text on a tracking tick.
+        ):
+            study_phase = f"study_{cue}"  # Separate squint and blink instructions from calibration's versions.
+        selected = self._eye_label_selection["Phase"]  # A changed or removed cue bypasses the bar refresh limit.
+        prior_study = selected if selected.startswith("study_") else None
         if (
             valid == self._eye_last_valid
+            and study_phase == prior_study  # Keep cue onset aligned to the protocol's observation window.
             and not leaving_retry  # Prioritize interruptions such as brake, fault and session loss.
             and title == self._eye_label_selection["Title"]
             and state == self._eye_last_calibration_state
@@ -611,9 +649,8 @@ class FacialControlsScene(GazeControlsScene):
             )
             if calibration.get("winks_updated"):
                 phase = "winks_ready"
-        self._select_eye_label(
-            "Phase", phase if phase in self._CALIBRATION_PHASES else "ready"
-        )
+        self._normal_phase = phase if phase in self._CALIBRATION_PHASES else "ready"  # Preserve terminal outcomes.
+        self._select_eye_label("Phase", study_phase or self._normal_phase)  # Never replace Gesture or Blocker.
         self._select_eye_label(
             "Button",
             "cancel" if running else "start",
@@ -767,6 +804,8 @@ class FacialControlsScene(GazeControlsScene):
             self._face_display = enabled
             if enabled:
                 self._set_calibration_dwell(0.0)
+            elif self._eye_label_selection["Phase"].startswith("study_"):  # A reset can end polling immediately.
+                self._select_eye_label("Phase", self._normal_phase)  # Remove the last instruction on that tick.
         count = (
             int(max(0.0, min(1.0, progress)) * self.RING_SEGMENTS)
             if math.isfinite(progress)

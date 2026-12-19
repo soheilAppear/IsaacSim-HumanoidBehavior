@@ -6,8 +6,10 @@
 from __future__ import annotations
 
 import math
+import os  # Isolate study opt-in from the environment launching the test runner.
 import types
 import unittest
+from unittest.mock import patch  # Restore the launch setting after each scene is constructed.
 
 from humanoid_test_support import load_source
 from pxr import Gf, Tf, Usd, UsdGeom, UsdPhysics, UsdShade
@@ -24,7 +26,8 @@ class TestFacialSceneControls(unittest.TestCase):
 
     def setUp(self) -> None:
         self.stage = Usd.Stage.CreateInMemory()
-        self.scene = FACE.FacialControlsScene()
+        with patch.dict(os.environ, {"G1_FACE_STUDY_PREVIEW": "0"}):  # Start with the ordinary preview geometry.
+            self.scene = FACE.FacialControlsScene()
         self.scene.create(self.stage)
         self.scene.set_camera_pose(Gf.Matrix4d(1))
         self._notice_callbacks = []
@@ -239,6 +242,80 @@ class TestFacialSceneControls(unittest.TestCase):
         self.assertEqual(self.eye_label("Gesture"), "RIGHT WINK")
         self.assertGreater(self.scene._eye_bar_scales["EyesClosedR"].Get()[0], 0)
         self.assertTrue(all(not resynced for resynced, _ in changes))
+
+    def create_study_panel(self, *, preview: bool = True) -> None:
+        """Opt in before construction, with a separate USD root for checking geometry isolation."""
+        with patch.dict(os.environ, {"G1_FACE_STUDY_PREVIEW": "1"}):  # Read the setting only during construction.
+            self.scene = FACE.FacialControlsScene(preview=preview, root_path="/World/StudyPanel")
+        self.scene.create(self.stage)  # Generate every allowed cue once on the same in-memory stage.
+        self.addCleanup(self.scene.cleanup)  # Release this panel separately from the ordinary one.
+        self.scene.set_camera_pose(Gf.Matrix4d(1))  # Give the visible-label checks a valid head pose.
+
+    def test_study_cues_use_fixed_phase_meshes_and_change_immediately(self) -> None:
+        """Read the selected USD mesh for every cue and score without waiting for the bar throttle."""
+        self.create_study_panel()  # Enable the additional Phase options before arming.
+        self.scene.update_face_toggle(True, 0.0)  # FACE must own the anchored preview.
+        labels = {
+            "relax": "RELAX BOTH EYES",  # The pre-cue period is distinct from the final release.
+            "squint": "HOLD A SQUINT",  # Avoid the calibration prompt with the same input key.
+            "wink_left": "HOLD LEFT WINK",
+            "wink_right": "HOLD RIGHT WINK",
+            "blink": "BLINK ONCE",  # The calibration blink instruction differs.
+            "rest": "KEEP EYES OPEN",
+            "release": "RELAX NOW",
+            "interrupted": "RESTART FACE",
+            **{f"score_{n}": f"{n} OF 10 MATCHED" for n in range(11)},  # Include zero and ten.
+            **{f"wrong_{n}": f"{n} UNEXPECTED" for n in range(11)},  # Verify every possible error count.
+        }
+        changes = self.observe_changes()  # Begin after scene creation to detect any runtime geometry work.
+        for index, (cue, text) in enumerate(labels.items()):
+            diagnostics = self.eye_diagnostics(study_cue=cue)  # A requested cue can differ from the actual wink.
+            self.scene.update_eye_diagnostics(diagnostics, now_s=1.0 + index * 0.001)  # Faster than the 10 Hz HUD.
+            self.assertEqual(self.scene._eye_label_selection["Phase"], f"study_{cue}")  # Native validator key.
+            self.assertEqual(self.eye_label("Phase"), text)  # Verify visibility, shader mask and text metadata.
+        self.assertEqual(self.eye_label("Gesture"), "RIGHT WINK")  # Keep recognition feedback independent.
+        self.assertEqual(self.eye_label("Blocker"), "HOLD THROUGH CONFIRMATION")  # Retain actionable guidance.
+        self.scene.update_eye_diagnostics(self.eye_diagnostics(), now_s=1.04)  # Omission ends the protocol.
+        self.assertEqual(self.eye_label("Phase"), "SIGNAL STRENGTH")  # Clear the last score without a lag.
+        self.assertTrue(changes)  # Ensure USD notifications were delivered.
+        self.assertFalse(any(resync for resync, _ in changes))  # Preauthored options never rebuild the stage.
+
+    def test_study_cues_require_opted_in_preview(self) -> None:
+        """No study meshes or cue selection in ordinary preview or physical mode."""
+        for physical in (False, True):  # Ordinary preview exists before the explicit live-mode opt-in.
+            if physical:
+                self.create_study_panel(preview=False)  # The environment flag alone cannot enable a physical scene.
+            self.scene.update_face_toggle(True, 0.0)  # Exercise the strongest allowed input state.
+            self.scene.update_eye_diagnostics(self.eye_diagnostics(study_cue="blink"), now_s=1.0)
+            self.assertEqual(self.eye_label("Phase"), "SIGNAL STRENGTH")  # The unsolicited cue is ignored.
+            self.assertEqual(self.scene._eye_labels["Phase"], self.scene._CALIBRATION_PHASES)  # No extra meshes.
+
+    def test_study_cues_yield_to_calibration_faults_and_disarm(self) -> None:
+        """Ensure a cue cannot mask an urgent warning or survive the loss of valid preview input."""
+        self.create_study_panel()  # Start with the optional geometry present and FACE still off.
+        cue = self.eye_diagnostics(study_cue="squint")  # Reuse the same requested instruction across interruptions.
+        self.scene.update_eye_diagnostics(cue, now_s=1.0)  # A disarmed preview must never invite an action.
+        self.assertEqual(self.eye_label("Phase"), "SIGNAL STRENGTH")
+        self.scene.update_face_toggle(True, 0.0)  # Authorize a cue on the next valid update.
+        for index, overrides in enumerate((
+            {"valid": False}, {"calibration_required": True}, {"state": "active"}, {"state": "fault"},
+            {"preview": False},  # Explicit movement diagnostics override the launch setting.
+            {"blocker": "brake"}, {"blocker": "session"}, {"blocker": "fault"}, {"blocker": "eye_feed"},
+            {"study_cue": "score_11"}, {"study_cue": "unknown"}, {"study_cue": []},  # Malformed input is ignored.
+        )):
+            now = 2.0 + index * 0.01  # Each transition occurs within a normal throttle interval.
+            self.scene.update_eye_diagnostics(cue, now_s=now)  # Restore the cue before stressing the next gate.
+            self.assertEqual(self.eye_label("Phase"), "HOLD A SQUINT")
+            self.scene.update_eye_diagnostics({**cue, **overrides}, now_s=now + 0.001)  # Interrupt immediately.
+            self.assertEqual(self.eye_label("Phase"), "SIGNAL STRENGTH", overrides)  # No stale instruction.
+        running = {"state": "running", "phase": "squint"}  # The same key has a distinct calibration label.
+        self.scene.update_eye_diagnostics(cue, calibration=running, now_s=3.0)
+        self.assertEqual(self.eye_label("Phase"), "SMALL EASY SQUINT")  # Calibration owns the row.
+        self.assertEqual(self.eye_label("Blocker"), "CALIBRATING EYES")  # Keep its guidance as well.
+        self.scene.update_eye_diagnostics(cue, calibration={"state": "cancelled"}, now_s=3.01)
+        self.assertEqual(self.eye_label("Phase"), "HOLD A SQUINT")  # A prior cancelled fit can still use a profile.
+        self.scene.update_face_toggle(False, 0.0)  # Disarming can stop polling immediately.
+        self.assertEqual(self.eye_label("Phase"), "CALIBRATION CANCELLED")  # Restore the outcome without a poll.
 
     def test_retry_labels_clear_immediately_for_brake_and_calibration(self) -> None:
         """Select each advisory label in the existing row and yield promptly to interruptions."""

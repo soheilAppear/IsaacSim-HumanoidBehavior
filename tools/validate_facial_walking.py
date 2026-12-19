@@ -12,9 +12,12 @@ Run with Isaac Sim's python.bat and this checkout's entire policy extension::
 
 Use a separate --mode move invocation for the physical GR00T scene. Real scene,
 walking actor, smoothing, measured stopping guards and arm/finger updater methods
-remain active. Only receiver samples and XR session readiness are synthetic.
+remain active. Receiver samples and XR session readiness are synthetic.
 Forward defaults to bilateral squint, matching the facial launcher. Select
 --forward-gesture jaw to replay the previous mouth-opening mapping.
+Add --study-preview to verify ten anchored eye prompts, including one wrong
+turn and missing gaze rays during both squints. This mode supplies synthetic
+camera-center rays to the FACE callback outside the two squint prompts.
 The facial input callback alone receives a monotonic clock advanced by physics dt.
 This validates neither OSC transport timing nor a person's face/hand tracking or
 box carrying. Captures and JSON preserve partial failures. Only this process's
@@ -49,6 +52,132 @@ EXPRESSIONS = {
     "turn_right": {"EyesClosedR": 0.32, "EyesClosedL": 0.10},
 }
 
+# Independent expectations for the anchored study. The protocol supplies the order at runtime.
+_STUDY_ACTIONS = {
+    "squint": "forward",  # One of the two squints will instead be given a clear right closure.
+    "wink_left": "turn_left",  # Reuse the existing synthetic held expressions.
+    "wink_right": "turn_right",  # Preserve the right-eye starter threshold.
+    "blink": None,  # An observed closure and reopening must produce no movement.
+    "rest": None,  # Quiet eyes are distinct from the requested blink.
+}
+_STUDY_TEXT = {
+    "relax": "RELAX BOTH EYES",  # Verify the neutral reference before each prompt.
+    "squint": "HOLD A SQUINT",  # Read the actual headset panel instead of trusting the protocol alone.
+    "wink_left": "HOLD LEFT WINK",  # Match the wearer's side.
+    "wink_right": "HOLD RIGHT WINK",  # A swapped cue would invalidate the comparison.
+    "blink": "BLINK ONCE",  # This is a single brief closure.
+    "rest": "KEEP EYES OPEN",  # No closure during the quiet control.
+    "release": "RELAX NOW",  # A new neutral interval must follow each attempt.
+    "score_9": "9 OF 10 MATCHED",  # Exactly one intentionally incorrect action.
+    "wrong_1": "1 UNEXPECTED",  # Distinguish a wrong turn from a missed command.
+}
+
+
+class _StudyReplay:
+    """Respond to visible instructions on the next physics tick and verify every scored round."""
+
+    def __init__(self, report: dict) -> None:
+        self.report = report  # Preserve partial evidence if an assertion fails during the replay.
+        self.checks = report["study_checks"] = []  # Ten sets of three prompts followed by two summaries.
+        self.prompts = []  # Observe the shuffled instructions without reading the hidden schedule.
+        self.cue = None  # Supply neutral evidence before the first visible instruction.
+        self.since = 0.0  # Measure reaction time against the last observed transition.
+        self.done = False  # Stop injecting study samples after verifying both final labels.
+
+    def expression(self, now: float) -> str | dict | None:
+        """Drive the existing receiver fixture without changing recognition or motion state."""
+        elapsed = now - self.since  # The transition tick belonged to the preceding phase.
+        if elapsed < 0.50:  # Allow a short reaction interval on each prompt.
+            return None
+        if self.cue == "blink":  # Require the study to observe both closure and reopening.
+            return {"EyesClosedL": 0.9, "EyesClosedR": 0.9} if elapsed < 0.70 else None
+        if self.cue == "squint" and self.prompts.count("squint") == 1:  # Insert one unequivocally wrong turn.
+            return {"EyesClosedL": 0.04, "EyesClosedR": 0.80, "LidTightenerL": 0.43, "LidTightenerR": 0.41}
+        return _STUDY_ACTIONS.get(self.cue)  # Use ordinary commands and relax in every other window.
+
+    def observe(self, status: dict, panel: object, now: float) -> None:
+        """Compare the protocol, selected USD text and visible mesh at each transition."""
+        study = status["practice_study"]  # Read one post-dispatch snapshot without polling the receiver.
+        if study is None and not self.checks and now < 0.75:  # Let the controller become neutral initially.
+            return
+        _require(study is not None, "Missing anchored study status")  # Never silently fall back to ordinary FACE.
+        _require(status["retry_coach"] is None, "Retry coach is active during a scored study")  # No extra hints.
+        phase, cue = study["phase"], study["cue"]  # A stopped or incomplete run cannot earn a score.
+        _require(phase != "interrupted", f"Study interrupted: {study.get('reason')}")  # Retain the actual cause.
+        if cue == self.cue:  # Avoid stage reads on unchanged ticks.
+            return
+        step = len(self.checks)  # One transition per baseline, instruction and release.
+        expected = ("relax", "prompt", "release")[step % 3] if step < 30 else "complete"
+        _require(phase == expected, f"Expected {expected} at transition {step}, saw {phase}")
+        _require(len(study["results"]) == min(step // 3, 10), "Study committed results outside release")
+        if phase == "prompt":  # Only the currently visible instruction can drive a response.
+            _require(cue in _STUDY_ACTIONS, f"Unexpected study prompt {cue}")
+            self.prompts.append(cue)  # Remember the displayed order for independent outcome checks.
+        elif phase == "complete":  # Both score pages must appear in order.
+            _require(cue == ("score_9" if step == 30 else "wrong_1"), f"Unexpected score page {cue}")
+            self._check_results(study)  # Validate the score against individual trials on both pages.
+        else:
+            _require(cue == phase, f"Wrong instruction during {phase}")  # No lingering gesture instruction.
+        key = f"study_{cue}"  # Study labels must be distinct from similarly named calibration states.
+        text = panel._eye_label_attributes["Phase"].Get()  # Read the live USD metadata attribute.
+        _require(panel._eye_label_selection["Phase"] == key and text == _STUDY_TEXT[cue], f"Wrong cue: {text}")
+        visible = [  # Check that the selected material is opaque and the mesh remains in front of the camera.
+            option
+            for option, material in panel._eye_label_materials["Phase"].items()
+            if panel._opacity_inputs[material].Get() >= 0.5 and panel._mask_transform_ops[material].Get()[2] == 0
+        ]
+        _require(visible == [key], f"Expected only {key} visible on the phase panel, saw {visible}")
+        self.checks.append({"time_s": now, "phase": phase, "cue": cue, "label": text})  # Keep evidence per change.
+        self.cue, self.since = cue, now  # Apply the new expression on subsequent physics samples only.
+        self.done = step == 31  # Both summary pages have now passed their display checks.
+
+    def _check_results(self, study: dict) -> None:
+        """Validate the answer key, held actions, early release and paired ray measurements independently."""
+        self.report["study_results"] = study["results"]  # Save the ten aggregate rows for later inspection.
+        for start in (0, 5):  # Verify each block rather than just the totals.
+            _require(set(self.prompts[start : start + 5]) == set(_STUDY_ACTIONS), "Unbalanced study block")
+        _require((study["matched"], study["unexpected"]) == (9, 1), "Expected nine matches and one wrong turn")
+        for i, row in enumerate(study["results"]):  # Match each result to the original displayed instruction.
+            cue = self.prompts[i]  # The study cannot use its own recorded label as the answer key.
+            expected = _STUDY_ACTIONS[cue]  # Silence is correct only for the two negative controls.
+            wrong = i == self.prompts.index("squint")  # First squint receives the deliberately wrong right turn.
+            _require((row["prompt"], row["expected"]) == (cue, expected), f"Wrong scoring key at trial {i + 1}")
+            _require(row["first"] == ("turn_right" if wrong else expected), f"Wrong first action for {cue}")
+            _require(row["unexpected"] == ("turn_right" if wrong else None), f"Wrong turn evidence for {cue}")
+            _require(row["verdict"] == ("unexpected" if wrong else "matched"), f"Bad verdict for {cue}")
+            _require(row["matched"] == (not wrong) and row["released"], f"Match or release failed for {cue}")
+            if expected and not wrong:  # A single short preview flicker must not pass.
+                _require(row["longest_ms"] >= 250 and row["onset_ms"] is not None, f"Missing hold for {cue}")
+            _require(row["baseline_samples"] > 0 and row["baseline_ray_missing"] == 0, "Missing reference ray")
+            missing = cue == "squint"  # Remove only the ray while eye packets remain valid throughout the cue.
+            _require(  # An empty denominator cannot demonstrate successful facial coverage.
+                row["samples"] > 0 and row["ray_missing"] == (row["samples"] if missing else 0),
+                f"Wrong ray count for {cue}",
+            )
+            _require(row["ray_delta_pp"] == (100.0 if missing else 0.0), f"Wrong paired ray change for {cue}")
+
+
+def _check_study_motion(report: dict) -> None:
+    """Check physical root pose and velocity alongside the per-tick command checks."""
+    samples = report["motion_samples"]  # Use the same measured physics snapshots as the six-action fixture.
+    _require(len(samples) >= 2, "Insufficient native motion measurements during study")
+    start = report["start"]  # Anchored pose following the initial neutral period.
+    reference = start["quaternion_wxyz"]  # Include roll and pitch in addition to the ordinary yaw check.
+
+    def orientation_delta(sample: dict) -> float:
+        orientation = sample["quaternion_wxyz"]  # Native quaternions have already passed the nonzero check.
+        dot = sum(a * b for a, b in zip(reference, orientation))  # Opposite signs represent the same rotation.
+        cosine = abs(dot) / (math.hypot(*reference) * math.hypot(*orientation))  # Normalize both measurements.
+        return 2 * math.acos(min(1.0, cosine))  # Clamp floating point roundoff at zero angular separation.
+
+    maxima = report["study_motion"] = {  # Preserve each physical quantity in its own units.
+        "position_delta_m": max(math.dist(s["position_m"], start["position_m"]) for s in samples),
+        "orientation_delta_rad": max(orientation_delta(s) for s in samples),
+        "linear_speed_m_s": max(math.hypot(*s["linear_velocity_m_s"]) for s in samples),
+        "angular_speed_rad_s": max(math.hypot(*s["angular_velocity_rad_s"]) for s in samples),
+    }
+    _require(all(value <= 1e-4 for value in maxima.values()), f"Study preview moved the G1 root: {maxima}")
+
 
 async def _validate(example: object, report: dict, output: Path, run_id: str) -> None:
     """Feed synthetic expressions through live body arbitration and inspect physics."""
@@ -79,6 +208,12 @@ async def _validate(example: object, report: dict, output: Path, run_id: str) ->
     _require(face.controller.config.control_mode == "hold", "This fixture validates held expressions")
     _require(face.controller.config.forward_gesture == report["forward_gesture"], "Wrong Forward gesture")
     squint_forward = face.controller.config.forward_gesture == "squint"
+    study = _StudyReplay(report) if report["study_preview"] else None  # Ordinary runs retain their native gaze ray.
+    if study is not None:  # Validate the effective configuration as well as the command-line request.
+        from pxr import Gf  # Project a synthetic center ray through the authored head camera.
+
+        _require(preview and squint_forward and not report["retry_preview"], "Incompatible study configuration")
+        report["phase"] = "study_preview"  # Retain failures that precede the initial camera capture.
     expressions = dict(EXPRESSIONS)
     if squint_forward:
         # Use weights just above the launcher's 0.30 starter threshold. This
@@ -167,11 +302,20 @@ async def _validate(example: object, report: dict, output: Path, run_id: str) ->
         nonlocal previous_state
         fixture["elapsed_s"] += float(dt)
         counts["facial_updates"] += 1
+        if study is not None and not study.done:  # Use the previous display tick to choose the next input.
+            fixture["expression"] = study.expression(fixture["elapsed_s"])  # Feed the normal receiver fixture.
+            if study.cue == "squint":  # Drop gaze alone while preserving the independent face stream.
+                ray = None
+            else:
+                camera = Gf.Matrix4d(example._head_camera_transform_op.Get())  # Keep baseline rays off buttons.
+                ray = (camera.ExtractTranslation(), camera.TransformDir(Gf.Vec3d(0, 0, -1)))  # Camera center.
         module.time = selection_clock
         try:
             owned = original_face(dt, ray)
         finally:
             module.time = real_time
+        if study is not None and not study.done:  # Observe the scene only after the real controller has run.
+            study.observe(example.facial_locomotion_status(), example._gaze_controls, fixture["elapsed_s"])
         state = face.controller.command.state
         if state != previous_state:
             report["state_transitions"].append(snapshot())
@@ -255,6 +399,13 @@ async def _validate(example: object, report: dict, output: Path, run_id: str) ->
         example.set_facial_locomotion_enabled(True)
         await neutral()
         report["start"] = snapshot()
+        if study is not None:  # Finish all ten rounds before introducing unrelated gesture checks.
+            while not study.done:  # Native callbacks supply the signals and read the resulting scene labels.
+                _require(fixture["elapsed_s"] < 65.0, "Timed out waiting for all ten study results")
+                await advance()  # Keep the real physics loop and health checks running.
+            _check_study_motion(report)  # A zero velocity request alone cannot prove a stationary body.
+            report["study_preview_passed"] = True  # Both score labels and all motion checks passed.
+            await neutral()  # Continue with the original preview validation after the study.
         report["captures"].append(await _capture_camera(example, output / f"{run_id}-ready.png"))
         if report["retry_preview"]:  # Explicit anchored test only, never part of a physical replay.
             report["phase"] = "retry_preview"  # Identify failures before the six direction checks.
@@ -682,8 +833,10 @@ def main() -> int:
     """Launch one isolated native check, preserve evidence, and close its process."""
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--mode", choices=("preview", "move"), default="preview")
-    # Make the additional advisory replay an explicit opt-in.
-    parser.add_argument("--retry-preview", action="store_true", help="Verify the anchored squint retry HUD.")
+    parser.add_argument("--control-mode", choices=("hold",), default="hold")  # Only held actions are replayed.
+    previews = parser.add_mutually_exclusive_group()  # Retry hints would change the guided study.
+    previews.add_argument("--retry-preview", action="store_true", help="Verify the anchored squint retry HUD.")
+    previews.add_argument("--study-preview", action="store_true", help="Verify ten anchored eye study trials.")
     parser.add_argument("--forward-gesture", choices=("squint", "jaw"), default="squint")
     parser.add_argument("--output-dir", type=Path, required=True)
     parser.add_argument("--hold-s", type=float, default=1.5)
@@ -701,6 +854,8 @@ def main() -> int:
     # Reject incompatible modes before starting Kit.
     if args.retry_preview and (args.mode != "preview" or args.forward_gesture != "squint"):
         parser.error("--retry-preview requires --mode preview and --forward-gesture squint.")  # Keep errors actionable.
+    if args.study_preview and (args.mode != "preview" or args.forward_gesture != "squint"):  # Reject before Kit.
+        parser.error("--study-preview requires --mode preview --control-mode hold --forward-gesture squint.")
     if not math.isfinite(args.speed_scale) or not 1.0 <= args.speed_scale <= 3.0:
         parser.error("--speed-scale must be finite and in [1,3]")
     for name, upper in (
@@ -726,8 +881,9 @@ def main() -> int:
         "passed": False,
         "phase": "starting_application",
         "mode": args.mode,
-        "control_mode": "hold",
+        "control_mode": args.control_mode,  # Record the validated hold mode alongside the opt-in fixture.
         "retry_preview": args.retry_preview,  # Keep advisory and physical validation evidence separate.
+        "study_preview": args.study_preview,  # Distinguish the paired ray experiment in saved evidence.
         "forward_gesture": args.forward_gesture,
         "speed_scale": args.speed_scale,
         "requested_speeds": {
@@ -766,7 +922,8 @@ def main() -> int:
             "G1_FACE_ENABLED": "1",
             "G1_FACE_PREVIEW": preview,
             "G1_FACE_RETRY_PREVIEW": "1" if args.retry_preview else "0",  # Ignore ambient host preferences.
-            "G1_FACE_MODE": "hold",
+            "G1_FACE_STUDY_PREVIEW": "1" if args.study_preview else "0",  # Explicitly disable on all other runs.
+            "G1_FACE_MODE": args.control_mode,  # Keep the effective mode synchronized with the test report.
             "G1_FACE_FORWARD_GESTURE": args.forward_gesture,
             "G1_FACE_CALIBRATION_FILE": "",
             "G1_FACE_SQUINT_THRESHOLD": "0.30",

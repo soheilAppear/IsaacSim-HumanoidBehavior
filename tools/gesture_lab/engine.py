@@ -13,7 +13,11 @@ from pathlib import Path  # Let the caller choose the local calibration file.
 
 from gesture_lab.guard import WinkGuard  # Experimental output mask, independent of the prompt.
 from gesture_lab.runtime import FacialLocomotion, FacialLocomotionConfig  # Use the real hold state machine.
-from gesture_lab.runtime.eye_calibration import _validated_retained_overrides, calibration_profile_mismatch
+from gesture_lab.runtime.eye_calibration import (
+    _validated_retained_overrides,  # Require all stored markers and their release bands.
+    calibration_profile_mismatch,  # Reject a known overlap with the saved relaxed state.
+    resolve_legacy_profile,  # Share the simulator's read-only calculation of effective settings.
+)
 from gesture_lab.runtime.face_tracking_input import FaceTrackingSample  # Match the receiver's sample format.
 from gesture_lab.scoring import score_trial, summarize  # Apply the same scoring rules to both branches.
 
@@ -37,8 +41,8 @@ STARTER = FacialLocomotionConfig(
 )
 
 
-def load_config(path: Path | None) -> tuple[FacialLocomotionConfig, str]:
-    """Return the unchanged settings and a categorical check of the saved squint duration."""
+def load_config(path: Path | None, *, as_launched: bool = False) -> tuple[FacialLocomotionConfig, str]:
+    """Read stored markers, optionally applying the launcher's adjustments to an in-memory copy."""
     if path is None:  # Never search for a wearer's calibration automatically.
         return STARTER, "starter"  # No wearer evidence is expected for the launcher defaults.
     profile = json.loads(path.read_text(encoding="utf-8"))  # Keep all measurements local to this call.
@@ -52,6 +56,8 @@ def load_config(path: Path | None) -> tuple[FacialLocomotionConfig, str]:
     if profile.get("requires_recalibration", False) is not False or calibration_profile_mismatch(profile, overrides):
         raise ValueError("The eye profile requires recalibration before this comparison.")
     config = replace(STARTER, **overrides)  # The allowlist excludes mode, preview and velocity settings.
+    if as_launched:  # Keep historical lab comparisons reproducible with their exact stored markers.
+        config, _, _ = resolve_legacy_profile(config, profile)  # Never persist a migration from an experiment.
     hold = summary.get("squint_hold_s")  # Older aggregate fits omit temporal evidence.
     if type(hold) not in (int, float) or not math.isfinite(hold) or hold < 0:
         return config, "unknown"  # Missing data cannot prove or disprove a continuous hold.

@@ -956,6 +956,96 @@ class TestFacialLocomotionControls(unittest.TestCase):
                 self.neutral()
                 self.assertEqual(self.activate(first).activation_count, 1)
 
+    def _osc_tick(self, receiver: object, packet: bytes | None = None) -> tuple:
+        """Poll the real Steam Link field cache at 20 Hz without binding a socket."""
+        now = self.time + 0.05  # Use the same timestamp for receipt, coverage and controller update.
+        if packet is not None:  # A poll without a datagram rereads the existing observation.
+            self.assertTrue(receiver.ingest_packet(packet, now_s=now))
+        sample = receiver.movement_snapshot(receiver.snapshot(now_s=now), now_s=now)  # Include eye-only fallback.
+        return sample, self.tick(sample_changes=vars(sample))  # Preserve both independent sample counters.
+
+    def _arm_split_osc(self, *, eyes_only: bool = False) -> tuple:
+        """Use the facial launcher's blink and wink settings with six distinct relaxed samples."""
+        from test_face_tracking_input_controls import FACE as transport, eye_frame, frame
+
+        self.use_config(
+            forward_gesture="squint",  # Enable the receiver's independent upper-face clock.
+            wink_threshold=0.45,  # A clear left wink uses the shared 180 ms confirmation.
+            right_wink_threshold=0.30,  # The right wink accepts a smaller closure.
+            right_wink_confirm_s=0.25,  # Both normal intervals are shorter than the 500 ms blink guard.
+            release_threshold=0.35,  # Match the launcher for the opposite eye.
+            right_wink_release_threshold=0.20,  # Keep right closure hysteresis below activation.
+        )
+        receiver = transport.SteamLinkFaceInput(require_squint=True)  # Decode packets entirely in memory.
+        neutral = eye_frame() if eyes_only else frame(LidTightenerL=0.0, LidTightenerR=0.0)
+        for _ in range(6):  # First to last sample spans exactly the required neutral interval.
+            sample, command = self._osc_tick(receiver, neutral)
+        self.assertTrue(command.neutral_ready)  # A failure to arm cannot masquerade as blink rejection.
+        return receiver, sample  # Let each test check the next packet against the armed counters.
+
+    def test_split_eye_blink_delays_both_turns_even_with_valid_cached_mouth(self) -> None:
+        from test_face_tracking_input_controls import eye_frame, frame
+
+        for eyes_only in (False, True):  # Compare the split full-face stream with the established eye-only path.
+            for side, action in (("EyesClosedL", "turn_left"), ("EyesClosedR", "turn_right")):
+                with self.subTest(eyes_only=eyes_only, action=action):
+                    receiver, armed = self._arm_split_osc(eyes_only=eyes_only)
+                    blink = eye_frame(EyesClosedL=0.85, EyesClosedR=0.85, LidTightenerL=0.7, LidTightenerR=0.7)
+                    sample, _ = self._osc_tick(receiver, blink)  # The mouth need not update on this tick.
+                    self.assertEqual(sample.eye_only, eyes_only)  # A cached mouth remains usable for 250 ms.
+                    self.assertEqual(sample.eye_sequence, armed.eye_sequence + 1)  # The blink is fully observed.
+                    self.assertEqual(sample.sequence, armed.sequence + int(eyes_only))  # Full counter can lag.
+                    encode = eye_frame if eyes_only else frame  # Resume the prior coverage after the blink.
+                    wink = encode(LidTightenerL=0.1, LidTightenerR=0.1, **{side: 0.7})
+                    for _ in range(10):  # An asymmetric blink tail must never turn before 500 ms.
+                        _, cmd = self._osc_tick(receiver, wink)
+                        self.assertEqual(cmd.activation_count, 0)
+                        self.assertFalse(any(cmd.velocity))
+                    _, cmd = self._osc_tick(receiver, wink)  # A sustained unilateral gesture still works.
+                    self.assertEqual(cmd.activated_action, action)
+
+    def test_mouth_completion_and_duplicate_polls_cannot_clear_blink_on_partial_eyes(self) -> None:
+        from test_face_tracking_input_controls import eye_frame, frame
+
+        receiver, _ = self._arm_split_osc()
+        closed = dict(EyesClosedL=0.85, EyesClosedR=0.85, LidTightenerL=0.0, LidTightenerR=0.0)
+        self._osc_tick(receiver, frame(**closed))  # Establish the blink on a complete face.
+        blink, _ = self._osc_tick(receiver, eye_frame(**closed))  # Start a split update with fresh eyes.
+        partial = frame(EyesClosedR=0.05)  # The mouth and both closures arrive without the two lid tighteners.
+        split, _ = self._osc_tick(receiver, partial)
+        self.assertEqual(split.sequence, blink.sequence + 1)  # Completing the mouth advances only the face.
+        self.assertEqual(split.eye_sequence, blink.eye_sequence)  # No new pair of lid tighteners arrived.
+        self._osc_tick(receiver)  # Re-reading the same open values cannot prove a genuine reopening.
+        for _ in range(7):  # Long enough to exceed ordinary confirmation, shorter than post-blink confirmation.
+            _, cmd = self._osc_tick(receiver, frame(EyesClosedR=0.42, LidTightenerL=0.1, LidTightenerR=0.1))
+            self.assertEqual(cmd.activation_count, 0)
+
+    def test_complete_eye_reopening_restores_ordinary_wink_timing_before_mouth_update(self) -> None:
+        from test_face_tracking_input_controls import eye_frame, frame
+
+        receiver, _ = self._arm_split_osc()
+        blink = frame(EyesClosedL=0.85, EyesClosedR=0.85, LidTightenerL=0.7, LidTightenerR=0.7)
+        self._osc_tick(receiver, blink)  # A complete full-face blink normally lengthens wink confirmation.
+        self._osc_tick(receiver, eye_frame())  # A fresh, complete reopening needs no further mouth evidence.
+        wink = frame(EyesClosedR=0.42, LidTightenerL=0.1, LidTightenerR=0.1)
+        for _ in range(5):  # The next genuine wink still needs its entire normal 250 ms confirmation.
+            _, cmd = self._osc_tick(receiver, wink)
+            self.assertEqual(cmd.activation_count, 0)
+        _, cmd = self._osc_tick(receiver, wink)
+        self.assertEqual(cmd.activated_action, "turn_right")  # A new wink does not inherit the 500 ms delay.
+
+    def test_fresh_eyes_cannot_confirm_a_cached_mouth_gesture(self) -> None:
+        from test_face_tracking_input_controls import eye_frame, frame
+
+        receiver, _ = self._arm_split_osc()
+        mouth = frame(MouthRight=0.9, LidTightenerL=0.0, LidTightenerR=0.0)  # One qualifying mouth sample.
+        self._osc_tick(receiver, mouth)
+        for _ in range(4):  # Fresh eyes alone span 200 ms, longer than the ordinary 180 ms confirmation.
+            _, cmd = self._osc_tick(receiver, eye_frame())
+            self.assertEqual(cmd.activation_count, 0)  # Never count an old mouth value as renewed evidence.
+        _, cmd = self._osc_tick(receiver, mouth)  # A fresh full-face sample can complete the existing hold.
+        self.assertEqual(cmd.activated_action, "strafe_right")
+
     def test_one_fresh_clear_reopening_after_blink_allows_next_confirmed_wink(self) -> None:
         self.neutral()
         self.tick({"EyesClosedL": 0.9, "EyesClosedR": 0.9})

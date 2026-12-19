@@ -45,6 +45,7 @@ class TestFacialIntegrationControls(unittest.TestCase):
             "G1_FACE_ENABLED": "1",
             "G1_FACE_PREVIEW": "1" if preview else "0",
             "G1_FACE_RETRY_PREVIEW": "0",  # Keep unrelated tests independent of the launcher's opt-in.
+            "G1_FACE_STUDY_PREVIEW": "0",  # Isolate the guided check from any inherited launcher setting.
             "G1_FACE_MODE": "hold",
             "G1_FACE_FORWARD_GESTURE": "jaw",
             "G1_FACE_CALIBRATION_FILE": "",
@@ -1341,6 +1342,37 @@ class TestFacialIntegrationControls(unittest.TestCase):
                 self.tick()
             self.assert_zero_buffers()
 
+    def test_legacy_wink_easing_keeps_carrying_squint_forward(self) -> None:
+        """An old carrying measurement must still protect against a false right turn on startup."""
+        for source in ("phases", "fit_phases", "both", "missing", "invalid"):  # Cover both historical layouts.
+            with self.subTest(source=source), tempfile.TemporaryDirectory() as folder:
+                profile = {"schema_version": 1, **self.fitted_eye_profile()}  # Recreate the old full fit.
+                profile["overrides"].update(right_wink_threshold=0.32, squint_max_eye_difference=0.26)
+                raw = profile["summary"]["phases"]  # Older files may keep carrying measurements here only.
+                raw["neutral_box"] = copy.deepcopy(raw["neutral"])  # Signal the extra carrying block.
+                for key in ("phases", "fit_phases"):  # The more demanding capture must be respected.
+                    if key == source or source in ("both", "invalid"):  # Omit evidence in the missing case.
+                        phases = profile["summary"][key]  # Raw and fitted summaries stay independent.
+                        box = phases["squint_box"] = copy.deepcopy(phases["squint"])  # Historical carrying trial.
+                        high = 0.22 if source == "both" and key == "fit_phases" else 0.28  # Raw can be higher.
+                        box["channels"]["EyesClosedR"] = dict.fromkeys(("p05", "p20", "p50", "p95"), high)
+                        if source == "invalid":  # Insufficient measurements cannot justify a weaker marker.
+                            box["count"] = 1  # Preserve the valid original thresholds.
+                path = Path(folder) / "eyes.json"  # Never use a real wearer's file.
+                original = json.dumps(profile)  # Detect unintended changes on disk.
+                path.write_text(original, encoding="utf-8")  # Load through the actual scene constructor.
+                face = self.use_saved_eye_profile(path)  # Check the in-memory startup adjustment.
+                self.assertEqual(path.read_text(encoding="utf-8"), original)  # Preserve the saved measurements.
+                face.set_enabled(True)  # Test the direction the controller would really request.
+                for _ in range(8):  # Arm with a relaxed face.
+                    self.tick()
+                for _ in range(14):  # Outlast both the wink and the squint confirmation periods.
+                    command = self.tick(EyesClosedL=0.05, EyesClosedR=0.28, LidTightenerL=0.70, LidTightenerR=0.55)
+                    self.assertNotEqual(command.target, "turn_right")  # Even a pending turn would be a regression.
+                self.assertEqual(command.target, "forward")  # Retain the original carrying gesture.
+                expected = 0.32 if source in ("missing", "invalid") else 0.30  # Apply a two-point clearance.
+                self.assertAlmostEqual(face.controller.config.right_wink_threshold, expected)
+
     def test_previous_35_percent_profile_metadata_is_migrated(self) -> None:
         profile = self.older_eye_profile()
         profile["summary"]["squint_fit_fractions"] = {
@@ -1878,6 +1910,91 @@ class TestFacialIntegrationControls(unittest.TestCase):
         face.set_enabled(True)  # Require new neutral evidence.
         for _ in range(6):  # Supply 250 ms of initial relaxation.
             self.tick()
+
+    def test_guided_check_cannot_collect_in_mixed_or_moving_modes(self) -> None:
+        """The new observer requires a stationary hold preview with squint available on every tick."""
+        for setting in (  # Each disabled condition must suffice on its own.
+            {"G1_FACE_PREVIEW": "0", "G1_GAZE_PREVIEW": "0"},  # Gaze preview otherwise pins both to preview.
+            {"G1_GAZE_PREVIEW": "0"},  # The gaze side can independently allow motion.
+            {"G1_FACE_MODE": "step"},  # A released step would not demonstrate a hold.
+            {"G1_GAZE_MODE": "step"},  # Fix the dispatch context for all ten trials.
+            {"G1_FACE_FORWARD_GESTURE": "jaw"},  # Squint prompts require both lid channels.
+        ):
+            with self.subTest(setting=setting):  # Identify which launch condition failed.
+                self.use_retry_preview(G1_FACE_STUDY_PREVIEW="1", **setting)  # Force simultaneous opt-ins.
+                status = self.ex.facial_locomotion_status()  # Read the production status path.
+                self.assertIsNone(status["practice_study"])  # No prompt or score.
+                self.assertIsNone(status["retry_coach"])  # Avoid falling back to a different exercise.
+                self.assertEqual(status["practice_events"], [])  # No tracking history in these modes.
+                self.assertIsNone(self.ex._articulation_health_fault)  # Exercise a working, ineligible controller.
+        self.use_retry_preview(G1_FACE_STUDY_PREVIEW="0")  # Continue to support the earlier practice mode.
+        self.assertIsNone(self.ex.facial_locomotion_status()["practice_study"])  # No opt-in.
+
+    def test_guided_check_scores_real_dispatch_with_no_gaze_ray(self) -> None:
+        """Ten clean trials still work with absent gaze and independently valid facial input."""
+        self.use_retry_preview(G1_FACE_STUDY_PREVIEW="1")  # A study wins over simultaneous coaching.
+        face = self.ex._facial_input  # Use the real control integration with a counted receiver.
+        panel = self.ex._gaze_controls.update_eye_diagnostics  # Inspect what the wearer would see.
+        poses = {  # Supply clear synthetic attempts for every instruction.
+            "squint": {"LidTightenerL": 0.85, "LidTightenerR": 0.84},  # Both sides exceed the starter gate.
+            "wink_left": {"EyesClosedL": 0.85},  # Opposite eye remains open.
+            "wink_right": {"EyesClosedR": 0.85},  # Isolate the other turn.
+            "blink": {"EyesClosedL": 0.87, "EyesClosedR": 0.85},  # Bilateral closure, then relax.
+        }
+        polls = face.receiver.poll.call_count  # Reading status must never poll again.
+        previous = None  # Time a brief blink from the first appearance of its cue.
+        for index in range(1200):  # Bound virtual time to one minute.
+            cue = face.status()["practice_study"]["cue"]  # Choose a response outside the controller.
+            if cue != previous:  # Each new panel instruction resets the response timer.
+                previous, start = cue, index  # Track elapsed frames at 20 Hz.
+            weights = poses.get(cue, {}) if cue != "blink" or index - start < 3 else {}  # Reopen after 150 ms.
+            command = self.tick(**weights)  # Dispatch through the actual humanoid input path.
+            self.assertEqual(command.velocity, (0.0, 0.0, 0.0))  # Never change physical intent during the run.
+            self.assert_zero_buffers()  # Check the host's keyboard, controller and base as well.
+            state = face.status()["practice_study"]  # Read after publishing the preview.
+            self.assertEqual(panel.call_args.args[0]["study_cue"], state["cue"])  # The visible phase agrees.
+            if state["phase"] == "complete":  # Stop on the first score label.
+                break
+        self.assertEqual((state["cue"], state["matched"], state["unexpected"]), ("score_10", 10, 0))
+        self.assertEqual(face.receiver.poll.call_count, polls + index + 1)  # One receiver poll per tick.
+        self.assertIsNone(face.status()["retry_coach"])  # Advice would change the task.
+        self.assertEqual(face.status()["practice_events"], [])  # Study retains only aggregate rows.
+        for row in state["results"]:  # Missing rays are not missing eye data.
+            self.assertGreater(row["samples"], 0)  # No empty successful windows.
+            self.assertEqual(row["samples"], row["ray_missing"])  # No gaze ray during this entire fixture.
+            self.assertEqual(row["ray_delta_pp"], 0)  # Baseline was also missing.
+        face.set_enabled(False)  # Disarm after the exercise.
+        self.assertEqual(face.status()["practice_study"], state)  # Allow inspection after FACE OFF.
+        face.reset()  # Reset must release even a completed summary.
+        self.assertIsNone(face.status()["practice_study"])  # No carryover into another scene.
+
+    def test_guided_check_priority_restart_and_profile_change(self) -> None:
+        """Cover loss of visibility, brake priority, disarming and a new profile during a run."""
+        self.use_retry_preview(G1_FACE_STUDY_PREVIEW="1", G1_FACE_RETRY_PREVIEW="0")  # Actual study settings.
+        face = self.ex._facial_input  # Access the active controller only.
+        panel = self.ex._gaze_controls.update_eye_diagnostics  # Read the scene payload without rendering.
+        for cause in ("brake", "session", "tracking", "disarmed", "profile_changed"):  # Stop separately.
+            with self.subTest(cause=cause):  # Preserve the exact first interruption.
+                face.set_enabled(True)  # Start again intentionally.
+                self.tick()  # Initialize a new reference interval.
+                self.assertEqual(face.status()["practice_study"]["phase"], "relax")  # No old interruption.
+                self.ex._keyboard_brake = cause == "brake"  # A physical brake always has priority.
+                self.ex._eye_gaze_tracker.control_session_ready.return_value = cause != "session"  # Distinct from ray.
+                self.valid = cause != "tracking"  # Simulate a lost face but a healthy XR session.
+                if cause == "disarmed":  # Stop on an explicit handoff.
+                    face.set_enabled(False)  # A later tick cannot resume the old exercise.
+                if cause == "profile_changed":  # The previous baseline belongs to a different eye fit.
+                    face.controller.config = replace(face.controller.config, squint_threshold=0.62)
+                self.tick()  # Attempt a second observation under the changed condition.
+                state = face.status()["practice_study"]  # Inspect the reason before restoring inputs.
+                self.assertEqual((state["phase"], state["reason"]), ("interrupted", cause))
+                if cause in ("brake", "session", "tracking"):  # Never cover the real stop or tracking label.
+                    self.assertNotIn("study_cue", panel.call_args.args[0])  # Let the primary display explain it.
+                self.ex._keyboard_brake = False  # Clear this fault for the next test case.
+                self.ex._eye_gaze_tracker.control_session_ready.return_value = True  # Restore the session.
+                self.valid = True  # Restore fresh samples.
+                self.tick()  # Recovery without an explicit restart must not resume the previous prompt.
+                self.assertEqual(face.status()["practice_study"], state)  # Incomplete trials stay unscored.
 
     def test_retry_preview_detects_conflict_without_changing_commands(self) -> None:
         """A disputed turn is still the real preview command, followed by a separately confirmed retry."""

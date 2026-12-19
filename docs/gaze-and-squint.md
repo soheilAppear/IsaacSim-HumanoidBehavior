@@ -17,6 +17,8 @@ in headset fit.
 | An older calibration says CALIBRATED but feels wrong | A saved profile supplies amplitudes. Older summaries cannot demonstrate a continuous two-lid hold. Run the full preview calibration after adjusting the headset. |
 
 Use [the preview instructions](../README.md#start-the-humanoid-in-preview) before enabling movement.
+The [ten-cue headset check](gesture-study.md) compares a relaxed gaze reference
+with each expression and counts unexpected commands even after a correction.
 The [system walkthrough](humanoid-system-walkthrough.md) follows the resulting velocity through
 the G1 policy, arms, fingers, recording and delivery scorer.
 
@@ -50,7 +52,7 @@ a reported symptom. A wearer trial is still needed to identify which occurred du
 
 ## Walk one control tick line by line
 
-Line numbers refer to [the reviewed source at `3c39c537`](https://github.com/soheilAppear/IsaacSim-HumanoidBehavior/tree/3c39c5373f1b7bbcbeb05c23174db4e728430df5).
+Line numbers refer to the source files in this checkout.
 Follow [the launcher][launcher] into the
 [gaze wrapper][wrapper]. The launcher sets `G1_FACE_FORWARD_GESTURE=squint`,
 the starter markers to 0.30 and 0.15, and confirmation to 0.35 s unless overridden.
@@ -65,27 +67,27 @@ and finger updates occur later in the caller.
 
 | Line | Effect |
 | --- | --- |
-| 8599–8605 | Accept the simulation time step `dt` and describe the separation between locomotion and manipulation. |
-| 8606 | Check whether the controller command buffer exists. |
-| 8607 | Exit during initialization if the buffer is absent. |
-| 8609–8610 | Start this tick with the keyboard brake state. Other input paths can set the brake again. |
-| 8611 | Enter the shared gaze, FACE and optional stick path. |
-| 8612 | Update the head-motion record without using a head bob to request a step. |
-| 8613 | Start the fault boundary around input selection. |
-| 8614–8616 | Take a reference to the eye tracker for this tick. |
-| 8617 | Read one tracked control ray. Missing tracking produces `None`. |
-| 8618 | Publish validity immediately, including ticks that end during FACE or calibration. |
-| 8619 | Pass that exact ray to the facial integration. Its Boolean return tells the host whether this tick is already handled. |
-| 8620 | End selection if FACE, calibration or a handoff owns the tick. |
-| 8621 | Check whether joystick override is configured. |
-| 8622 | Let the hybrid selector decide between gaze, sticks and a stopped handoff. |
-| 8623–8624 | Otherwise pass the same ray directly to the gaze controller. |
-| 8625–8627 | Capture any input exception as a health fault and log the failing operation. |
-| 8628–8629 | Reset the gesture inputs and mark active calibration as interrupted. |
-| 8630–8631 | Record a second failure if the reset itself throws. |
-| 8632 | Pause the faulted articulation. |
-| 8633 | End the gaze path before any other locomotion profile can run. |
-| 8634–8637 | In the separate joystick profile, update the head-motion record and read sticks directly. |
+| 8602–8608 | Accept the simulation time step `dt` and describe the separation between locomotion and manipulation. |
+| 8609 | Check whether the controller command buffer exists. |
+| 8610 | Exit during initialization if the buffer is absent. |
+| 8612–8613 | Start this tick with the keyboard brake state. Other input paths can set the brake again. |
+| 8614 | Enter the shared gaze, FACE and optional stick path. |
+| 8615 | Update the head-motion record without using a head bob to request a step. |
+| 8616 | Start the fault boundary around input selection. |
+| 8617–8619 | Take a reference to the eye tracker for this tick. |
+| 8620 | Read one tracked control ray. Missing tracking produces `None`. |
+| 8621 | Publish validity immediately, including ticks that end during FACE or calibration. |
+| 8622 | Pass that exact ray to the facial integration. Its Boolean return tells the host whether this tick is already handled. |
+| 8623 | End selection if FACE, calibration or a handoff owns the tick. |
+| 8624 | Check whether joystick override is configured. |
+| 8625 | Let the hybrid selector decide between gaze, sticks and a stopped handoff. |
+| 8626–8627 | Otherwise pass the same ray directly to the gaze controller. |
+| 8628–8630 | Capture any input exception as a health fault and log the failing operation. |
+| 8631–8632 | Reset the gesture inputs and mark active calibration as interrupted. |
+| 8633–8634 | Record a second failure if the reset itself throws. |
+| 8635 | Pause the faulted articulation. |
+| 8636 | End the gaze path before any other locomotion profile can run. |
+| 8637–8640 | In the separate joystick profile, update the head-motion record and read sticks directly. |
 
 ### 2. Follow the gaze path
 
@@ -93,8 +95,8 @@ and finger updates occur later in the caller.
 | --- | --- |
 | [`eye_gaze_tracker.py` 158–201][ray] | Require active XR, display and viewport. Iterate unified eye poses with `tracked_only=True`. The head-forward ray used for visualization cannot select a movement button. The XR descriptor gives no capture timestamp. |
 | [`gaze_controls_scene.py` 319–425][panel] | Position the panels relative to the displayed camera, transform the ray to panel coordinates and test the button bounds. |
-| [`humanoid_example.py` 8429–8449][gaze-host] | Repeat a candidate hit with the nearest non-robot collider as a distance limit. A blocked hit becomes `occluded`. It cannot count as a deliberate look away. |
-| [`humanoid_example.py` 8450–8505][gaze-host] | Measure base pose and speed, check readiness, and update selection. Only the owning input writes the command. Ordinary release can be smoothed. Loss of tracked eyes clears the hold command immediately. |
+| [`humanoid_example.py` 8432–8452][gaze-host] | Repeat a candidate hit with the nearest non-robot collider as a distance limit. A blocked hit becomes `occluded`. It cannot count as a deliberate look away. |
+| [`humanoid_example.py` 8453–8508][gaze-host] | Measure base pose and speed, check readiness, and update selection. Only the owning input writes the command. Ordinary release can be smoothed. Loss of tracked eyes clears the hold command immediately. |
 | [`gaze_locomotion.py` 629–678][gaze] | Check clocks, pose, readiness and interruption. Stop a held action on loss or release. A different valid button can replace it immediately. |
 | [`gaze_locomotion.py` 679–752][gaze] | Clear incomplete dwell after a gap or invalid input. A valid outside sample rearms selection. Zero dwell activates immediately. Positive dwell waits for the same target over time. |
 | [`hybrid_locomotion.py` 62–139][hybrid] | A tracked, armed stick can claim the body. Conflicting metadata stops it. Ending that claim inserts a stopped handoff and requires a fresh gaze selection. |
@@ -120,24 +122,25 @@ buffers only when it returns `True`.
 
 | Lines | Decision |
 | --- | --- |
-| 651–663 | Read the monotonic clock, poll once, consider the eyes-only fallback and check XR readiness. |
-| 664–671 | Only FACE OFF can start calibration. Require an unobstructed button hit. |
-| 672–682 | During calibration, handle gaze cancellation or take the next fresh eye sample. Check the completed resting baseline. |
-| 683–689 | Clear all three movement buffers, brake and reset the FACE toggle. |
-| 690–698 | Install a successful fit or consider the independently qualified wink pair. Update the panel and finish the tick. |
-| 699–716 | A completed calibration-button dwell starts the five prompts. The internal `forward` token is a selection event in a preview-only button timer. |
-| 717–742 | Apply the same visibility rule to the FACE toggle. A completed dwell changes mode and consumes the tick. |
-| 743–748 | FACE OFF updates the diagnostic panel and returns control to gaze or sticks. |
-| 750–764 | A deliberate tracked stick deflection disables FACE. [The switch][switch] resets previous selections and command buffers while retaining physical supervision. |
-| 766–787 | In movement mode read measured pose and speeds. Pass the face sample, wall time, physics interval and brake state to the recognizer. |
-| 788–807 | Copy the selected velocity to the host, clear smoothing on immediate stop or preview, update the HUD and pause on a controller fault. |
+| 749–762 | Read the monotonic clock, poll once, consider the eyes-only fallback and check XR readiness. |
+| 763–771 | Only FACE OFF can start calibration. Require an unobstructed button hit. |
+| 772–782 | During calibration, handle gaze cancellation or take the next fresh eye sample. Check the completed resting baseline. |
+| 783–789 | Clear all three movement buffers, brake and reset the FACE toggle. |
+| 790–798 | Install a successful fit or consider the independently qualified wink pair. Update the panel and finish the tick. |
+| 799–816 | A completed calibration-button dwell starts the five prompts. The internal `forward` token is a selection event in a preview-only button timer. |
+| 817–843 | Apply the same visibility rule to the FACE toggle. A completed dwell changes mode and consumes the tick. |
+| 844–849 | FACE OFF updates the diagnostic panel and returns control to gaze or sticks. |
+| 851–865 | A deliberate tracked stick deflection disables FACE. [The switch][switch] resets previous selections and command buffers while retaining physical supervision. |
+| 867–888 | In movement mode read measured pose and speeds. Pass the face sample, wall time, physics interval and brake state to the recognizer. |
+| 889–907 | Copy the selected velocity to the host, clear smoothing on immediate stop or preview, update the HUD and pause on a controller fault. |
 
 ### 4. Decide whether a squint is Forward
 
-In [`facial_locomotion.py`][face], lines 1253–1341 check receipt age, readiness,
-sample counters and changes between full-face and eye-only coverage. Lines 981–1015
-then require a fresh neutral interval before the first command. A confirmation
-cannot be earned by polling one unchanged packet repeatedly.
+In [`facial_locomotion.py`][face], lines 1252–1338 check receipt age, readiness,
+sample counters and changes between full-face and eye-only coverage. Lines 1339–1345
+update the blink latch once per fresh eye packet, even if the mouth updates later.
+Lines 981–1014 in `_update_hold` require a fresh neutral interval before the
+first command. Polling one unchanged packet repeatedly cannot earn confirmation.
 
 | Line in [the squint test][squint] | Meaning |
 | --- | --- |
@@ -155,15 +158,15 @@ cannot be earned by polling one unchanged packet repeatedly.
 
 | Lines | Decision |
 | --- | --- |
-| 878–898 | A bilateral closure latches the longer wink delay. Clear eyes or a sustained calibrated rest clears the latch. |
+| 878–897 | A bilateral closure latches the longer wink delay. Clear eyes or a sustained calibrated rest clears the latch. |
 | 899–923 | Start a wink at activation. A candidate can continue above release while meeting the opposite-eye and direction checks. |
-| 1017–1036 | Evaluate held intent, wink, squint and mouth candidates. A qualifying wink wins and disarms the next squint until the lids relax. |
-| 1037–1046 | Otherwise select an armed squint, a continuing lip command, a new lip command or no action. |
-| 1048–1074 | Continue a matching active command. On conflict, preserve eligible paused intent, stop the previous request and clear an abandoned candidate. |
-| 1075–1102 | Explain pauses and wait for fresh data. A candidate label alone carries no authority to walk. |
-| 1103–1122 | On a new candidate start the clock. Apply its own delay and any longer post-blink wink delay. Publish progress until confirmed. |
-| 1123–1137 | Commit the action, restore a paused heading when appropriate and count the activation once. |
-| 1139–1233 | Reuse the gaze motion engine. Rotate the reference for sidesteps, restore the body axes on output and distinguish preview from movement. |
+| 1016–1037 | Evaluate held intent, wink, squint and mouth candidates. A qualifying wink wins and disarms the next squint until the lids relax. |
+| 1038–1045 | Otherwise select an armed squint, a continuing lip command, a new lip command or no action. |
+| 1047–1073 | Continue a matching active command. On conflict, preserve eligible paused intent, stop the previous request and clear an abandoned candidate. |
+| 1074–1101 | Explain pauses and wait for fresh data. A candidate label alone carries no authority to walk. |
+| 1102–1121 | On a new candidate start the clock. Apply its own delay and any longer post-blink wink delay. Publish progress until confirmed. |
+| 1122–1135 | Commit the action, restore a paused heading when appropriate and count the activation once. |
+| 1137–1232 | Reuse the gaze motion engine. Rotate the reference for sidesteps, restore the body axes on output and distinguish preview from movement. |
 
 **Example with the launcher's starter settings.** After arming, suppose closure
 is 0.12 and 0.04, and lid tightening is 0.32 and 0.31. Both lids exceed 0.30.
@@ -181,29 +184,34 @@ Each prompt gives five seconds to prepare, then four seconds to hold or six to
 blink. The full sequence lasts about 47 seconds. The three-phase refresh is
 a lower-level helper. The headset always starts a full run.
 
-The [current calibration check](../source/extensions/isaacsim.robot.policy.examples/isaacsim/robot/policy/examples/interactive/humanoid/eye_calibration.py#L321)
-also checks turn activation on each original sample outside that direction's
-own wink prompt. This includes readings filtered out of the amplitude fit.
-The older line map below describes the reviewed revision. A profile saved
-before this change contains aggregate statistics, so a fresh calibration in
-preview is the way to check a suspected blink conflict.
+The [turn conflict check][conflicts] tests both directions on every fresh
+eye pair observed during capture, including blink transitions and packets
+between the observations used to estimate amplitudes. It skips only the
+intended turn in its own wink prompt. Saved profiles contain aggregate
+statistics, so a fresh preview calibration is the way to check a suspected
+blink conflict.
 
 | Lines | How the thresholds are built |
 | --- | --- |
-| 18–71 | Specify the allowed profile fields, phase lengths, sample limits and signal margins. |
-| 74–121 | Exclude invalid numbers and interpolate quantiles. Put wink release 25% of the way from relaxed high to deliberate low. |
-| 123–193 | For each lid use the relaxed 95th percentile and deliberate 20th percentile. The ordinary gap must reach 0.06. A repeatable weaker lid can corroborate a strong opposite lid if its gap reaches 0.025 and covers the upper neutral spread while the opposite gap reaches 0.12. |
-| 196–250 | Build counts and quantiles, validate each capture and allow short relaxed edges around an otherwise sustained hold. |
-| 251–303 | Require a measured bilateral blink and reopening. Exclude brief blink peaks from amplitude fitting while keeping the original sequence for timing. |
-| 306–403 | Fit closure and opposite-eye gates. The left wink starts at 60% of its measured gap and the right at 45%, subject to cross-eye limits. Check each on its labeled samples. |
-| 452–494 | Require a squint separated from blinks and a stable proportion of paired lid readings. Fit a maximum closure and asymmetry. |
-| 497–640 | Verify the ordered samples for full and refreshed fits. Only separately qualified winks can be offered after a failed squint. |
-| 641–782 | Use saved quantiles to ease eligible older thresholds. A migration cannot reconstruct discarded sample timing. |
-| 783–858 | Check a completed neutral phase against the current profile. Both medians at activation risk spontaneous Forward. One lid persistently above release can prevent a neutral arm. |
-| 861–1015 | Start, cancel or fail a bounded collection. Accept only distinct, recent, finite samples. Keep diagnostics and discard raw rows at termination. |
-| 1016–1059 | Reject timing gaps and session loss. Require at least 24 samples spanning 60% of each window. Pass the actual squint receipt times and configured delay into the final fit. |
-| 1060–1078 | Sample blinks up to 120 Hz and other phases up to 30 Hz. Keep each row paired with its receipt time. |
-| 1080 onward | Report the current instruction, countdown, outcome and last interruption to the panel. |
+| 19–73 | Specify the allowed profile fields, phase lengths, sample limits and signal margins. |
+| 76–122 | Exclude invalid numbers and interpolate quantiles. Put wink release 25% of the way from relaxed high to deliberate low. |
+| 125–195 | For each lid use the relaxed 95th percentile and deliberate 20th percentile. The ordinary gap must reach 0.06. A repeatable weaker lid can corroborate a strong opposite lid if its gap reaches 0.025 and covers the upper neutral spread while the opposite gap reaches 0.12. |
+| 198–250 | Build counts and quantiles, validate each capture and allow short relaxed edges around an otherwise sustained hold. |
+| 253–305 | Require a measured bilateral blink and reopening. Exclude brief blink peaks from amplitude fitting while keeping the original sequence for timing. |
+| 308–343 | Compare each eye pair against both turn predicates. Report the first conflicting prompt and direction. |
+| 346–428 | Fit closure and opposite-eye gates. The left wink starts at 60% of its measured gap and the right at 45%, subject to cross-eye limits. Check each on its labeled samples. |
+| 474–516 | Require a squint separated from blinks and a stable proportion of paired lid readings. Fit a maximum closure and asymmetry. |
+| 519–589 | Check all five prompts for unintended turns and verify the uninterrupted squint hold. Only independently qualified winks can be offered after a failed squint. |
+| 592–685 | Validate the retained profile, then check the saved turns and refreshed hold against the three new prompts. |
+| 688–840 | Use saved quantiles to ease eligible older thresholds. Include any recorded carrying ranges when deciding whether the right wink can start earlier. |
+| 843–867 | Resolve the effective settings for the simulator and optional offline replay. Only the simulator may save a squint migration. The right-wink adjustment stays in memory. |
+| 870–945 | Check a completed neutral phase against the current profile. Both medians at activation risk spontaneous Forward. One lid persistently above release can prevent a neutral arm. |
+| 948–1084 | Start, cancel or fail a bounded collection. Keep diagnostics and discard raw rows at termination. |
+| 1086–1110 | Separate a valid repeat poll from invalid, stale or out-of-order input. Copy each fresh eye pair only once. |
+| 1112–1142 | Check session and timing, mark interruptions and keep every fresh pair received inside the capture window. Fail if a prompt would exceed 2,048 pairs. |
+| 1143–1173 | Require at least 24 fitting samples spanning 60% of the window. Pass the full evidence, squint receipt times, interruptions and configured delay into the final fit. |
+| 1174–1183 | Limit the amplitude fit to 120 Hz for blinks and 30 Hz for other phases. Keep each fitting sample paired with its receipt time. |
+| 1185–1216 | Report the current instruction, countdown, outcome and last interruption to the panel. |
 
 For a numerical example, suppose a lid's relaxed high is 0.05 and deliberate
 low is 0.55. The gap is 0.50. Its start marker is
@@ -215,22 +223,22 @@ a confirmed hold but cannot start one. That difference is intentional.
 
 | Line in [`_check_squint_hold`][time-check] | Why it matters |
 | --- | --- |
-| 406–409 | Take the unfiltered sample pairs, receipt times, confirmation delay and candidate thresholds. Return a duration in seconds. |
-| 410–411 | Reject a nonfinite or unsupported delay before computing an interval. |
-| 412–415 | For offline fixtures without timestamps, assume a uniformly sampled four-second prompt. The guide supplies measured times. |
-| 416–417 | Refuse a missing or nonfinite time for any row. |
-| 418 | Begin with no run and no previous timestamp. |
-| 419 | Initialize the longest qualifying interval to zero. |
-| 420 | Process each row with its own time in capture order. |
-| 421–424 | Reject either wink onset even if a long clean squint occurred earlier. A turn can continue below its start marker. |
-| 425–426 | Break the run on repeated or reversed time or a gap above 0.25 s. |
-| 427 | Retain the timestamp for the next gap check. |
-| 428–430 | A failed lid or closure gate ends the run. Continue with the next sample. |
-| 431–432 | The first qualifying pair starts a clock at zero elapsed time. |
-| 433 | Retain the longest uninterrupted interval. |
-| 434–437 | Reject a short interval with a small tolerance for floating-point rounding at equality. |
-| 438 | Return the duration for the aggregate `squint_hold_s` field. |
-| 441–449 | Check each lid against its own start marker and both closures against the fitted ceiling and difference. |
+| 431–434 | Take the unfiltered sample pairs, receipt times, confirmation delay, thresholds and any tracking interruptions. Return a duration in seconds. |
+| 435–436 | Reject a nonfinite or unsupported delay before computing an interval. |
+| 437–440 | For offline fixtures without timestamps, assume a uniformly sampled four-second prompt. The guide supplies measured times. |
+| 441–442 | Refuse a missing or nonfinite time for any row. |
+| 443 | Begin with no run and no previous timestamp. |
+| 444 | Initialize the longest qualifying interval to zero. |
+| 445 | Process each row with its own time in capture order. |
+| 446 | Look for a tracking interruption between this observation and the preceding one, even if their timestamps are close. |
+| 447–448 | Restart after an interruption, a repeated or reversed timestamp or a gap above 0.25 s. |
+| 449 | Retain the timestamp for the next gap check. |
+| 450–452 | A failed lid or closure gate ends the run. Continue with the next sample. |
+| 453–454 | The first qualifying pair starts a clock at zero elapsed time. |
+| 455 | Retain the longest uninterrupted interval. |
+| 456–459 | Reject a short interval with a small tolerance for floating-point rounding at equality. |
+| 460 | Return the duration for the aggregate `squint_hold_s` field. |
+| 463–471 | Check each lid against its own start marker and both closures against the fitted ceiling and difference. |
 
 The timing check uses a conservative closure envelope. Runtime also tolerates
 small offsets when both eyes are released. A successful fit shows at least one
@@ -318,30 +326,31 @@ $checks = @(
    across gaze and FACE before comparing task time, drops and placement error.
    The launcher defaults give gaze a higher requested speed.
 
-[fit-tests]: ../tools/tests/test_eye_calibration_controls.py#L24-L213
+[fit-tests]: ../tools/tests/test_eye_calibration_controls.py#L24-L305
 [integration-tests]: ../tools/tests/test_facial_integration_controls.py
 [tests]: ../tools/run_humanoid_tests.py
 [gaze-test]: ../tools/validate_gaze_walking.py
 [face-test]: ../tools/validate_facial_walking.py
 [launcher]: ../tools/launch_facial_walking.bat
 [wrapper]: ../tools/launch_gaze_walking.bat
-[dispatch]: https://github.com/soheilAppear/IsaacSim-HumanoidBehavior/blob/3c39c5373f1b7bbcbeb05c23174db4e728430df5/source/extensions/isaacsim.robot.policy.examples/isaacsim/robot/policy/examples/interactive/humanoid/humanoid_example.py#L8599-L8637
+[dispatch]: ../source/extensions/isaacsim.robot.policy.examples/isaacsim/robot/policy/examples/interactive/humanoid/humanoid_example.py#L8602-L8640
 [ray]: ../source/extensions/isaacsim.robot.policy.examples/isaacsim/robot/policy/examples/interactive/humanoid/eye_gaze_tracker.py#L158-L210
 [panel]: ../source/extensions/isaacsim.robot.policy.examples/isaacsim/robot/policy/examples/interactive/humanoid/gaze_controls_scene.py#L319-L425
-[gaze-host]: https://github.com/soheilAppear/IsaacSim-HumanoidBehavior/blob/3c39c5373f1b7bbcbeb05c23174db4e728430df5/source/extensions/isaacsim.robot.policy.examples/isaacsim/robot/policy/examples/interactive/humanoid/humanoid_example.py#L8429-L8505
+[gaze-host]: ../source/extensions/isaacsim.robot.policy.examples/isaacsim/robot/policy/examples/interactive/humanoid/humanoid_example.py#L8432-L8508
 [gaze]: ../source/extensions/isaacsim.robot.policy.examples/isaacsim/robot/policy/examples/interactive/humanoid/gaze_locomotion.py#L600-L752
 [hybrid]: ../source/extensions/isaacsim.robot.policy.examples/isaacsim/robot/policy/examples/interactive/humanoid/hybrid_locomotion.py#L62-L139
 [receiver]: ../source/extensions/isaacsim.robot.policy.examples/isaacsim/robot/policy/examples/interactive/humanoid/face_tracking_input.py
-[integration]: https://github.com/soheilAppear/IsaacSim-HumanoidBehavior/blob/3c39c5373f1b7bbcbeb05c23174db4e728430df5/source/extensions/isaacsim.robot.policy.examples/isaacsim/robot/policy/examples/interactive/humanoid/facial_locomotion_integration.py#L642-L806
-[switch]: https://github.com/soheilAppear/IsaacSim-HumanoidBehavior/blob/3c39c5373f1b7bbcbeb05c23174db4e728430df5/source/extensions/isaacsim.robot.policy.examples/isaacsim/robot/policy/examples/interactive/humanoid/facial_locomotion_integration.py#L568-L595
+[integration]: ../source/extensions/isaacsim.robot.policy.examples/isaacsim/robot/policy/examples/interactive/humanoid/facial_locomotion_integration.py#L740-L907
+[switch]: ../source/extensions/isaacsim.robot.policy.examples/isaacsim/robot/policy/examples/interactive/humanoid/facial_locomotion_integration.py#L658-L693
 [face]: ../source/extensions/isaacsim.robot.policy.examples/isaacsim/robot/policy/examples/interactive/humanoid/facial_locomotion.py
 [squint]: ../source/extensions/isaacsim.robot.policy.examples/isaacsim/robot/policy/examples/interactive/humanoid/facial_locomotion.py#L581-L608
-[hold]: ../source/extensions/isaacsim.robot.policy.examples/isaacsim/robot/policy/examples/interactive/humanoid/facial_locomotion.py#L878-L1233
-[fit]: https://github.com/soheilAppear/IsaacSim-HumanoidBehavior/blob/3c39c5373f1b7bbcbeb05c23174db4e728430df5/source/extensions/isaacsim.robot.policy.examples/isaacsim/robot/policy/examples/interactive/humanoid/eye_calibration.py
-[time-check]: https://github.com/soheilAppear/IsaacSim-HumanoidBehavior/blob/3c39c5373f1b7bbcbeb05c23174db4e728430df5/source/extensions/isaacsim.robot.policy.examples/isaacsim/robot/policy/examples/interactive/humanoid/eye_calibration.py#L406-L449
-[profiles]: https://github.com/soheilAppear/IsaacSim-HumanoidBehavior/blob/3c39c5373f1b7bbcbeb05c23174db4e728430df5/source/extensions/isaacsim.robot.policy.examples/isaacsim/robot/policy/examples/interactive/humanoid/facial_locomotion_integration.py#L200-L431
+[hold]: ../source/extensions/isaacsim.robot.policy.examples/isaacsim/robot/policy/examples/interactive/humanoid/facial_locomotion.py#L878-L1232
+[fit]: ../source/extensions/isaacsim.robot.policy.examples/isaacsim/robot/policy/examples/interactive/humanoid/eye_calibration.py
+[conflicts]: ../source/extensions/isaacsim.robot.policy.examples/isaacsim/robot/policy/examples/interactive/humanoid/eye_calibration.py#L308-L343
+[time-check]: ../source/extensions/isaacsim.robot.policy.examples/isaacsim/robot/policy/examples/interactive/humanoid/eye_calibration.py#L431-L471
+[profiles]: ../source/extensions/isaacsim.robot.policy.examples/isaacsim/robot/policy/examples/interactive/humanoid/facial_locomotion_integration.py#L210-L428
 [recovery]: ../source/extensions/isaacsim.robot.policy.examples/isaacsim/robot/policy/examples/interactive/humanoid/eye_profile_recovery.py
-[hud]: https://github.com/soheilAppear/IsaacSim-HumanoidBehavior/blob/3c39c5373f1b7bbcbeb05c23174db4e728430df5/source/extensions/isaacsim.robot.policy.examples/isaacsim/robot/policy/examples/interactive/humanoid/facial_controls_scene.py#L462-L632
+[hud]: ../source/extensions/isaacsim.robot.policy.examples/isaacsim/robot/policy/examples/interactive/humanoid/facial_controls_scene.py#L492-L677
 [stop]: ../source/extensions/isaacsim.robot.policy.examples/isaacsim/robot/policy/examples/interactive/humanoid/walking_stop.py#L202-L282
 [smoothing]: ../source/extensions/isaacsim.robot.policy.examples/isaacsim/robot/policy/examples/interactive/humanoid/humanoid_example.py#L4194-L4297
 [stop-config]: ../source/extensions/isaacsim.robot.policy.examples/isaacsim/robot/policy/examples/interactive/humanoid/humanoid_example.py#L274-L283

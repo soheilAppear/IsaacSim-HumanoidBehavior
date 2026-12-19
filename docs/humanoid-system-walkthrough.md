@@ -20,8 +20,7 @@ in this fork. Establishing a research first or a performance advantage would req
 ## Follow one physics update
 
 Start in [`humanoid_example.py`][host]. For an eye-driven command, see the
-[gaze and squint walkthrough](gaze-and-squint.md). Line ranges refer to
-[the reviewed source at `3c39c537`](https://github.com/soheilAppear/IsaacSim-HumanoidBehavior/tree/3c39c5373f1b7bbcbeb05c23174db4e728430df5).
+[gaze and squint walkthrough](gaze-and-squint.md). Line ranges refer to the files in this checkout.
 The method names are useful search terms after edits.
 
 | Lines | What executes and why |
@@ -58,10 +57,10 @@ Then move only the left stick forward to 0.575.
 
 | Source | Calculation |
 | --- | --- |
-| [`humanoid_example.py` 8232–8283][sticks] | Require tracked controller grips and finite stick actions. Switching to optical hands invalidates residual controller actions. |
+| [`humanoid_example.py` 8235–8286][sticks] | Require tracked controller grips and finite stick actions. Switching to optical hands invalidates residual controller actions. |
 | [`controller_locomotion.py` 41–111][controller] | Require neutral at startup and after tracking loss or a callback gap over 0.25 wall seconds. Remove the 0.15 dead zone. |
 | [`controller_locomotion.py` 112–127][controller] | Forward becomes `(0.575 - 0.15) / 0.85 = 0.5`. Negate horizontal stick axes for body-left and yaw-left, then cap diagonal translation at unit magnitude. |
-| [`humanoid_example.py` 8284–8294][sticks] | The controller profile's 0.65 m/s forward cap gives a 0.325 m/s request. Returning both sticks to neutral clears the filtered base command. |
+| [`humanoid_example.py` 8287–8297][sticks] | The controller profile's 0.65 m/s forward cap gives a 0.325 m/s request. Returning both sticks to neutral clears the filtered base command. |
 | [`g1.py` 936–1010][policy-step] | Map observed joints and driven joints separately. At a scheduled 50 Hz update, express angular velocity and gravity in body coordinates and read measured joint motion. |
 | [`g1_decoupled_policy.py` 257–291][infer] | Build one 86-value frame. Six frames make 516 inputs. Select balance or walk by command magnitude, validate 15 outputs and convert them into leg and waist position targets. |
 | [`g1.py` 812–868][efforts] | For all 29 body joints, compute stiffness times position error minus damping times velocity. Add optional gravity compensation to the 14 arm joints, clip torque per motor and write the efforts. |
@@ -171,9 +170,9 @@ simulation time, preserves signal provenance and separates training and evaluati
 [weights]: ../source/extensions/isaacsim.robot.policy.examples/isaacsim/robot/policy/examples/robots/data/README.md
 [host]: ../source/extensions/isaacsim.robot.policy.examples/isaacsim/robot/policy/examples/interactive/humanoid/humanoid_example.py
 [tick]: ../source/extensions/isaacsim.robot.policy.examples/isaacsim/robot/policy/examples/interactive/humanoid/humanoid_example.py#L2170-L2319
-[dispatch]: https://github.com/soheilAppear/IsaacSim-HumanoidBehavior/blob/3c39c5373f1b7bbcbeb05c23174db4e728430df5/source/extensions/isaacsim.robot.policy.examples/isaacsim/robot/policy/examples/interactive/humanoid/humanoid_example.py#L8599-L8637
+[dispatch]: ../source/extensions/isaacsim.robot.policy.examples/isaacsim/robot/policy/examples/interactive/humanoid/humanoid_example.py#L8602-L8640
 [controller-launch]: ../tools/launch_controller_walking.bat
-[sticks]: https://github.com/soheilAppear/IsaacSim-HumanoidBehavior/blob/3c39c5373f1b7bbcbeb05c23174db4e728430df5/source/extensions/isaacsim.robot.policy.examples/isaacsim/robot/policy/examples/interactive/humanoid/humanoid_example.py#L8232-L8294
+[sticks]: ../source/extensions/isaacsim.robot.policy.examples/isaacsim/robot/policy/examples/interactive/humanoid/humanoid_example.py#L8235-L8297
 [controller]: ../source/extensions/isaacsim.robot.policy.examples/isaacsim/robot/policy/examples/interactive/humanoid/controller_locomotion.py#L41-L127
 [policy-step]: ../source/extensions/isaacsim.robot.policy.examples/isaacsim/robot/policy/examples/robots/g1.py#L936-L1010
 [infer]: ../source/extensions/isaacsim.robot.policy.examples/isaacsim/robot/policy/examples/robots/g1_decoupled_policy.py#L257-L291

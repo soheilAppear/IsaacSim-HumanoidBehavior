@@ -991,8 +991,7 @@ class FacialLocomotion:
         # until full coverage returns and a new facial neutral interval passes.
         no_mouth_conflict = self._eye_only or mouth_neutral
         neutral = self._eyes_open_for_squint(values) and no_mouth_conflict and self._squint_relaxed(values)
-        if fresh:
-            self._update_blink_latch(values, now_s)
+        if fresh:  # Keep arming on the selected coverage clock, including full-face mouth evidence.
             if mouth_neutral:
                 self._mouth_armed = True
             if self._squint_relaxed(values):
@@ -1338,6 +1337,11 @@ class FacialLocomotion:
             yaw_speed_rad_s=yaw_speed_rad_s,
         )
         if self.config.control_mode == "hold":
+            # A complete eye packet can precede the mouth while the cached full face is still valid.
+            # Observe that blink or reopening once. A later mouth packet cannot refresh the same eyes.
+            fresh_eyes = eye_sequence != previous_eye_sequence if shared_eyes else fresh
+            if fresh_eyes:  # Legacy inputs without a separate eye counter retain their original timing.
+                self._update_blink_latch(values, now_s)
             return self._update_hold(values, fresh=fresh, **arguments)
         if self._action is not None:
             return self._advance_motion(**arguments)

@@ -180,7 +180,11 @@ machine. Headset and wearer performance remain unmeasured.
 
 ### Profiles and privacy
 
-The runner reads an explicit schema 1 profile once and applies its stored
+The separate [ten-cue headset check](gesture-study.md) includes a replay
+that calculates the launcher's legacy adjustments in memory. Use it to
+test a profile as the VR scene would load it with starter settings.
+
+The original lab runner reads an explicit schema 1 profile once and applies its stored
 eye settings without fitting, migrating or writing it. It rejects incomplete
 overrides, flagged recalibration, contradictory completed neutral evidence
 and wink-only profiles. The launcher can adjust some legacy fits on startup.
@@ -223,15 +227,15 @@ one cue from the command line to its measured outcome.
 | --- | --- |
 | [Runner 56–146](../tools/run_gesture_lab.py#L56-L146) | Validate source, rate, port and profile options. Reserve a new result folder, dispatch the selected protocol, close the receiver on errors and print results. |
 | [Runtime loader 9–26](../tools/gesture_lab/runtime/__init__.py#L9-L26) | Resolve the original extension modules outside Kit. Remove the temporary gaze dependency binding immediately after import. |
-| [Engine 19–60](../tools/gesture_lab/engine.py#L19-L60) | Pin the launcher's eye settings, validate an explicit profile and check its historical hold evidence. |
+| [Engine 23–64](../tools/gesture_lab/engine.py#L23-L64) | Pin the launcher's eye settings, validate an explicit profile and check its historical hold evidence. |
 | [Generated inputs 20–82](../tools/gesture_lab/traces.py#L20-L82) | Specify the 18 signals. Keep eyelid closure and tightening independent. |
 | [Generated clock 84–143](../tools/gesture_lab/traces.py#L84-L143) | Add jitter, repeats, interruptions and missing sequences. Reuse one random stream for the conflicting labels. |
 | [Guided acquisition 23–101](../tools/gesture_lab/acquisition.py#L23-L101) | Poll the project's receiver, preserve age and sequence, and detect a missing release tail. |
-| [Preview 61–112](../tools/gesture_lab/engine.py#L61-L112) | Map timestamps, use only validated upper-face fields, advance the real controller and enforce zero velocity. |
+| [Preview 67–117](../tools/gesture_lab/engine.py#L67-L117) | Map timestamps, use only validated upper-face fields, advance the real controller and enforce zero velocity. |
 | [Guard 20–50](../source/extensions/isaacsim.robot.policy.examples/isaacsim/robot/policy/examples/interactive/humanoid/eye_retry.py#L20-L50) | Start a fresh evidence window and require continuous neutral recovery after a veto. |
 | [Guard 52–74](../source/extensions/isaacsim.robot.policy.examples/isaacsim/robot/policy/examples/interactive/humanoid/eye_retry.py#L52-L74) | Keep pending evidence across partial OSC packets. Count both-lid overlap and fresh closure support per direction. |
 | [Guard 75–87](../source/extensions/isaacsim.robot.policy.examples/isaacsim/robot/policy/examples/interactive/humanoid/eye_retry.py#L75-L87) | At the first confirmed turn check majority and midpoint, then accept the hold or suppress it in the experiment. |
-| [Paired observations 114 onward](../tools/gesture_lab/engine.py#L114) | Count diagnostic labels, record both views, then pass the prompt to the scorer. |
+| [Paired observations 120 onward](../tools/gesture_lab/engine.py#L120) | Count diagnostic labels, record both views, then pass the prompt to the scorer. |
 | [Scoring 25–126](../tools/gesture_lab/scoring.py#L25-L126) | Require valid coverage, a fresh observation in every phase and no gap over 250 ms. Check arming, actions and hold duration. |
 | [Aggregation 127 onward](../tools/gesture_lab/scoring.py#L127) | Include failures in accuracy. Compute nearest-rank p95 and median timing on successful movement trials only. |
 | [Export 22–53](../tools/run_gesture_lab.py#L22-L53) and [report](../tools/gesture_lab/report.py) | Write paired CSV rows, typed JSON and offline HTML. Separate first responses from later wrong actions. |
