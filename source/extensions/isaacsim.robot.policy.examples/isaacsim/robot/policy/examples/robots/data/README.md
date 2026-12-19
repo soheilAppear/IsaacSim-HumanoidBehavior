@@ -65,12 +65,11 @@ The contact override preserves authored mass, COM and inertia. The project's
 validation record separates the passed unloaded physical replays from the
 remaining headset, grasping and payload checks.
 
-The controller-stick profile additionally enables this project's optional gravity
-feedforward for the fourteen externally controlled arm joints. It adds native PhysX
+Direct physical walking with sticks, gaze or FACE enables this project's optional
+gravity feedforward for the fourteen externally controlled arm joints. It adds native PhysX
 model gravity before the same effort clipping, without changing the fifteen actor
 motor calculations, source metadata, gains, checkpoints or observations. This is a
-project adapter feature, not a setting claimed to be present in the pinned deployment.
-Other profiles retain the original default with that option disabled.
+project adapter feature. Anchored preview and stationary manipulation leave it disabled.
 
 To reproduce the weights from PowerShell, run from this directory:
 

@@ -287,6 +287,9 @@ importing them is not a passive way to reuse a helper.
 
 ## Runtime and data flow
 
+For a source-level trace, follow [gaze and squint recognition](gaze-and-squint.md)
+and [G1 control, manipulation, recording and delivery](humanoid-system-walkthrough.md).
+
 The repository includes the upstream Isaac Sim platform as well as this custom
 application. The main path is the project launcher, the modified
 `isaacsim.robot.policy.examples` package, `HumanoidExampleExtension` registration,
@@ -302,6 +305,12 @@ requests and ends with FACE OFF. Every calibration uses five labeled stages over
 47 seconds: neutral, blink, left wink, right wink, and gentle squint. The integration
 always requests a full fit, so a saved profile neither skips winks nor constrains
 fresh neutral measurements to an old eye-open threshold.
+`.\tools\launch_facial_walking.bat --preview --no-recording` starts anchored
+practice with the saved profile or starter settings. No calibration or box is
+needed to try the gestures. With launcher defaults, a clean right wink requires
+0.25 s, a gentle squint 0.35 s, and a unilateral wink following a bilateral
+blink 0.50 s. Calibration fits signal amplitudes and checks that at least one
+observed squint lasts for the configured confirmation time.
 `EX.start_facial_eye_calibration()` starts that sequence. Starting it through
 `tools/kit_exec.py` requires the wearer's agreement to that fresh collection.
 The gaze button is visible and accepts a 0.7-second start fixation in FACE OFF.
@@ -320,27 +329,45 @@ running through changes in mouth confidence while the eye stream stays fresh.
 Losing valid eyes stops the command. Mouth commands require full-face tracking
 and a fresh neutral interval after recovery. The jaw mapping requires full-face tracking.
 
-Squint fitting uses each lid-tightener channel's relaxed 95th percentile and held
-20th percentile. Their gap must reach 0.06. Activation is the relaxed value plus
+Fitting allows a bounded number of relaxed readings at the edges of a right
+wink or squint capture. For variable holds, the fit checks both how many readings
+match and whether they form a sustained gesture. Squint fitting uses each
+lid-tightener channel's relaxed 95th percentile and held 20th percentile.
+For two clear lids each gap must reach 0.06. One lid may instead corroborate
+the other when its gap is at least 0.025 and exceeds its own upper resting
+variation, while the other lid rises by at least 0.12. Both signals must still
+qualify together during a hold. The timing check uses the original ordered
+pairs, including blinks excluded from the amplitude statistics. A single wink
+activation during the squint prompt rejects the fit because it can start a turn
+that continues above the lower release threshold. A failed squint fit can retain
+new wink settings when neither wink matched any other labeled gesture, including
+blinks. With an active saved squint, both new turn thresholds must also clear
+the corresponding saved 95th percentile of squint eye closure by at least 0.02.
+For a clear lid, activation is the relaxed value plus
 `max(0.04, 0.15 * gap)`, floored at 0.05. Release is the relaxed value plus
 `max(0.015, 0.06 * gap)`, subject to the controller's release limit. Eligible saved
-aggregate summaries can be refitted on load. Wink fitting uses its 60% activation
-and 25% release fractions. Both lid tighteners must sustain their activation
+aggregate summaries can be refitted on load. The starting activation fractions
+for left and right winks are 60% and 45% of each measured gap, with 25% for
+release. Opposite-eye closure can raise the activation needed to distinguish the
+two gestures. Both lid tighteners must sustain their activation
 thresholds throughout a new Forward confirmation. Small differences between
 relaxed eyelids are allowed within the calibrated wink release and closure
 limits. Stronger partial closures still undergo the squint symmetry check.
 A confirmed hold uses the lower release thresholds.
 
-The saved profile contains thresholds and aggregate statistics. A rejected fit
-retains the previous valid profile and reports its actual failing gesture, even
+The saved profile contains thresholds and aggregate statistics, including
+`squint_hold_s` for new fits. A rejected squint fit retains the previous squint
+settings and reports the actual failing gesture, even
 when fitting happens after the final capture. Aggregate failure statistics remain
 in memory as `last_failure` through retries and cancellation. Raw capture rows are
 discarded on every terminal path.
 If both medians in a completed neutral capture reach their respective activation
-thresholds, or both 5th percentiles exceed their respective release thresholds,
+thresholds, or either 5th percentile exceeds its own release threshold,
 the integration latches `calibration_required` and disables squint Forward in
 the recognizer. FACE can still arm from relaxed eye closure and any available
-mouth signals. Wink turns keep their closure and contrast requirements, and
+neutral mouth signals. With a fitted profile, eye-only arming accepts small
+left/right offsets while both eyelids are within their individual wink release
+limits, including when squint Forward is disabled. Wink turns keep their closure and contrast requirements, and
 mouth commands require full tracking. The HUD marks the Forward restriction.
 The saved profile retains its thresholds plus `requires_recalibration=true`.
 That marker survives reload and clears only after a successful new full fit.
@@ -1045,9 +1072,11 @@ positive override restores delayed activation and the ring. Distance is in meter
 turn angle in degrees, translational speed in m/s, and yaw speed in rad/s.
 Distance and turn angle apply only to `G1_GAZE_MODE=step`; hold mode continues
 at the requested translation or yaw speed while the same button remains fixated.
-Forward/reverse/yaw requests remain bounded by the direct-control caps
-0.65/0.35 m/s and 0.40 rad/s. These are requested targets, not guaranteed physical
-travel or stopping distances. The existing actor supports reverse movement;
+The baseline forward/reverse/yaw caps are 0.65/0.35 m/s and 0.40 rad/s.
+The gaze launcher defaults to `G1_TELEOP_SPEED_SCALE=3`, so the default hold
+requests are 1.80/1.05 m/s and 1.20 rad/s. The scale also applies to the caps.
+The hybrid joystick retains its unscaled speeds. Physical travel and stopping
+distance depend on the actor and scene. The existing actor supports reverse movement,
 loaded transport still requires a separate physical acceptance check. Requested
 speeds are per simulation second; achieved movement per wall second also depends
 on simulation performance and physical gait response.
@@ -1913,7 +1942,7 @@ not isolate every native solver, rendering, or recording cost.
 
 | Work | Current behavior |
 |---|---|
-| Automatic recording | `_behavioral_data_enabled = True`; derived intervals retain nominally 100 Hz behavior, hand, gaze, and object rows in both modes, including with 200 Hz walking physics |
+| Automatic recording | Enabled by default. With recording enabled, behavior, hand, gaze, and object rows are sampled at a nominal 100 Hz, including with 200 Hz walking physics |
 | Recorded camera | An additional 256×256 camera render product and RGB annotator refresh at render cadence, even though PNGs are saved at about 10 Hz |
 | File writes | CSV batches queue about every 2.5 simulation seconds to one background disk writer, bounded to eight outstanding batches; PNG encoding/saving remain synchronous with lossless compression level 1 |
 | Camera attachment | The body pose is read and the mounted view scheduled every physics tick and every application frame, including while paused |
@@ -2062,16 +2091,55 @@ thresholds, so moving-hand accuracy remains unverified. See the
 1. Use the same scene, headset connection, renderer settings, physics settings, and
    repeatable hand movements for both runs. Leave gaze behavior and settings unchanged.
    Wait for scene loading and shader compilation to settle before measuring.
-2. Start with the default `_behavioral_data_enabled = True` in
-   `HumanoidExample.__init__()`. Restart Isaac Sim, load the example, and press Play.
+2. Start a fresh recording run with `.\tools\launch_warehouse_delivery.bat --move`
+   and the default `G1_RECORD_BEHAVIOR=1`. Load the example and press Play.
 3. Measure wall time and simulated progress with the read-only probe below. Repeat
    it three times and retain the results rather than choosing only the fastest run.
-4. Set `_behavioral_data_enabled = False` **before restarting and loading the example**,
-   then repeat the same measurements. Disabling it only after the recording camera
-   has initialized does not establish that its render product was removed. The fresh
-   run is needed to compare against a scene where that product was never created.
-5. Compare simulated-seconds/wall-seconds and the viewport's measured frame rate.
-   Restore recording to `True` and reload when returning to data collection.
+4. Relaunch with `.\tools\launch_warehouse_delivery.bat --move --no-recording`
+   and repeat. This skips dataset camera creation, RGB capture, PNG encoding, and
+   behavioral CSV collection from the start. The same option works with the facial
+   and gaze launchers. When starting Isaac from Python, set `G1_RECORD_BEHAVIOR=0`
+   before constructing the example.
+5. Compare simulation seconds per wall second and app frame times. For VR,
+   compare the same box interaction in SteamVR's frame timing view. Application
+   updates, physics steps, and new frames delivered to the headset are different
+   measurements. Omit `--no-recording` on the next launch to record again.
+
+For a repeatable desktop comparison without a headset, run the warehouse replay
+twice with the installed Isaac Python from the repository root. Each run starts
+its own headless simulator, guides the same carton along the same route, and
+lets physics handle the release and shelf landing. The recording-on run writes
+only simulated data under its output directory.
+
+```powershell
+foreach ($mode in 'on', 'off') {
+    & "$env:ISAAC_DIR\python.bat" tools/validate_warehouse_delivery.py `
+        --profile-recording $mode --output-dir "output/compare-recording-$mode" `
+        --/app/vulkan=false --/metricsAssembler/changeListenerEnabled=false
+}
+```
+
+In each `delivery.json`, compare corresponding rounds under `recording_profile`.
+Lower 95th-percentile update time means shorter delays among the slowest frames.
+The report also checks whether the recording camera was created and counts its PNGs.
+
+On 27 November 2026, the Ryzen 9 9900X and RTX 5090 ran two scripted deliveries
+in each mode with 200 Hz CPU physics. The two runs processed the same 1,764
+application updates and advanced 29.4 simulated seconds across the timed rounds.
+
+| Warehouse replay | Dataset recording on | Practice |
+|---|---:|---:|
+| Application updates per wall second | 30.8 | 40.7 |
+| Wall time for both rounds | 57.4 s | 43.4 s |
+| 95th-percentile update interval, first round | 37.4 ms | 29.0 ms |
+| 95th-percentile update interval, second round | 35.9 ms | 28.1 ms |
+| Dataset PNGs across the run | 315 | 0 |
+
+This was one headless process per mode, recording on first. Loading and reset
+were outside the timed rounds, and the existing desktop Isaac session stayed
+paused. Both runs passed the guided transports and physical shelf landings.
+The fixture supplied carry velocity and grip state. A real hand-tracked pickup
+and SteamVR headset frame timing need a separate wearer test.
 
 Run this PowerShell probe from the repository root with the example playing and the
 Python server enabled:

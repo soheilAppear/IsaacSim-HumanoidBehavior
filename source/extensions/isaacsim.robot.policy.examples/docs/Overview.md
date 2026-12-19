@@ -35,13 +35,21 @@ Launch configuration selects the control profile before the scene is built:
   feedback does not regulate sideways drift or guarantee a straight path.
   The gaze launcher defaults to hybrid controller fallback: after centered-stick
   arming, left Y requests forward/reverse, left X sidestepping and right X turning.
-  Hold defaults request 0.60 m/s forward, 0.35 m/s reverse and 0.40 rad/s turning,
-  with sidestepping capped at 0.30 m/s and normalized diagonal translation input.
+  The stick override uses the unscaled hold settings of 0.60 m/s forward,
+  0.35 m/s reverse and 0.40 rad/s turning, with sidestepping capped at 0.30 m/s
+  and normalized diagonal translation input. The launcher's default scale of
+  three gives gaze requests of 1.80 m/s forward, 1.05 m/s reverse and 1.20 rad/s turning.
   Sticks cancel gaze, including an accepted step; release/loss requests zero and
   gaze needs a fresh look outside all buttons before reactivation. Preview remains
   anchored even with sticks. Explicit `G1_GAZE_CONTROLLER_OVERRIDE=0` retains
   eye-only locomotion, and `G1_OPTICAL_HANDS_ONLY=1` independently disables controller
   manipulation. Both overrides are preserved by the launcher.
+- The facial launcher starts in gaze mode. Enabling FACE selects Steam Link
+  expression input while leaving manipulation available. A sustained bilateral
+  squint requests Forward, winks turn, and lip gestures request sideways or
+  backward motion. Guided calibration checks both lid activity and competing
+  turns. The warehouse launcher adds timed, scored carton delivery. Passing
+  `--no-recording` skips the behavioral files and dataset camera for practice.
 
 These profiles share the arm, finger, contact, and recording pipeline; switching
 between anchored and walking configurations requires rebuilding the scene. They

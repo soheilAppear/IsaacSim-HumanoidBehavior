@@ -22,6 +22,8 @@ operating the project does not require building the whole simulator.
 [![License](https://img.shields.io/badge/License-Apache--2.0-yellow.svg)](LICENSE)
 
 [Setup and controls](HUMANOID_VR_CONTROL.md) ·
+[Gaze and squint walkthrough](docs/gaze-and-squint.md) ·
+[G1 control and delivery walkthrough](docs/humanoid-system-walkthrough.md) ·
 [Recorded demos](#recorded-g1-demos) ·
 [Developer guide and validation](docs/humanoid-control.md) ·
 [Performance](docs/humanoid-control.md#performance-and-cpu-physics) ·
@@ -48,6 +50,15 @@ From PowerShell in the repository root, start the walking scene:
 .\tools\launch_warehouse_delivery.bat --move
 ```
 
+For practice, start a fresh session with the command below. It skips the extra
+dataset camera, PNG capture, and behavioral CSVs. The headset view, gaze and
+facial movement, hand controls, and delivery scoring still run. Use the command
+above when you want to record a dataset.
+
+```powershell
+.\tools\launch_warehouse_delivery.bat --move --no-recording
+```
+
 Connect the Quest Pro with Steam Link. In Isaac, open **Window → Examples → Robotics Examples → Policy → Humanoid**, select **LOAD**, and press **Play**. If needed, start **Virtual Reality Experience** from **Window → Rendering → XR**. Use the gaze buttons or enable **FACE** as usual. If the G1 shelf scene is already playing, `python tools/warehouse_delivery.py start` adds the same challenge immediately.
 
 1. On the center rack's upper deck, lift the carton above the amber **LIFT BOX** sign at least **5 cm**.
@@ -72,8 +83,8 @@ both hands available for manipulation, with optical/controller fallback and a
 controller-stick movement override. It starts with an anchored preview;
 physical walking requires a separate launch with `--move`.
 
-The `feat/facial-locomotion` branch adds an experimental
-[facial-expression profile](#facial-expression-locomotion) on top of the EEG branch.
+The [facial-expression profile](#facial-expression-locomotion) shares the
+gaze launcher's scene, joystick override and hand controls.
 Quest Pro squint, wink, and mouth signals request walking, sidestepping, and turning while
 both hands remain available. Hold an expression to move and relax to stop, with an
 explicit in-headset facial-control toggle and an anchored preview for initial checks.
@@ -328,12 +339,12 @@ and the later live tracking recovery. A full
 Isaac Sim source build is optional. For Quest Pro, keep the working OpenXR runtime and gaze setup;
 the documented working connection uses SteamVR with Steam Link.
 
-1. For a new checkout with facial locomotion, gaze buttons, and the EEG tools,
-   clone this feature branch and fetch its Git LFS assets. If you already have
+1. For a new checkout with warehouse delivery, facial locomotion, gaze buttons
+   and the EEG tools, clone this branch and fetch its Git LFS assets. If you already have
    this branch checked out, continue with the installed simulator in step 2.
 
    ```powershell
-   git clone --branch feat/facial-locomotion https://github.com/soheilAppear/IsaacSim-HumanoidBehavior.git
+   git clone --branch experiment/warehouse-delivery https://github.com/soheilAppear/IsaacSim-HumanoidBehavior.git
    cd IsaacSim-HumanoidBehavior
    git lfs install
    git lfs pull
@@ -631,10 +642,10 @@ A deliberate joystick input can take over body control.
    In **SteamVR → Settings → Advanced Settings → Steam Link**, enable OSC, eye
    data sharing, and face data sharing. Set the OSC output to **9015 (ALT)**.
    Close any other face-data receiver using that port.
-2. From PowerShell in the repository root, launch the anchored preview.
+2. From PowerShell in the repository root, launch the anchored preview for practice.
 
    ```powershell
-   .\tools\launch_facial_walking.bat --preview
+   .\tools\launch_facial_walking.bat --preview --no-recording
    ```
 
 3. In Isaac, open **Window → Examples → Robotics Examples → Policy → Humanoid**.
@@ -648,12 +659,14 @@ A deliberate joystick input can take over body control.
    shows **CALIBRATE FWD**, you can still enable FACE and turn with either wink.
 
 Preview keeps the base anchored and shows which command the controller would
-send. You can practice grasping while checking the controls.
+send. You can try the starter settings or your saved eye profile immediately.
+Leave the box on the table while checking the gestures. The practice option
+skips dataset recording. Selecting **CALIBRATE** explicitly starts a new eye fit.
 
 | Hold this expression | Body command | What to watch for |
 |---|---|---|
-| Gently narrow both eyes | Forward | Keep both eyes partly open. Hold both squint bars at or above gold for 0.50 s. |
-| Wink left or right | Turn toward the winked side | Keep the opposite eye open. A clean left wink confirms in 0.18 s and a clean right wink in 0.50 s with the launcher defaults. |
+| Gently narrow both eyes | Forward | Keep both eyes partly open. Hold both squint bars at or above gold for 0.35 s. |
+| Wink left or right | Turn toward the winked side | Keep the opposite eye open. With the launcher defaults, a clean left wink confirms in 0.18 s and a clean right wink in 0.25 s. If both eyes close first, hold the one-sided wink for 0.50 s. |
 | Move lips left or right | Sidestep toward that side | Start with both eyes open. A deliberate wink takes priority over lip motion. |
 | Pucker lips | Backward | Hold the pucker with both eyes open to start. |
 | Relax the active expression | Stop request | After tracking loss, open both eyes and relax for 0.25 s to rearm. |
@@ -667,7 +680,7 @@ far that eye may close during a wink of the other eye.
 
 1. Relax both eyes. The panel should show **NEUTRAL**. Blink normally with both
    eyes. That should send no turn command.
-2. Make a short, gentle squint and release before **0.50 seconds**. **SQUINT
+2. Make a short, gentle squint and release before **0.35 seconds**. **SQUINT
    UNCONFIRMED** can appear, but Forward should stay inactive. If either eye
    drops below its gold marker during confirmation, timing starts over. **PARTIAL
    SQUINT** with **LEFT SQUINT BELOW GOLD** or **RIGHT SQUINT BELOW GOLD**
@@ -685,7 +698,7 @@ far that eye may close during a wink of the other eye.
 
 A two-eye blink can pause an active Forward request. If both lid-tightener
 signals stay held, opening the eyes into the allowed squint range starts a fresh
-0.50-second confirmation to resume. After a blink, holding just one eye clearly
+0.35-second confirmation to resume. After a blink, holding just one eye clearly
 closed for 0.50 seconds can select a turn. Switch **FACE OFF** before speaking
 if you want to avoid mouth-driven commands.
 
@@ -708,7 +721,7 @@ prepare**. The whole sequence takes about **47 seconds**.
 | 1 | Relax both eyes | Rest your face normally for 4 s to establish your baseline. |
 | 2 | Blink normally | Blink naturally several times over 6 s. |
 | 3 | Hold left wink | Close your left eye and keep the right open for 4 s. |
-| 4 | Hold right wink | Close your right eye and keep the left open for 4 s. |
+| 4 | Hold right wink | Wink your right eye naturally for 4 s. Let the left eye soften as it usually does. |
 | 5 | Small easy squint | Gently narrow both eyes for 4 s at an effort you could sustain while walking. |
 
 During the blink prompt, let both eyes reopen between ordinary blinks. This
@@ -725,11 +738,22 @@ The next launch loads that file. The starter squint markers are **0.30 to
 start** and **0.15 to release**. Calibration sets the markers using the gap
 between your relaxed and deliberate signals, so the two eyes can have different
 values. A completed relaxed phase can reveal that a previous profile would start
-Forward or sustain it at rest. The panel then shows **CALIBRATE FWD**. A
+Forward at rest or prevent FACE from arming. The panel then shows **CALIBRATE FWD**. A
 successful full calibration restores squint Forward. Meanwhile, enable FACE to
 turn with winks or use lip controls when mouth tracking is available.
-The calibration discards individual samples
-at the end of each run.
+One lid can tighten less than the other. Calibration can use that smaller rise
+if it is repeatable above rest and the other lid gives a clear signal. If only
+the squint fails and both turns passed, **WINKS READY** means you can turn
+as soon as you enable FACE. During the right wink and squint prompts, settle into a comfortable
+hold. A few relaxed readings at either end are allowed. A new fit requires one
+continuous interval with both lids above their markers and rejects a squint that
+crosses a wink activation gate. Calibration discards individual samples at the
+end of each run. Older summary-only profiles cannot prove that the two lids
+qualified at the same time. Repeat **CALIBRATE** in preview if a squint
+occasionally turns the robot or fails to start Forward.
+
+See [the gaze and squint walkthrough](docs/gaze-and-squint.md) for the source
+lines behind each decision, reproduced failures and the next wearer test.
 
 #### Enable walking in the simulation
 
@@ -755,7 +779,7 @@ recognition. Actual travel depends on the simulated gait and contacts. Select
 | **WAITING FOR STEAM LINK EYE DATA** | Isaac is waiting for fresh eye packets. Keep the headset awake and connected to the PC in Steam Link. If the message persists, check SteamVR eye and face sharing and OSC output port **9015 (ALT)**. Once the eye bars respond, relax briefly to arm movement. |
 | **LOW EYE TRACKING CONFIDENCE** | Eye packets are arriving, but the headset reports a weak eye signal. Check headset fit and that the inner eye sensors are clear. |
 | **CHECK FACE TRACKING** | The receiver lacks valid input for movement. Check headset fit, Steam Link sharing, and whether another receiver is using port 9015. |
-| **OPEN LEFT EYE MORE** during a right wink | Watch the left closure bar against its red marker. Keep the left eye open and hold the right wink through confirmation. |
+| **LEFT ABOVE WINK LIMIT** during a right wink | The left eyelid closed past the red marker from your right-wink fit. Relax, then use your usual right wink. The two eyes have separate limits. |
 | **CHECK HEADSET AUDIO** | Check Windows output to **Speakers (Steam Streaming Speakers)**. To select another speech output, set `G1_FACE_CALIBRATION_AUDIO_DEVICE` to its exact name or ID before launch. The visual prompts continue. |
 | Calibration ends early | Read the phase and reason on the panel. Reconnect for **CONNECT HEADSET AND RETRY**, or resume Play for **SIMULATION PAUSED**, then explicitly select **CALIBRATE** again. |
 
