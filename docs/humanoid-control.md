@@ -2172,6 +2172,24 @@ refresh rate. `_behavioral_data_log_every_n_steps` controls the sensor-row inter
 
 ## Automated validation
 
+### Eye recognition without Kit
+
+The [paired gesture lab](gesture-lab.md) runs the production hold controller in
+preview on generated eye signals. It scores both the original commands and an
+experimental filter on those commands. Run the standalone tests with stock
+Python 3.10 or newer. The Isaac Sim runner also discovers these tests.
+
+```powershell
+python -B -m unittest discover -s tools/tests -p "test_gesture_lab*_controls.py"
+python -B tools/run_gesture_lab.py --seed 42 --repeats 10 --hz 60 --sweep
+```
+
+Use this to reproduce gesture ambiguity and inspect the cost of withholding
+turns. Keep the physical replay tests for heading, speed, clearance and braking.
+Neither the gaze ray nor measured robot motion enters the paired score.
+
+### Full humanoid suite
+
 Run from the repository root with an Isaac Sim standalone Python wrapper:
 
 ```powershell

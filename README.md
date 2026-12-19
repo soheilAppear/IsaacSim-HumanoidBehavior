@@ -23,6 +23,7 @@ operating the project does not require building the whole simulator.
 
 [Setup and controls](HUMANOID_VR_CONTROL.md) ·
 [Gaze and squint walkthrough](docs/gaze-and-squint.md) ·
+[Squint and wink experiments](docs/gesture-lab.md) ·
 [G1 control and delivery walkthrough](docs/humanoid-system-walkthrough.md) ·
 [Recorded demos](#recorded-g1-demos) ·
 [Developer guide and validation](docs/humanoid-control.md) ·
@@ -754,6 +755,23 @@ occasionally turns the robot or fails to start Forward.
 
 See [the gaze and squint walkthrough](docs/gaze-and-squint.md) for the source
 lines behind each decision, reproduced failures and the next wearer test.
+
+#### Reproduce a squint that turns the G1
+
+Use Python 3.10 or newer from the repository root. This preview experiment
+uses the same recognition code as FACE. It needs no headset, Kit or extra packages.
+
+```powershell
+python tools/run_gesture_lab.py --sweep
+```
+
+Open the printed `report.html` and `sensitivity.html` paths. The first compares
+the original commands with an experimental rule that can withhold a disputed turn.
+The second shows how pulse length and sampling rate change the decision.
+At 60 Hz the guard withheld 30 unintended turns in 90 synthetic squint cues.
+It also missed ten deliberate winks with the same readings. **Every withheld
+squint turn remained a missed Forward request.** Live movement is unchanged.
+See [the experiment, timing limits and opt-in headset protocol](docs/gesture-lab.md).
 
 #### Enable walking in the simulation
 

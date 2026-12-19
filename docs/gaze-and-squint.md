@@ -20,6 +20,11 @@ Use [the preview instructions](../README.md#start-the-humanoid-in-preview) befor
 The [system walkthrough](humanoid-system-walkthrough.md) follows the resulting velocity through
 the G1 policy, arms, fingers, recording and delivery scorer.
 
+The [paired gesture experiment](gesture-lab.md) replays one set of eye
+samples through the FACE preview, measures what a turn veto would change and
+reports how long Forward actually stays active. Run `python tools/run_gesture_lab.py --sweep`
+to explore the effect of closure duration and polling frequency offline.
+
 ## What changed in this review
 
 The examples below use synthetic samples. They identify ways the software could produce
@@ -282,15 +287,14 @@ $checks = @(
    Run a fresh full calibration. Keep both control modes in `hold` for this trial.
    [Stop feedback][stop-config] is currently chosen from gaze mode at startup,
    so mixing `step` and `hold` needs a separate braking test.
-2. In anchored preview, alternate ten each of gentle squint, left wink, right
-   wink, ordinary blink and relaxed rest in a shuffled order. For each prompt,
-   tally Forward, left, right, other or no command. Repeat after reseating the
-   headset. Separate wrong-direction commands from missed gestures.
-3. For an instrumented trial, add an opt-in event log of prompt, monotonic
-   timestamp, input owner, tracking validity, blocker, candidate, activation and
-   release. Keep it local. The five existing CSVs cannot attribute a velocity
-   to one gesture. Compare time to activation, time to release and unexpected
-   activations per minute at rest.
+2. Close Isaac to release its OSC port. Follow the [guided experiment](gesture-lab.md#try-it-with-steam-link)
+   for ten shuffled blocks with one of each cue. Repeat after reseating
+   the headset with the same profile. Compare wrong turns, misses, gate
+   counts, hold continuity and response times before refitting.
+3. Return to anchored preview to check the gaze ray, FACE ownership, mouth
+   input and stick override together. The standalone tool isolates the upper
+   face. A future in-simulator log could correlate those inputs with motion.
+   The five existing recording CSVs cannot attribute a velocity to one gesture.
 4. Resolve unintended movement in preview first. Then test unloaded walking,
    followed by a real hand-tracked carton transfer. Match requested speeds
    across gaze and FACE before comparing task time, drops and placement error.

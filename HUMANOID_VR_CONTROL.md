@@ -760,6 +760,28 @@ installation. The [Steam Link module's documented protocol](https://github.com/d
 identifies the `/sl/xrfb/facew/` expression and `/sl/xrfb/facec/` confidence messages.
 Head direction and the gaze ray do not substitute for these signals.
 
+#### Check a missed squint or an unexpected turn
+
+For an offline demonstration, run `python tools/run_gesture_lab.py --sweep`.
+To test your own input, complete the full FACE calibration in preview and exit
+Isaac Sim so that it releases UDP port 9015. Keep Steam Link face tracking on
+and make the terminal visible through the desktop view. From the repository
+root, try one five-cue block with a saved profile.
+
+```powershell
+python tools/run_gesture_lab.py --source osc --repeats 1 --profile output/eye_calibration_profile.json
+```
+
+Stay relaxed through **Ready**, follow **NOW**, then release at **STOP**.
+Use Ctrl+C to cancel. The tool checks the four eye channels only. It has no
+gaze button input, robot connection or movement option. It saves cue results
+and timings locally under `output/gesture_lab/`. Keep personal reports private.
+
+In `trials.csv`, `right_eye` during a left wink refers to the opposite eye.
+`release_lids` during a squint can follow a brief wink candidate even when no
+turn completes. Relax **both** lids and try again. See the
+[measurement protocol and results](docs/gesture-lab.md) before changing thresholds.
+
 #### Connect Quest Pro face tracking
 
 1. Enable **Eye Tracking** and **Natural Facial Expressions** on Quest Pro. Allow

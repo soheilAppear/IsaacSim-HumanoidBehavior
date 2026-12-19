@@ -140,6 +140,11 @@ closure persists warrants looking for slip or a tracking gap. The five CSVs alon
 a squint from a forward command. That analysis needs time-aligned facial signals, the selected input
 source and a record of what the wearer intended.
 
+To isolate the recognition stage, the [paired gesture experiment](gesture-lab.md)
+scores a prompted squint, a wink or a quiet interval against the actual FACE
+preview. Its trial numbers belong to a separate session. They cannot be joined
+to a warehouse recording by `step_index`.
+
 ## Where EEG and learning fit
 
 The [BrainBit entry point](../tools/brainbit_teleop.py#L40-L150) is a separate host process.
