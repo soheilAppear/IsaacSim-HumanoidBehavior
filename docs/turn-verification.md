@@ -43,7 +43,15 @@ on these packets cannot tell us how a wearer would have reacted to different fee
 
 ## What changes during a wink?
 
-A right-eye closure of 0.32 crosses the starter activation marker of 0.30. If it settles at 0.24,
+![Starter replay of a right closure falling from 0.31 to 0.24 after 100 ms. Only the ordinary preview turns.](readme/g1-squint-timing.svg)
+
+The figure uses the last reference in the [closure map](#change-one-eye-at-a-time).
+At 60 Hz, six observations span five strong intervals, about 83 ms.
+At 350 ms the comparison needs at least 175 ms of support plus a strong final
+reading. This example fails both checks. Times start at the first effort sample.
+
+The diagram uses a right closure of 0.31. The duration experiment below uses 0.32.
+Both cross the starter activation marker of 0.30. When the signal settles at 0.24,
 it still exceeds the 0.20 release marker. That lower threshold helps sustain a deliberate wink.
 It can also let a brief peak during a squint start a turn. The replay compares three decisions on identical packets.
 
@@ -79,6 +87,10 @@ The other deliberate winks tighten both lids, including a right wink that weaken
 The time check missed the weakened right wink at 12 Hz. **Added delay** is the median of individual
 cue-to-preview latency differences on trials both methods got right, here 15 pairs for the time check.
 Clean winks had zero added delay. These times describe recognition in preview. They exclude robot response time.
+
+The comparison runs the two controllers once per input. The original veto observes the first controller.
+The scorer assigns one or both cue labels only after the decisions are available. This keeps the action
+sequence identical when a pulse is scored as an intended squint and then as an intended wink.
 
 The [offline scorer](../tools/gesture_lab/scoring.py#L36-L96) counts a wrong direction anywhere in the trial,
 even after a correct first response. Premature starts, new actions during release, failure to stop, gaps and
@@ -145,16 +157,57 @@ The pulse grid models simultaneous lid tightening and closure. If both lids tigh
 turn confirms, the time check cannot undo it. Long closures can also satisfy the rule. In anchored preview,
 compare both missed deliberate winks and unwanted turns before considering any change to walking.
 
+## Change one eye at a time
+
+Use the closure map to isolate the effect of one channel. The first command uses starter settings.
+The second reads the selected profile locally and applies the startup adjustments in memory.
+Use fresh filenames. A saved-profile map can reveal decision boundaries, so keep it private.
+
+```powershell
+python -B tools/run_eye_study.py --map-closures --html output/eye_study/closures.html
+python -B tools/run_eye_study.py --map-closures --profile output/eye_calibration_profile.json `
+    --html output/eye_study/local-closures.html
+python -B -m unittest discover -s tools/tests -p "test_gesture_closure_map_controls.py"
+```
+
+For a missed left wink, read the first chart. A triangle marks the scripted example.
+The left closure stays at 0.68 and both lid tighteners stay constant. Only the right closure changes.
+If the triangle is in **Silent** while lower values give **Left**, repeat full calibration and watch
+the opposite eye in anchored preview. Check that both winks work after an ordinary blink.
+Leave the stored thresholds alone until there is evidence from a fresh wearer session.
+
+Each of six conditions uses 61 inputs in steps of 0.01 through 0.60. Two independent previews
+give **732 outcomes**. Each starts from a new controller and gets 30 relaxed packets, 60 effort
+packets and 30 release packets at 60 Hz. Open **Exact intervals** below a chart to read the
+individual ranges. They include both endpoints. The table below uses starter settings.
+
+| Test | Observations from the two previews |
+| --- | --- |
+| Left wink, vary right closure | Left through 0.20. Silent from 0.21. |
+| Right wink, vary left closure | Right through 0.15. Silent from 0.16. |
+| Squint, vary sustained left closure | Forward through 0.30. Silent at 0.31–0.44. Left from 0.45. |
+| Squint, vary sustained right closure | Forward through 0.29. Right from 0.30. |
+| Squint, vary left closure for 100 ms, then hold 0.38 | Silent through 0.44. From 0.45 the original turns left and the time check withholds it. |
+| Squint, vary right closure for 100 ms, then hold 0.24 | Forward through 0.29. From 0.30 the original turns right and the time check withholds it. |
+
+**Silent** means no confirmed action and no explicit refusal. **Withheld** means the time check
+blocked a turn. **Unarmed** and **Conflict** flag trials that cannot be read as a single decision.
+These are observed responses on an input grid. They neither estimate real error rates nor identify
+an optimal threshold. The sustained tests illustrate why long, strong closures can still cause a turn.
+
 ## Code walkthrough
 
 | Source lines | What to inspect |
 | --- | --- |
+| [Probe definitions 15–41](../tools/gesture_lab/closure_map.py#L15-L41), [packets 44–55](../tools/gesture_lab/closure_map.py#L44-L55) and [responses 58–104](../tools/gesture_lab/closure_map.py#L58-L104) | Choose the one closure to vary, preserve every other channel, check release and run both preview modes on identical packets. |
+| [Bands 24–49](../tools/gesture_lab/closure_report.py#L24-L49), [charts 52–114](../tools/gesture_lab/closure_report.py#L52-L114) and [tests 26–127](../tools/tests/test_gesture_closure_map_controls.py#L26-L127) | Group only consecutive equal outcomes, align the example marker and check each starter boundary, the diagram times and the read-only profile export. |
+| [Shared responses 122–161](../tools/gesture_lab/engine.py#L122-L161) | Collect actions once. Apply the original veto only to the ordinary stream, then score the same observations for each instruction. |
 | [Dispatch 534–569](../source/extensions/isaacsim.robot.policy.examples/isaacsim/robot/policy/examples/interactive/humanoid/facial_locomotion_integration.py#L534-L569), [scoring 167–262](../source/extensions/isaacsim.robot.policy.examples/isaacsim/robot/policy/examples/interactive/humanoid/eye_study.py#L167-L262) and [report 121–190](../tools/gesture_lab/study_report.py#L121-L190) | Run the original after dispatch. Count its responses on the displayed schedule, retain four scalar fields per cue and render each pair with its own delay. |
 | [facial_locomotion.py 144–157](../source/extensions/isaacsim.robot.policy.examples/isaacsim/robot/policy/examples/interactive/humanoid/facial_locomotion.py#L144-L157) and [361–386](../source/extensions/isaacsim.robot.policy.examples/isaacsim/robot/policy/examples/interactive/humanoid/facial_locomotion.py#L361-L386) | Default off, reject incompatible modes and clear per-turn evidence on reset. |
 | [915–939](../source/extensions/isaacsim.robot.policy.examples/isaacsim/robot/policy/examples/interactive/humanoid/facial_locomotion.py#L915-L939) and [997–1016](../source/extensions/isaacsim.robot.policy.examples/isaacsim/robot/policy/examples/interactive/humanoid/facial_locomotion.py#L997-L1016) | Apply start and release markers, remember competing lid tension and accumulate time between strong readings. |
 | [1402–1408](../source/extensions/isaacsim.robot.policy.examples/isaacsim/robot/policy/examples/interactive/humanoid/facial_locomotion.py#L1402-L1408) and [1140–1175](../source/extensions/isaacsim.robot.policy.examples/isaacsim/robot/policy/examples/interactive/humanoid/facial_locomotion.py#L1140-L1175) | Separate eye freshness from full-face confirmation, test the deadline and rearm after a withheld turn. |
-| [turn_experiment.py 27–61](../tools/gesture_lab/turn_experiment.py#L27-L61) and [63–110](../tools/gesture_lab/turn_experiment.py#L63-L110) | Score the verified controller independently of the prior veto. Pair successful latencies and keep pulse totals separate. |
-| [113–145](../tools/gesture_lab/turn_experiment.py#L113-L145) and [148–199](../tools/gesture_lab/turn_experiment.py#L148-L199) | Build the fixed grid and deadline peaks, then perturb the shared clock and count sampled pulses. |
+| [turn_experiment.py 27–63](../tools/gesture_lab/turn_experiment.py#L27-L63) and [66–113](../tools/gesture_lab/turn_experiment.py#L66-L113) | Score the verified controller independently of the prior veto. Pair successful latencies and keep pulse totals separate. |
+| [116–147](../tools/gesture_lab/turn_experiment.py#L116-L147) and [150–200](../tools/gesture_lab/turn_experiment.py#L150-L200) | Build the fixed grid and deadline peaks, then perturb the shared clock and count sampled pulses. |
 | [turn_report.py 14–76](../tools/gesture_lab/turn_report.py#L14-L76), [78–120](../tools/gesture_lab/turn_report.py#L78-L120) and [123–168](../tools/gesture_lab/turn_report.py#L123-L168) | Format paired delays, draw the fixed grid with exact counts, and render both timing tables in the terminal and HTML. |
 | [test_gesture_turn_verification_controls.py 20–121](../tools/tests/test_gesture_turn_verification_controls.py#L20-L121), [123–171](../tools/tests/test_gesture_turn_verification_controls.py#L123-L171) and [173–251](../tools/tests/test_gesture_turn_verification_controls.py#L173-L251) | Drive both sides through preview, check the exact half-duration boundary, then split eye and mouth updates and reverse direction. |
-| [test_gesture_turn_experiment_controls.py 25–93](../tools/tests/test_gesture_turn_experiment_controls.py#L25-L93), [95–132](../tools/tests/test_gesture_turn_experiment_controls.py#L95-L132) and [134–167](../tools/tests/test_gesture_turn_experiment_controls.py#L134-L167) | Verify export, denominators, paired timing, pulse limits, a late turn, jitter and configuration isolation. |
+| [test_gesture_turn_experiment_controls.py 25–93](../tools/tests/test_gesture_turn_experiment_controls.py#L25-L93), [95–132](../tools/tests/test_gesture_turn_experiment_controls.py#L95-L132) and [134–181](../tools/tests/test_gesture_turn_experiment_controls.py#L134-L181) | Verify export, denominators, paired timing, pulse limits, a late turn, jitter and configuration isolation. |

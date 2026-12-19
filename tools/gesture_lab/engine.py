@@ -119,15 +119,16 @@ class PreviewStream:
         return command, diagnostic, now, valid, fresh  # Leave scoring and cue labels outside the recognizer.
 
 
-def compare_trial(case: str, prompt: str, frames: list[dict], config: FacialLocomotionConfig = STARTER) -> dict:
-    """Compare baseline and guarded actions from identical eye observations on the same clock."""
+def collect_responses(
+    frames: list[dict], config: FacialLocomotionConfig, *, include_guard: bool
+) -> tuple[list[dict], list[dict], int, dict]:
+    """Run one preview before scoring. The optional guard can only remove commands from its own copy."""
     stream = PreviewStream(config)  # Both experiments use the same sample validation and clocks.
-    guard = WinkGuard(config.neutral_s)  # A fresh guard cannot inherit an earlier veto.
+    guard = WinkGuard(config.neutral_s) if include_guard else None  # Never stack a veto on the time check.
     baseline, guarded = [], []  # Store only states and timing needed to score this trial.
     blockers = Counter()  # Count each fresh in-cue blocker once, independent of the instructed gesture.
     for frame in frames:  # Never use cue labels to influence recognition.
         command, diagnostic, now, valid, fresh = stream.step(frame)  # Advance the controller once.
-        suppressed = guard.observe(command, diagnostic, now, fresh)  # No cue or phase is visible to the guard.
         if frame["phase"] == "prompt" and fresh and diagnostic["blocker"] != "none":
             blockers[diagnostic["blocker"]] += 1  # Reuse the exact reason shown by FACE, including release_lids.
         row = {
@@ -139,14 +140,22 @@ def compare_trial(case: str, prompt: str, frames: list[dict], config: FacialLoco
             "action": command.target if command.state == "preview" else None,  # Ignore pending and paused targets.
         }
         baseline.append(row)  # Preserve every original preview action.
-        guarded.append({**row, "action": None, "ready": False} if suppressed else row)  # Can only remove actions.
+        if guard is not None:  # Only the ordinary comparison needs the second view.
+            suppressed = guard.observe(command, diagnostic, now, fresh)  # No cue or phase reaches the guard.
+            guarded.append({**row, "action": None, "ready": False} if suppressed else row)  # Mask only this view.
+    return baseline, guarded, guard.vetoes if guard else 0, dict(blockers)  # Exclude raw eye measurements.
+
+
+def compare_trial(case: str, prompt: str, frames: list[dict], config: FacialLocomotionConfig = STARTER) -> dict:
+    """Compare baseline and guarded actions from identical eye observations on the same clock."""
+    baseline, guarded, vetoes, blockers = collect_responses(frames, config, include_guard=True)  # One replay.
     return {
         "case": case,  # Distinguish stress conditions that share the same cue.
         "prompt": prompt,  # The label is introduced after the preview completes.
         "baseline": score_trial(prompt, baseline),  # Measure normal behavior.
         "guarded": score_trial(prompt, guarded),  # Measure the cost of abstaining on ambiguous inputs.
-        "vetoes": guard.vetoes,  # Count rejected turn starts separately from misses.
-        "cue_blockers": dict(blockers),  # Exclude invalid input and repeated polls from gate counts.
+        "vetoes": vetoes,  # Count rejected turn starts separately from misses.
+        "cue_blockers": blockers,  # Exclude invalid input and repeated polls from gate counts.
         "fresh": sum(row["fresh"] for row in baseline),  # Report sample quality without raw weights.
         "polls": len(baseline),  # Expose the denominator for duplicate and lost readings.
     }

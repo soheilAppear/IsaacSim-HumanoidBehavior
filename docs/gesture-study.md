@@ -18,6 +18,7 @@ A lost XR session or stale face stream interrupts the exercise.
 | Run a scripted example on Python 3.10+ without Isaac or a headset | `python -B tools/run_eye_study.py --demo --html output/eye_study/demo.html` |
 | See both previews on identical scripted inputs | `python -B tools/run_eye_study.py --demo --verify-turns --html output/eye_study/paired.html` |
 | Test pulse duration, timing and intentional wink loss | `python -B tools/run_eye_study.py --compare-turns --html output/eye_study/turns.html` |
+| [Change one eye at a time](turn-verification.md#change-one-eye-at-a-time) | `python -B tools/run_eye_study.py --map-closures --html output/eye_study/closures.html` |
 | Compare those scripted signals with a local profile | `python -B tools/run_eye_study.py --demo --profile output/eye_calibration_profile.json` |
 | Start the anchored headset check on Windows | `.\tools\launch_gesture_study.bat` |
 | Show the time check and compare the original on the same packets | `.\tools\launch_gesture_study.bat --verify-turns` |
@@ -242,5 +243,5 @@ one observation from input to the local report.
 | [Observation 210–262](../source/extensions/isaacsim.robot.policy.examples/isaacsim/robot/policy/examples/interactive/humanoid/eye_study.py#L210-L262) | Separate actual command transitions from fresh eye evidence, stop on gaps and rotate scores. |
 | [Display 494–679](../source/extensions/isaacsim.robot.policy.examples/isaacsim/robot/policy/examples/interactive/humanoid/facial_controls_scene.py#L494-L679) | Select existing USD labels and show the new instruction without waiting for the next bar refresh. |
 | [Scripted replay 25–95](../tools/gesture_lab/study_replay.py#L25-L95) | Change the input conditions independently and compare paired results at every rate. |
-| [Report 60–273](../tools/gesture_lab/study_report.py#L60-L273) and [CLI 16–110](../tools/run_eye_study.py#L16-L110) | Check balanced blocks and privacy, format fixed fields and create a file only on request. |
+| [Report 60–273](../tools/gesture_lab/study_report.py#L60-L273) and [CLI 16–118](../tools/run_eye_study.py#L16-L118) | Check balanced blocks and privacy, format fixed fields and create a file only on request. |
 | [Native checks 80–193](../tools/validate_facial_walking.py#L80-L193) | Respond to the visible panel and reject missing, invisible or wrongly scored transitions. |

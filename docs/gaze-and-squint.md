@@ -17,6 +17,10 @@ in headset fit.
 | An older calibration says CALIBRATED but feels wrong | A saved profile supplies amplitudes. Older summaries cannot demonstrate a continuous two-lid hold. Run the full preview calibration after adjusting the headset. |
 
 Use [the preview instructions](../README.md#start-the-humanoid-in-preview) before enabling movement.
+If a left wink repeatedly fails with **Open the right eye**, try the
+[single-eye closure map](turn-verification.md#change-one-eye-at-a-time)
+to see how the opposite eye affects the decision with the same left-side
+effort. A synthetic boundary does not establish what the headset observes.
 The [ten-cue headset check](gesture-study.md) compares a relaxed gaze reference
 with each expression and counts unexpected commands even after a correction.
 The optional [turn verification experiment](turn-verification.md) compares the

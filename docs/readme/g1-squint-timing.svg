@@ -1,0 +1,55 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1080 530" role="img" aria-labelledby="title note">
+  <!-- The fixed right-eye pulse is the last reference in the 60 Hz closure map. -->
+  <title id="title">How a brief closure during a squint can start a right turn</title>
+  <desc id="note">Right closure drops from 0.31 to 0.24 at 100 ms. The ordinary preview turns right
+    at 250 ms. The optional time check withholds that turn at 350 ms. Neither produces Forward.</desc>
+  <!-- An opaque canvas keeps all labels readable in both GitHub color schemes. -->
+  <rect width="1080" height="530" rx="22" fill="#112f40"/>
+  <g font-family="Segoe UI, Arial, sans-serif" fill="#f8fbff">
+    <!-- Name the signal source and avoid implying that the plot is a recording of a wearer. -->
+    <text x="42" y="42" fill="#78ded0" font-size="17" font-weight="700" letter-spacing="2">G1  /  SCRIPTED SQUINT  /  60 HZ</text>
+    <text x="40" y="86" font-size="34" font-weight="700">A 100 ms closure can start a right turn</text>
+    <text x="42" y="118" font-size="19" fill="#c5d9e3">Both lids stay tight. The left eye stays at 0.13 closure. Only the right eye changes.</text>
+    <!-- One millisecond occupies 1.5 units from x=245. Show the first half-second of effort. -->
+    <g stroke="#46606e" stroke-width="1">
+      <path d="M245 150V332M395 150V332M620 150V332M770 150V332M995 150V332"/>
+    </g>
+    <!-- The right-eye gate starts at 0.30 and keeps an existing candidate above 0.20. -->
+    <rect x="245" y="192" width="750" height="125" fill="#254758" opacity=".8"/>
+    <path d="M245 192H995M245 317H995" stroke="#b5ccdb" stroke-width="2" stroke-dasharray="7 6"/>
+    <g font-size="20" fill="#d8e7ed">
+      <text x="42" y="199">Start</text>
+      <text x="42" y="324">Release</text>
+      <text x="225" y="199" text-anchor="end">0.30</text>
+      <text x="225" y="324" text-anchor="end">0.20</text>
+      <text x="42" y="273" fill="#78ded0" font-weight="700">Right closure</text>
+    </g>
+    <!-- At 60 Hz the first six samples meet the start threshold. The next sample is weaker. -->
+    <path d="M245 179.5H395V267H995" stroke="#64e6ce" stroke-width="5" stroke-linejoin="round" fill="none"/>
+    <g fill="#64e6ce" font-size="20" font-weight="700">
+      <circle cx="245" cy="179.5" r="5"/><circle cx="395" cy="267" r="5"/>
+      <text x="320" y="167" text-anchor="middle">0.31</text>
+      <text x="415" y="254">0.24</text>
+    </g>
+    <text x="582" y="242" font-size="19" fill="#e0ebf1">Below start, still above release</text>
+    <!-- Place both decisions and all elapsed times on the same linear axis. -->
+    <g font-size="18" fill="#c5d9e3" text-anchor="middle">
+      <text x="245" y="354">0</text><text x="395" y="354">100</text>
+      <text x="620" y="354">250</text><text x="770" y="354">350</text><text x="995" y="354">500 ms</text>
+    </g>
+    <g font-size="20" font-weight="700">
+      <text x="42" y="398">Ordinary preview</text>
+      <text x="42" y="454">Time check</text>
+    </g>
+    <!-- A pending candidate is visibly separate from the first confirmed command. -->
+    <path d="M245 391H620M245 447H770" stroke="#8ba6b5" stroke-width="4" stroke-dasharray="6 6"/>
+    <rect x="620" y="369" width="375" height="44" rx="8" fill="#ffbe80"/>
+    <rect x="770" y="425" width="225" height="44" rx="8" fill="#8ce4da"/>
+    <g font-size="20" font-weight="700" fill="#112f40" text-anchor="middle">
+      <text x="807.5" y="398">Right turn</text>
+      <text x="882.5" y="454">Turn withheld</text>
+    </g>
+    <!-- Withholding the turn does not imply that the intended command succeeded. -->
+    <text x="42" y="505" font-size="19" fill="#d8e7ed">Dotted lines show pending confirmation. Neither preview produces Forward on this attempt.</text>
+  </g>
+</svg>

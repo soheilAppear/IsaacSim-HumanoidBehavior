@@ -44,6 +44,13 @@ def _validation(path: Path) -> dict:
 
 def _summary(args: argparse.Namespace) -> tuple[str, str]:
     """Prepare both output formats before creating anything on disk."""
+    if args.map_closures:  # Isolate one source of interference without changing a profile.
+        from gesture_lab.closure_map import map_closures  # Sweep synthetic closures on both previews.
+        from gesture_lab.closure_report import render_map  # Show observed responses at every input level.
+        from gesture_lab.engine import load_config  # Use the same profile checks as the scripted study.
+
+        config, evidence = load_config(args.profile, as_launched=True)  # Never write a legacy adjustment.
+        return render_map(map_closures(config), evidence)  # Keep all local paths out of the report.
     if args.compare_turns:  # Keep the alternative controller experiment independent of a real wearer.
         from gesture_lab.engine import load_config  # Use effective markers without saving a legacy migration.
         from gesture_lab.turn_experiment import compare_timing, compare_turns  # Fixed and shifted poll clocks.
@@ -80,6 +87,7 @@ def main(argv: list[str] | None = None) -> int:
     sources = parser.add_mutually_exclusive_group(required=True)  # A local file never implies a live connection.
     sources.add_argument("--demo", action="store_true", help="Run eight rates and four scripted conditions offline.")
     sources.add_argument("--compare-turns", action="store_true", help="Measure false turns and missed winks offline.")
+    sources.add_argument("--map-closures", action="store_true", help="Vary one scripted eye closure at a time.")
     sources.add_argument(
         "--live", action="store_true", help="Read the finished check in the running local Isaac scene."
     )
@@ -87,13 +95,13 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(  # A live or saved run already chose its own controller at startup.
         "--verify-turns", action="store_true", help="Run --demo with an ordinary and a verified preview together."
     )
-    parser.add_argument("--profile", type=Path, help="Use a local schema 1 profile for either offline experiment.")
+    parser.add_argument("--profile", type=Path, help="Use a local schema 1 profile for an offline experiment.")
     parser.add_argument("--html", type=Path, help="Write a new, local .html file. Existing files are protected.")
     args = parser.parse_args(argv)  # Refuse mixed or implicit input sources.
     if args.verify_turns and not args.demo:  # Never relabel live or archived decisions with a different rule.
         parser.error("--verify-turns requires --demo. Choose the study launcher option for a headset run.")
-    if args.profile and not (args.demo or args.compare_turns):  # A recorded result already used its own markers.
-        parser.error("--profile requires --demo or --compare-turns.")
+    if args.profile and not (args.demo or args.compare_turns or args.map_closures):  # Recorded settings are fixed.
+        parser.error("--profile requires --demo, --compare-turns or --map-closures.")
     if args.html and (args.html.suffix.lower() != ".html" or args.html.exists()):  # Reject before reading Kit.
         parser.error("Choose a new .html filename.")
     try:

@@ -14,9 +14,9 @@ from math import ceil  # Locate the first eye sample at or after the verificatio
 from random import Random  # Draw reproducible clock perturbations without changing the synthetic signal stream.
 from statistics import median  # Pair latency differences before taking the median.
 
-from gesture_lab.engine import STARTER, compare_trial  # Use the real preview and WinkGuard.
+from gesture_lab.engine import STARTER, collect_responses  # Replay before assigning either possible intention.
 from gesture_lab.runtime import FacialLocomotionConfig  # Keep all per-side thresholds and preview checks.
-from gesture_lab.scoring import summarize  # Include later wrong actions, invalid samples and early starts.
+from gesture_lab.scoring import score_trial, summarize  # Count late wrong actions, invalid samples and early starts.
 from gesture_lab.traces import synthetic_trials  # Share the exact noise, cue timing and release windows.
 
 _RATES = (10, 12, 15, 20, 30, 60, 90, 120)  # Match the original duration sweep, including sparse packets.
@@ -24,18 +24,21 @@ _SEED = 0  # Fix both the independent trial noise and the reaction delay at each
 _JITTER = 0.20  # Move each timestamp by at most one fifth of its nominal sample period.
 
 
-def _compare(
-    case: str, prompt: str, frames: list[dict], baseline: FacialLocomotionConfig, verified: FacialLocomotionConfig
-) -> dict:
-    """Score the same input under all three alternatives using the lab's full-trial rules."""
-    pair = compare_trial(case, prompt, frames, baseline)  # Advance one controller with and without the offline veto.
-    third = compare_trial(case, prompt, frames, verified)  # Recreate the controller with turn verification enabled.
-    return {  # Use the unmasked third output so the two experiments never stack.
-        "case": case,  # Group related winks without retaining their signal traces.
-        "baseline": pair["baseline"],  # Original motionless preview.
-        "guarded": pair["guarded"],  # Original preview after the offline WinkGuard.
-        "verified": third["baseline"],  # Actual controller with the longer overlap check.
-    }
+def _score_views(
+    case: str, frames: list[dict], baseline: FacialLocomotionConfig, verified: FacialLocomotionConfig, *prompts: str
+) -> tuple[dict, ...]:
+    """Score all requested interpretations of one identical set of decisions."""
+    ordinary, guarded, _, _ = collect_responses(frames, baseline, include_guard=True)  # One ordinary controller.
+    checked, _, _, _ = collect_responses(frames, verified, include_guard=False)  # No extra veto on this stream.
+    return tuple(  # Discard per-poll responses after scoring this one input signal.
+        {
+            "case": case,  # Group related winks without retaining the underlying signal.
+            "baseline": score_trial(prompt, ordinary),  # Each label sees exactly the same ordinary commands.
+            "guarded": score_trial(prompt, guarded),  # Measure the original experimental veto.
+            "verified": score_trial(prompt, checked),  # Measure the longer overlap check independently.
+        }
+        for prompt in prompts  # Only the scorer sees these alternative labels.
+    )
 
 
 def _winks(trials: list[dict], method: str, cases: tuple[str, str], jitter: bool) -> dict:
@@ -121,7 +124,7 @@ def compare_turns(config: FacialLocomotionConfig = STARTER) -> dict:
     for hz in _RATES:  # Expose rate-dependent rounding of observed pulse widths.
         decision = ceil((deadline - 1e-12) * hz)  # Match the controller's tolerance at an exact tick boundary.
         for case, prompt, frames in synthetic_trials(_SEED, 1, hz):  # One complete block per rate.
-            trials.append(_compare(case, prompt, frames, baseline, verified))  # Score before editing the template.
+            trials.extend(_score_views(case, frames, baseline, verified, prompt))  # Score the unmodified example.
             if case != "squint_closure_spike":  # Use the original sweep's cue delay and neutral reference.
                 continue
             effort = [f["weights"] for f in frames if f["weights"]["LidTightenerL"] >= 0.30]  # Skip neutral.
@@ -132,9 +135,8 @@ def compare_turns(config: FacialLocomotionConfig = STARTER) -> dict:
                     # End each regular pulse before its endpoint. The two isolated peaks share the same weak tail.
                     strong = index in (0, decision) if ms is None else index * 1000 < ms * hz
                     _set_pulse(weights, strong)  # Keep amplitudes identical to the jittered comparison.
-                squint = _compare(case, "squint", frames, baseline, verified)  # A turn is a directional error.
-                wink = _compare(case, "right_wink", frames, baseline, verified)  # The same turn can be requested.
-                pairs.append((squint, wink))  # No frames or thresholds survive the comparison.
+                # A turn that is wrong for a squint can be correct for an intentional wink on the same packets.
+                pairs.append(_score_views(case, frames, baseline, verified, "squint", "right_wink"))
     return {
         "source": "synthetic",  # Exclude any interpretation as wearer measurements.
         "seed": _SEED,  # Reproduce the original synthetic trial block.
@@ -168,7 +170,7 @@ def compare_timing(config: FacialLocomotionConfig = STARTER, *, repeats: int = 8
             for case, cue, frames in block:  # Match the two indistinguishable cues even after jitter.
                 for frame, offset in zip(frames, offsets, strict=True):  # Require equal-length source signals.
                     frame["t"] += offset  # Keep original phases and eye packet sequence numbers intact.
-                trials.append(_compare(case, cue, frames, baseline, verified))  # Score before editing the template.
+                trials.extend(_score_views(case, frames, baseline, verified, cue))  # Preserve the original example.
                 if case != "squint_closure_spike":  # Reuse the same effort window as the fixed pulse grid.
                     continue
                 first = next(i for i, f in enumerate(frames) if f["weights"]["LidTightenerL"] >= 0.30)  # Effort.
@@ -179,9 +181,8 @@ def compare_timing(config: FacialLocomotionConfig = STARTER, *, repeats: int = 8
                     sampled[ms] += int((effort[0]["t"] - onset) * 1000 < ms)  # A brief peak may go unseen.
                     for frame in effort:  # Use actual elapsed time, including the initial fractional interval.
                         _set_pulse(frame["weights"], (frame["t"] - onset) * 1000 < ms)  # Half-open interval.
-                    squint = _compare(case, "squint", frames, baseline, verified)  # A turn is an error here.
-                    wink = _compare(case, "right_wink", frames, baseline, verified)  # Charge the same wink cost.
-                    pairs.append((squint, wink))  # Retain derived scores only.
+                    # Keep the same observed decisions even when a short pulse fell between polls.
+                    pairs.append(_score_views(case, frames, baseline, verified, "squint", "right_wink"))
     methods = {}  # Keep the same method names and order as the fixed comparison.
     for name in ("baseline", "guarded", "verified"):  # All three views see identical clocks and closures.
         methods[name] = _standard(trials, name, jitter=True)  # Include maximum paired delay among successes.

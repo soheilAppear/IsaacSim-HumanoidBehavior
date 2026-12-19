@@ -48,6 +48,7 @@ before it. The robot stays anchored. Use one of these starting points.
 | Scripted example without a headset | `python -B tools/run_eye_study.py --demo --html output/eye_study/demo.html` |
 | See both decisions on a single scripted squint | `python -B tools/run_eye_study.py --demo --verify-turns --html output/eye_study/paired.html` |
 | Measure missed winks and false turns at eight rates | `python -B tools/run_eye_study.py --compare-turns --html output/eye_study/turns.html` |
+| Vary the closure of one eye at a time | `python -B tools/run_eye_study.py --map-closures --html output/eye_study/closures.html` |
 | Guided practice after [VR setup](#start-the-humanoid-in-preview) | `.\tools\launch_gesture_study.bat` |
 | Compare on the same headset packets in anchored preview | `.\tools\launch_gesture_study.bat --verify-turns` |
 | Inspect the completed exercise while the scene is still open | `python -B tools/run_eye_study.py --live` |
@@ -58,6 +59,8 @@ of one eye during a squint could start a wink. The optional
 [time check](docs/turn-verification.md) requires sustained closure evidence
 when both lids tighten. It compares the displayed result with a separate
 ordinary preview on the same input. Neither can move the anchored robot.
+
+![The same 100 ms right-eye closure starts an ordinary turn at 250 ms and is blocked by the optional time check at 350 ms. Neither preview confirms Forward.](docs/readme/g1-squint-timing.svg)
 
 | Starter settings, fixed-rate synthetic replays | Ordinary | Time check |
 | --- | ---: | ---: |
@@ -73,10 +76,18 @@ reason it stays **opt-in and preview-only**. Long closures can still turn.
 The [timing results](docs/turn-verification.md#uneven-polling) include
 uneven sampling, delays and pulses that begin between polls.
 
+**If one wink works better than the other**, open the
+[closure map](docs/turn-verification.md#change-one-eye-at-a-time).
+It varies the opposite eye while holding the wink constant, then tests
+brief and sustained closure during a squint. Add
+`--profile output/eye_calibration_profile.json` to test a local calibration
+without changing it. Keep those reports private. The charts can reveal
+where the controller changes its decision.
+
 The [recognition fixes](docs/gesture-study.md#other-fixes-in-this-revision)
 cover split blink and wink packets, gestures between calibration samples,
 and older profiles that could trigger Forward or a turn at carrying rest.
-**1,651 offline humanoid tests and 119 EEG tests passed locally.**
+**1,660 offline humanoid tests and 119 EEG tests passed locally.**
 Scripted Isaac Sim 6.1 checks covered the guided study, six facial walking
 directions, four gaze directions and two carton deliveries. Headset fit,
 real expression accuracy and physical grasp quality still need direct checks.

@@ -17,7 +17,7 @@ from unittest.mock import patch  # Restore the caller's imports and test grid af
 with patch.object(sys, "path", [str(Path(__file__).resolve().parents[1]), *sys.path]):  # Load local tools.
     import run_eye_study as cli  # Check the operator-visible report command.
     from gesture_lab import turn_experiment as turns  # Exercise the original three recognition alternatives.
-    from gesture_lab.engine import STARTER  # Keep the same hold timing as the launcher.
+    from gesture_lab.engine import STARTER, compare_trial  # Check equivalence with the original lab runner.
     from gesture_lab.traces import synthetic_trials  # Build a later wrong turn after an otherwise correct squint.
     from gesture_lab.turn_report import render_comparison  # Load the formatter with the checkout on sys.path.
 
@@ -124,7 +124,7 @@ class TestTurnExperiment(unittest.TestCase):
             if frame["phase"] == "release" and frame["t"] < 1.60:  # Allow time to confirm and return to rest.
                 # Issue an unmistakable unilateral wink only after the squint ends.
                 frame["weights"].update(EyesClosedL=0.07, EyesClosedR=0.63, LidTightenerL=0.11, LidTightenerR=0.50)
-        trial = turns._compare(case, cue, frames, STARTER, replace(STARTER, verify_turns=True))  # Score each tick.
+        (trial,) = turns._score_views(case, frames, STARTER, replace(STARTER, verify_turns=True), cue)  # One cue.
         for name in self.methods:  # The later action should fail all three interpretations.
             self.assertEqual(trial[name]["observed"], "forward")  # An onset-only metric would falsely pass.
             result = turns._summary([trial], {}, [], name)  # Use the same aggregation as the full experiment.
@@ -150,6 +150,20 @@ class TestTurnExperiment(unittest.TestCase):
         self.assertEqual((tight["paired"], tight["added_median_ms"], tight["added_max_ms"]), (14, 151.952, 219.496))
         # Later confirmation exposes more of the long closure pulses than of the short ones.
         self.assertEqual([r["squint_turns"] for r in verified["pulses"]], [0] * 6 + [1, 3, 5, 5, 5, 8])
+
+    def test_two_intentions_share_the_same_two_controller_passes(self) -> None:
+        checked = replace(STARTER, verify_turns=True)  # Compare the time check alone.
+        cases = synthetic_trials(0, 1, 20)  # Use the original noisy signals and full release tail.
+        case, _, frames = next(t for t in cases if t[0] == "squint_closure_spike")  # Ambiguous right closure.
+        with patch.object(turns, "collect_responses", wraps=turns.collect_responses) as collect:
+            results = turns._score_views(case, frames, STARTER, checked, "squint", "right_wink")  # One input.
+            self.assertEqual(collect.call_count, 2)  # Changing the cue must never trigger a second replay.
+            self.assertEqual([c.kwargs["include_guard"] for c in collect.call_args_list], [True, False])
+        for label, result in zip(("squint", "right_wink"), results, strict=True):  # Compare both verdicts.
+            separate = compare_trial(case, label, frames)  # Independent single-label reference.
+            self.assertEqual(result["baseline"], separate["baseline"])  # Includes coverage and release errors.
+            self.assertEqual(result["guarded"], separate["guarded"])  # Include the old veto's full score.
+            self.assertEqual(result["verified"], compare_trial(case, label, frames, checked)["baseline"])
 
     def test_timing_requires_a_positive_clock_count(self) -> None:
         for repeats in (0, -1, True, 0.5):  # Avoid silently running an empty or fractional set of clocks.
