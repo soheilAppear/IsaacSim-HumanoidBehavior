@@ -98,6 +98,13 @@ The [observer][observer] derives the destination from shelf dimensions, checks t
 a legacy assisted attachment. The [floor arrows][signs] guide the operator visually.
 The scorer does not drive the robot or require the operator to follow a particular route.
 
+The destination's `target_half_extent` describes the outer center bounds
+of the painted pad. The [rotated footprint check][delivery-update] projects
+the actual carton onto X and Y. For example, a 6 cm Y offset plus a rotated
+9 cm half-width fits the 16.45 cm half-extent. The same offset plus a 12 cm
+half-width overhangs. The observer requires the full footprint to fit
+through release and settling.
+
 | [`carton_delivery.py`][score] | Condition for progression |
 | --- | --- |
 | 102–126 | Ignore other cartons. Reset on a missing pose, a gap above 0.25 simulation seconds or an implausibly large position jump. |
@@ -164,9 +171,9 @@ simulation time, preserves signal provenance and separates training and evaluati
 [weights]: ../source/extensions/isaacsim.robot.policy.examples/isaacsim/robot/policy/examples/robots/data/README.md
 [host]: ../source/extensions/isaacsim.robot.policy.examples/isaacsim/robot/policy/examples/interactive/humanoid/humanoid_example.py
 [tick]: ../source/extensions/isaacsim.robot.policy.examples/isaacsim/robot/policy/examples/interactive/humanoid/humanoid_example.py#L2170-L2319
-[dispatch]: ../source/extensions/isaacsim.robot.policy.examples/isaacsim/robot/policy/examples/interactive/humanoid/humanoid_example.py#L8599-L8637
+[dispatch]: https://github.com/soheilAppear/IsaacSim-HumanoidBehavior/blob/3c39c5373f1b7bbcbeb05c23174db4e728430df5/source/extensions/isaacsim.robot.policy.examples/isaacsim/robot/policy/examples/interactive/humanoid/humanoid_example.py#L8599-L8637
 [controller-launch]: ../tools/launch_controller_walking.bat
-[sticks]: ../source/extensions/isaacsim.robot.policy.examples/isaacsim/robot/policy/examples/interactive/humanoid/humanoid_example.py#L8232-L8294
+[sticks]: https://github.com/soheilAppear/IsaacSim-HumanoidBehavior/blob/3c39c5373f1b7bbcbeb05c23174db4e728430df5/source/extensions/isaacsim.robot.policy.examples/isaacsim/robot/policy/examples/interactive/humanoid/humanoid_example.py#L8232-L8294
 [controller]: ../source/extensions/isaacsim.robot.policy.examples/isaacsim/robot/policy/examples/interactive/humanoid/controller_locomotion.py#L41-L127
 [policy-step]: ../source/extensions/isaacsim.robot.policy.examples/isaacsim/robot/policy/examples/robots/g1.py#L936-L1010
 [infer]: ../source/extensions/isaacsim.robot.policy.examples/isaacsim/robot/policy/examples/robots/g1_decoupled_policy.py#L257-L291

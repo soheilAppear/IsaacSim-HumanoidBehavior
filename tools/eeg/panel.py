@@ -94,7 +94,10 @@ def run_panel(app: PreviewApp, duration: float) -> None:
         if closing:
             return
         try:
-            app.pump()
+            app.pump()  # Drain queued status events before checking for a worker failure.
+            if app.stop.is_set():  # A disconnect or error can stop acquisition without raising here.
+                close()  # Preserve app.error and let the caller finalize the recording after mainloop exits.
+                return  # Skip the stale redraw and prevent another refresh from being scheduled.
             state = app.snapshot
             status.configure(
                 text=f"{app.message}  |  {app.recorder.sample_count:,} samples  |  "

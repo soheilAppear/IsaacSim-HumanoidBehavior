@@ -306,8 +306,9 @@ A separate headless gaze session passed Back, both turns and Forward at
 the same scale and hold durations. All three validators restored their
 fixtures. The input was scripted in each case.
 
-The Windows verification run passed 1,552 offline humanoid tests,
-including 86 standalone gesture lab tests, and 117 separate EEG tests.
+The Windows verification run after the review fixes passed 1,562 offline
+humanoid tests, including 86 standalone gesture lab tests, and 119 separate
+EEG tests. See the [failure and recovery checks](humanoid-control.md#failure-recovery-and-placement-checks).
 The original 180-trial paired study produced an identical scores file
 before and after the shared preview and receiver refactor.
 

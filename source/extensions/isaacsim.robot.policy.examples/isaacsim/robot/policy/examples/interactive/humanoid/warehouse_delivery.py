@@ -61,12 +61,12 @@ class WarehouseDelivery:
         target = (left.position_xy[0], left.position_xy[1] + (neighbor_edge + post_edge) / 2, left.deck_heights[1])
         # Keep the painted bay inside the deck, with clearance from its neighbor and posts.
         self.pad_half_extents = (SHELF_DEPTH / 2 - 0.008, (post_edge - neighbor_edge) / 2 - 0.008)
-        allowable_center = (self.pad_half_extents[0] - width / 2, self.pad_half_extents[1] - depth / 2)
+        # Bound the center by the painted pad. Only the observed orientation determines edge clearance.
         self.task = CartonDelivery(
             carton_path,
             (*pickup[:2], pickup[2] + height / 2),
             (*target[:2], target[2] + height / 2),
-            target_half_extent=allowable_center,
+            target_half_extent=self.pad_half_extents,  # _fits_on_pad checks the rotated footprint at every pose.
         )
         try:
             self.markers = DeliveryMarkers(stage, pickup, target, self.pad_half_extents)

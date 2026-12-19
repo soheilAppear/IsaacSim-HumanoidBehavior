@@ -937,8 +937,13 @@ the opposite-eye limits for winks, and permitted squint closure/asymmetry. It ch
 neutral and deliberate signal separation. Right-wink and gentle-squint fitting
 allow time to settle into the hold or relax at the end. A squint must include
 one uninterrupted interval above both markers for the configured confirmation
-time, normally 0.35 seconds. An observed wink during the squint prompt can
-start a turn, so the fit rejects that capture. A clean right wink starts at a smaller
+time, normally 0.35 seconds. The fit checks every original sample for a
+left or right turn outside its corresponding wink prompt. This includes
+blink transitions, relaxed readings, squints and the opposite wink.
+A single crossing can start a turn that continues at the lower release
+threshold. If the guide flags **BLINK**, relax both eyes and retry with
+ordinary bilateral blinks. Older saved summaries cannot establish whether
+these checks would have passed. A clean right wink starts at a smaller
 fraction of its measured range than a left wink. Eligible saved profiles use
 their existing aggregate measurements to ease the fit on load.
 Successful thresholds and aggregate quantiles/counts are saved locally to

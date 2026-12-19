@@ -8,7 +8,7 @@ from __future__ import annotations
 import math
 import types
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch  # Isolate the scene query and the log-once warning in failure tests.
 
 from humanoid_test_support import GAZE, HUMANOID, PHYSICS, USD, Device, pose
 from pxr import Gf, Usd
@@ -105,6 +105,48 @@ class TestGazeControls(unittest.TestCase):
         self.assertEqual(path, "/World/G1_SampleBoxes/Box_1")
         self.assertAlmostEqual(distance, 0.1)
         self.assertAlmostEqual(position[0], 0.1)
+
+    def test_occlusion_retries_each_query_and_warns_only_once(self) -> None:
+        """A single scene query outage must not disable gaze, FACE and calibration until reload."""
+        del self.tracker._raycast  # Exercise the real query wrapper instead of the default empty result.
+        ray = Gf.Vec3d(0, 0, 1.5), Gf.Vec3d(1, 0, 0)  # Use one unchanged world-space eye ray.
+        outcomes = iter(("error", "clear", "partial", "blocked", "clear"))  # Two independent outages.
+
+        def query(*args: object) -> None:
+            result = next(outcomes)  # One outcome per control query, without recreating the tracker.
+            if result in ("blocked", "partial"):
+                args[3]({"collision": "/World/Shelf", "distance": 0.32})  # A real obstruction before the panel.
+            if result in ("error", "partial"):
+                raise RuntimeError("scene query interrupted")  # Even a partial list of hits is untrustworthy.
+
+        scene = types.SimpleNamespace(raycast_all=query)  # Return a new outcome through the same interface.
+        with (
+            patch.object(PHYSICS, "get_physics_scene_query_interface", return_value=scene),
+            patch.object(GAZE.carb, "log_warn") as warning,  # Count warning output separately from blocking.
+        ):
+            observed = [self.tracker.control_occlusion_distance(*ray) for _ in range(5)]  # Reuse the same tracker.
+        self.assertEqual(observed, [0.0, None, 0.0, 0.32, None])  # Block only failed queries and real hits.
+        warning.assert_called_once()  # Repeated failures must not flood the simulation log.
+
+    def test_interrupted_visual_query_discards_partial_hits_and_allows_next_control_ray(self) -> None:
+        """A failed visual update cannot publish an incomplete hit or poison later control queries."""
+        del self.tracker._raycast  # Test the shared physics path used by both callers.
+        self.devices["/user/eye/unified"] = Device(pose((0, 0, 1.5)))  # Maintain valid gaze through the outage.
+        scene = Mock()  # Supply a collider before simulating a partial query failure.
+
+        def interrupted(*args: object) -> None:
+            args[3]({"collision": "/World/Carton", "distance": 0.5})  # The true closest hit remains unknown.
+            raise RuntimeError("incomplete scene query")  # Abort before the result set is complete.
+
+        with patch.object(PHYSICS, "get_physics_scene_query_interface", return_value=scene):
+            scene.raycast_all.side_effect = interrupted  # Fail only the visual query.
+            self.tracker.update(0.02)  # The pose remains usable even when collision data fails.
+            sample = self.tracker.latest  # Inspect the snapshot used for highlights and recording.
+            self.assertTrue(sample.valid)  # Headset tracking was never lost.
+            self.assertFalse(sample.hit_valid)  # Never present a partial collider as authoritative.
+            self.assertIsNone(sample.hit_object_path)  # Prevent a stale or partial highlight.
+            scene.raycast_all.side_effect = None  # Restore a functioning scene with no current hits.
+            self.assertIsNone(self.tracker.control_occlusion_distance(sample.origin, sample.direction))  # Clear ray.
 
     def test_static_collision_path_and_nonfinite_rays(self):
         self.assertEqual(self.tracker._decode_hit_path({"rigid_body": 0, "collision": "/World/Floor"}), "/World/Floor")

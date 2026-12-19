@@ -318,6 +318,29 @@ def _wink_detected(row: dict, overrides: dict, side: str) -> bool:
     )
 
 
+def _wink_conflict(captures: dict, phases: tuple[str, ...], overrides: dict) -> EyeCalibrationError | None:
+    """Find an unintended turn start in the original rows of the validated prompts.
+
+    A single activation can start confirmation, which then uses the lower
+    release marker. Keep blink transitions and rows excluded from fitting.
+    Return the error so a failed squint can keep its own diagnosis while
+    the caller also checks whether a separate wink fit is safe to offer.
+    """
+    for phase in phases:  # A refresh has no newly captured deliberate winks.
+        for side in ("left", "right"):  # Check each direction with its actual fitted activation and asymmetry.
+            if phase == f"{side}_wink":  # Only this direction is intentional during its own wink prompt.
+                continue
+            if any(_wink_detected(row, overrides, side) for row in captures[phase]):  # Inspect untrimmed pairs.
+                issue = {  # Match the headset instruction to the gesture that needs repeating.
+                    "blink": "blink_samples",  # Ask for ordinary bilateral blinks.
+                    "neutral": "neutral",  # Ask for both eyes relaxed.
+                    "squint": "squint_overlap",  # Preserve the existing squint failure.
+                }.get(phase, "wink_overlap")  # The other deliberate wink produced the wrong direction.
+                prompt = phase.replace("_", " ").capitalize()  # Keep raw eye values out of the diagnosis.
+                return EyeCalibrationError(issue, f"{prompt} overlaps a wink on the {side}", phase=phase)
+    return None  # No other captured gesture could start either turn.
+
+
 def _stable_hold(matches: list[bool]) -> bool:
     """Require majority evidence and a consistent interval in a variable four-second hold."""
     accepted = sum(matches)
@@ -418,10 +441,6 @@ def _check_squint_hold(
     start = previous = None
     longest = 0.0
     for row, now in zip(rows, times):
-        # Even one crossing can seed a higher-priority turn. Its confirmation
-        # then uses the lower wink release marker and disarms Forward.
-        if _wink_detected(row, thresholds, "left") or _wink_detected(row, thresholds, "right"):
-            raise EyeCalibrationError("squint_overlap", "Squint overlaps a wink", phase="squint")
         if previous is not None and not 0 < now - previous <= MAX_SAMPLE_AGE_S:
             start = None
         previous = now
@@ -505,7 +524,8 @@ def fit_eye_calibration(
     Wink release uses 25 percent of the measured gap. Activation uses 60
     percent on the left and 45 percent on the right, with a cross-eye margin.
     Gentle squint uses 6 and 15 percent with explicit margins above relaxation.
-    Blinks and higher-priority winks must remain distinct from the squint.
+    Neither turn may start during another prompted gesture, including blink
+    transitions and relaxation. Squint must also remain distinct from blinking.
 
     Args:
         captures: Phase-labeled rows of the four eye channels.
@@ -527,23 +547,17 @@ def fit_eye_calibration(
     except EyeCalibrationError as error:
         error.summary = {**summary, **(error.summary or {})}
         raise
+    conflict = _wink_conflict(captures, CAPTURE_PHASES, wink_overrides)  # Qualify both full and fallback fits.
     try:
         squint_overrides = _fit_squint(fitting_rows, fit_stats, wink_overrides, blink_floor)
+        if conflict is not None:  # An otherwise successful squint fit cannot excuse a wrong turn.
+            raise conflict
         summary["squint_hold_s"] = _check_squint_hold(
             captures["squint"], squint_times, squint_confirm_s, {**wink_overrides, **squint_overrides}
         )
     except EyeCalibrationError as error:
-        # With no complete fit to cross-check, offer the wink pair only if no
-        # sample from another prompted gesture matched either turn. Include
-        # blink transitions and trimmed rows in the negative examples.
         error.summary = dict(summary)
-        if not any(
-            _wink_detected(row, wink_overrides, side)
-            for side in ("left", "right")
-            for phase in CAPTURE_PHASES
-            if phase != f"{side}_wink"
-            for row in captures[phase]
-        ):
+        if conflict is None:  # Offer the independent wink pair only when every negative example passed.
             error.summary["validated_wink_overrides"] = wink_overrides
         raise
     return {
@@ -619,6 +633,9 @@ def fit_squint_calibration(
         fitting_rows, fit_stats, blink_floor, excluded = _prepare_fitting(captures, stats)
         summary.update(fit_phases=fit_stats, blink_reference=blink_floor, blink_excluded_counts=excluded)
         squint_overrides = _fit_squint(fitting_rows, fit_stats, overrides, blink_floor)
+        conflict = _wink_conflict(captures, tuple(stats), overrides)  # Recheck saved turns on all three prompts.
+        if conflict is not None:  # Never refresh Forward on evidence that can also start a turn.
+            raise conflict
         overrides.update(squint_overrides)
         summary["squint_hold_s"] = _check_squint_hold(captures["squint"], squint_times, squint_confirm_s, overrides)
     except EyeCalibrationError as error:

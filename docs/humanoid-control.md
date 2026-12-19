@@ -337,9 +337,11 @@ For two clear lids each gap must reach 0.06. One lid may instead corroborate
 the other when its gap is at least 0.025 and exceeds its own upper resting
 variation, while the other lid rises by at least 0.12. Both signals must still
 qualify together during a hold. The timing check uses the original ordered
-pairs, including blinks excluded from the amplitude statistics. A single wink
-activation during the squint prompt rejects the fit because it can start a turn
-that continues above the lower release threshold. A failed squint fit can retain
+pairs, including blinks excluded from the amplitude statistics. Before saving
+a full fit, check every original row against each wink except that side's own
+deliberate wink prompt. A refresh tests both retained turn settings against
+new neutral, blink and squint rows. One crossing can start a turn that continues
+above the lower release threshold. A failed squint fit can retain
 new wink settings when neither wink matched any other labeled gesture, including
 blinks. With an active saved squint, both new turn thresholds must also clear
 the corresponding saved 95th percentile of squint eye closure by at least 0.02.
@@ -2171,6 +2173,24 @@ rate; raising it reduces saves but does not by itself reduce the render product'
 refresh rate. `_behavioral_data_log_every_n_steps` controls the sensor-row interval.
 
 ## Automated validation
+
+### Failure recovery and placement checks
+
+The review fixes passed 1,562 offline humanoid tests and 119 standalone EEG
+tests on Windows. These regressions use controlled inputs to exercise failure
+paths without a headset.
+
+| Situation | Behavior under test |
+| --- | --- |
+| [Scene query fails, then recovers](../tools/tests/test_gaze_controls.py) | Block the failing selection and discard any partial hit. The one-time warning does not affect later queries. |
+| [An invalid FACE toggle raises during a reset](../tools/tests/test_facial_integration_controls.py) | Clear all three movement buffers first. Log the secondary display error, preserve the original fault and allow Stop cleanup or a balance or velocity fault pause to finish. |
+| [A blink begins with 250 ms of one-eye closure](../tools/tests/test_eye_calibration_controls.py) | Reject the conflicting turn on either side in full calibration and squint refresh. Ordinary well-separated blinks still pass. |
+| [A rotated carton is 6 cm off center](../tools/tests/test_warehouse_delivery_controls.py) | Use the painted pad for center bounds. Require the projected carton edges to fit at the observed orientation and preserve the supported release and settling checks. |
+
+The [EEG panel tests](../tools/tests/test_eeg_panel.py) run separately in the
+EEG environment. They inject a startup failure and a disconnect after streaming.
+The panel must destroy its window once, schedule no more redraws and return to
+the caller so it can finalize the recording with the original failure.
 
 ### Eye recognition without Kit
 

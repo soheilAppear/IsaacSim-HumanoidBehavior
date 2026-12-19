@@ -132,44 +132,64 @@ class TestWarehouseDeliveryObserver(unittest.TestCase):
         self.signs.return_value.cleanup.assert_called_once()
         self.assertIsNone(self.host._delivery_challenge)
 
+    def _run_delivery(self, wait_steps: int, offset_xy: tuple[float, float], yaw: float = 0) -> dict:
+        """Follow the real task phases using only pose and hand-support inputs."""
+        dt = 0.04  # Step just above the observer's 30 Hz sampling threshold.
+        source = self.round.task.pickup_center  # Start at the authored pickup shelf.
+        target = self.round.task.target_center  # Use the real deck height.
+        placed = (target[0] + offset_xy[0], target[1] + offset_xy[1], target[2])  # Offset the landing center.
+        half_angle = math.radians(yaw) / 2  # Convert the yaw angle to an upright unit quaternion.
+        rotation = Gf.Quatd(math.cos(half_angle), Gf.Vec3d(0, 0, math.sin(half_angle)))  # Rotate about world Z.
+
+        def tick(xyz: tuple[float, ...]) -> None:
+            self.host._get_object_world_pose.return_value = Gf.Vec3d(*xyz), rotation  # Measure the selected yaw.
+            self.round.update(dt)  # Exercise the full observer and scorer.
+
+        def move(start: tuple[float, ...], end: tuple[float, ...]) -> None:
+            steps = max(1, math.ceil(math.dist(start, end) / 0.04))  # Avoid teleport rejection.
+            for i in range(1, steps + 1):  # Visit each endpoint once.
+                tick(tuple(a + (b - a) * i / steps for a, b in zip(start, end)))  # Move at bounded speed.
+
+        self.host._grabbed_objects_by_side = {"left": self.CARTON}  # Support the selected carton.
+        tick(source)  # Arm the pickup at the source.
+        lifted = (*source[:2], source[2] + 0.12)  # Clear the minimum lift requirement.
+        move(source, lifted)  # Start the timed carry.
+        self.assertEqual(self.round.status()["phase"], "carry")  # Validate the fixture before placement.
+        for _ in range(wait_steps):  # Vary time without changing the final pose.
+            tick(lifted)  # Keep the carton supported while waiting.
+        above_target = (*placed[:2], lifted[2])  # Approach above the deck.
+        move(lifted, above_target)  # Supply hand-supported progress toward the goal.
+        move(above_target, placed)  # Lower the carton with support.
+        self.host._grabbed_objects_by_side = {}  # Release over the marked pad.
+        for _ in range(20):  # Allow more than 600 ms to settle.
+            tick(placed)  # Keep the pose stable after release.
+        return self.round.status()  # Return both successful deliveries and rejected overhangs.
+
+    def test_scoring_uses_the_rotated_footprint_at_both_pad_edges(self) -> None:
+        """The same six-centimeter offset can fit or overhang depending on carton orientation."""
+        for sign in (-1, 1):  # Check both sides of the marked area.
+            offset = sign * 0.06  # Larger than the former fixed Y tolerance of 4.45 cm.
+            for xy, yaw, fits in (
+                ((0, offset), 90, True),  # The 9 cm half-width fits the 16.45 cm Y half-extent.
+                ((0, offset), 0, False),  # The same center with a 12 cm half-width overhangs.
+                ((offset, 0), 90, False),  # Swapping axes must reject a genuine X overhang.
+                ((offset, 0), 0, True),  # The narrow edge still fits at the same X offset.
+            ):
+                with self.subTest(offset=xy, yaw=yaw):
+                    self.round.reset()  # Start another supported pickup at the source.
+                    count = self.round.completed_deliveries  # Keep the cumulative score across rounds.
+                    result = self._run_delivery(0, xy, yaw)  # Traverse every scoring phase.
+                    self.assertEqual(result["phase"], "delivered" if fits else "carry")  # Require the right verdict.
+                    self.assertEqual(result["completed_deliveries"], count + int(fits))  # Count each delivery once.
+
     def test_completed_rounds_count_once_and_keep_the_fastest_time_across_resets(self):
-        def run_delivery(wait_steps, offset_xy):
-            """Follow the real task phases using only pose and hand-support inputs."""
-            dt = 0.04
-            source = self.round.task.pickup_center
-            target = self.round.task.target_center
-            placed = (target[0] + offset_xy[0], target[1] + offset_xy[1], target[2])
-
-            def tick(xyz):
-                self.host._get_object_world_pose.return_value = Gf.Vec3d(*xyz), Gf.Quatd(1)
-                self.round.update(dt)
-
-            def move(start, end):
-                steps = max(1, math.ceil(math.dist(start, end) / 0.04))
-                for i in range(1, steps + 1):
-                    tick(tuple(a + (b - a) * i / steps for a, b in zip(start, end)))
-
-            self.host._grabbed_objects_by_side = {"left": self.CARTON}
-            tick(source)
-            lifted = (*source[:2], source[2] + 0.12)
-            move(source, lifted)
-            self.assertEqual(self.round.status()["phase"], "carry")
-            for _ in range(wait_steps):
-                tick(lifted)
-            above_target = (*placed[:2], lifted[2])
-            move(lifted, above_target)
-            move(above_target, placed)
-            self.host._grabbed_objects_by_side = {}
-            for _ in range(20):
-                tick(placed)
-            self.assertEqual(self.round.status()["phase"], "delivered")
-            return self.round.status()
 
         self.assertEqual(self.round.status()["completed_deliveries"], 0)
         best = math.inf
         last_times = []
         for count, (wait, offset) in enumerate(((30, (0.01, 0)), (0, (0, 0.02)), (50, (-0.012, 0.016))), 1):
-            result = run_delivery(wait, offset)
+            result = self._run_delivery(wait, offset)  # Keep the original timing scenario at zero yaw.
+            self.assertEqual(result["phase"], "delivered")  # Every ordinary placement must score.
             self.assertEqual(result["completed_deliveries"], count)
             last = result["last_delivery"]
             self.assertGreater(last["elapsed_s"], 0.0)

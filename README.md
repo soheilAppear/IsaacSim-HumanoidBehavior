@@ -67,6 +67,10 @@ Connect the Quest Pro with Steam Link. In Isaac, open **Window → Examples → 
 2. Back away from the pickup shelf and follow the **cyan floor arrows** around the workbench to **DELIVER HERE** on the left rack. If you keep facing the shelves, the marked route runs **2.85 m backward**, **3.67 m left**, then **4.99 m forward**. Approach the upper deck from the open front and keep the carton inside the cyan corners.
 3. Set the carton down upright and release both hands. After it stays still for **0.6 simulated seconds**, the receiving sign shows your time and the pickup sign shows your best.
 
+The whole carton must fit inside the marked pad at its actual angle.
+Turning it 90° swaps which edge has room to move. On the current pad,
+`Box_20` fits 6 cm off center along Y at 90° but overhangs at zero yaw.
+
 Use the Humanoid example's **Reset** for another attempt. It returns the props to their starting positions and keeps the best time for this scene. `python tools/warehouse_delivery.py status` prints the phase, completed deliveries, best time, and the last placement's distance from the center of the bay in centimeters. `python tools/warehouse_delivery.py off` removes the signs and ends the scoring session.
 
 The scorer reads the designated carton's physics pose and grip evidence from the existing hand controls. In two scripted Isaac trials, the test supplied carry velocity and grip evidence, released the carton under gravity, and scored each settled placement once. The trials took **10.11** and **12.07 simulated seconds**. Reset retained the faster time. A separate PhysX check found **81 cm** of body clearance along the marked route in the starting layout. A full hand-tracked delivery through that aisle still needs a wearer trial. [Scored placement](docs/readme/warehouse-delivery-result.png) · [Native validation script](tools/validate_warehouse_delivery.py)
@@ -503,6 +507,10 @@ geometry: an object in front of a panel can still hide it and block selection.
 After such an occlusion, look outside all buttons, then return to a visible button
 to rearm movement.
 
+A physics query failure also blocks selection for that query. Isaac retries
+on the next check. Once the view is clear, look away and back to rearm.
+A transient failure no longer requires restarting the tracker.
+
 After checking the preview, exit Isaac and relaunch for physical movement:
 
 ```powershell
@@ -752,7 +760,10 @@ continuous interval with both lids above their markers and rejects a squint that
 crosses a wink activation gate. Calibration discards individual samples at the
 end of each run. Older summary-only profiles cannot prove that the two lids
 qualified at the same time. Repeat **CALIBRATE** in preview if a squint
-occasionally turns the robot or fails to start Forward.
+occasionally turns the robot or fails to start Forward. Each new fit also
+checks the original blink and relaxed samples against both turn directions.
+If a blink starts like a wink, repeat the prompt with both eyes blinking
+together. A failed fit cannot install those conflicting turn thresholds.
 
 See [the gaze and squint walkthrough](docs/gaze-and-squint.md) for the source
 lines behind each decision, reproduced failures and the next wearer test.
@@ -1385,6 +1396,10 @@ measure the two modes separately. BrainBit 2 channels are reordered using their
 reported channel identifiers and sample-array indices. The panel shows the age of the
 preflight resistance measurement. Live acquisition defaults to **no configured
 decoder**, so it displays signal quality while producing no command.
+
+If acquisition fails or disconnects, the preview closes on the next refresh.
+The launcher finalizes the recording with the failure reason, even when no
+duration was set.
 
 Sessions are stored locally in Git-ignored `.eeg/sessions/` directories:
 

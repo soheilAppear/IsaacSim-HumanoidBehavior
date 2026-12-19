@@ -39,6 +39,9 @@ a reported symptom. A wearer trial is still needed to identify which occurred du
 
 | Reproduction | Previous behavior | Current behavior |
 | --- | --- | --- |
+| A physics query throws, then a new query sees no obstruction. | The warning flag kept the ray blocked for the life of the tracker. | Discard the failed query, including partial results. The next successful query supplies its own distance. Look away and back to rearm after an interruption. |
+| The FACE toggle's scene handle expires as the timeline stops or a walking fault fires. | A display exception could skip command clearing and prevent the fault handler from pausing. | Clear the movement buffers first. Log a secondary FACE reset error and continue the original cleanup or pause. |
+| A blink starts with a 250 ms left or right wink before both eyes close. | A valid squint could let a full calibration accept the unintended turn. | Check the untrimmed blink, neutral, squint and opposite-wink samples before accepting the turn settings. The refresh path checks its three new prompts too. |
 | Start from the [five-phase fixture][fit-tests]. During the squint set left closure to 0.02 and right closure to 0.28 once, then 0.24. | The fit accepted one wink-like row among 80. The first row crossed the 0.2525 right-wink threshold. Later rows stayed above the 0.1625 release threshold and could complete a **right turn**. | A wink onset anywhere in the captured squint rejects that fit. This conservative choice can require a retry after an isolated bad sample. |
 | Drop the right lid tightener to 0.05 every sixth row at 20 Hz. | 67 of 80 pairs qualified, yet no uninterrupted run lasted longer than 0.20 s. The fit passed and the controller never started Forward. | Both full and refresh fits check uninterrupted elapsed time on the original samples. |
 | Let a new wink calibration succeed while the new squint fails. The new right wink overlaps the previous squint. | Combining sessions could make a formerly working squint command a turn. | Keep the previous active profile if either new turn could overlap its recorded squint range or the summary lacks evidence. Report WINKS READY only after installation. |
@@ -178,6 +181,13 @@ Each prompt gives five seconds to prepare, then four seconds to hold or six to
 blink. The full sequence lasts about 47 seconds. The three-phase refresh is
 a lower-level helper. The headset always starts a full run.
 
+The [current calibration check](../source/extensions/isaacsim.robot.policy.examples/isaacsim/robot/policy/examples/interactive/humanoid/eye_calibration.py#L321)
+also checks turn activation on each original sample outside that direction's
+own wink prompt. This includes readings filtered out of the amplitude fit.
+The older line map below describes the reviewed revision. A profile saved
+before this change contains aggregate statistics, so a fresh calibration in
+preview is the way to check a suspected blink conflict.
+
 | Lines | How the thresholds are built |
 | --- | --- |
 | 18–71 | Specify the allowed profile fields, phase lengths, sample limits and signal margins. |
@@ -315,10 +325,10 @@ $checks = @(
 [face-test]: ../tools/validate_facial_walking.py
 [launcher]: ../tools/launch_facial_walking.bat
 [wrapper]: ../tools/launch_gaze_walking.bat
-[dispatch]: ../source/extensions/isaacsim.robot.policy.examples/isaacsim/robot/policy/examples/interactive/humanoid/humanoid_example.py#L8599-L8637
+[dispatch]: https://github.com/soheilAppear/IsaacSim-HumanoidBehavior/blob/3c39c5373f1b7bbcbeb05c23174db4e728430df5/source/extensions/isaacsim.robot.policy.examples/isaacsim/robot/policy/examples/interactive/humanoid/humanoid_example.py#L8599-L8637
 [ray]: ../source/extensions/isaacsim.robot.policy.examples/isaacsim/robot/policy/examples/interactive/humanoid/eye_gaze_tracker.py#L158-L210
 [panel]: ../source/extensions/isaacsim.robot.policy.examples/isaacsim/robot/policy/examples/interactive/humanoid/gaze_controls_scene.py#L319-L425
-[gaze-host]: ../source/extensions/isaacsim.robot.policy.examples/isaacsim/robot/policy/examples/interactive/humanoid/humanoid_example.py#L8429-L8505
+[gaze-host]: https://github.com/soheilAppear/IsaacSim-HumanoidBehavior/blob/3c39c5373f1b7bbcbeb05c23174db4e728430df5/source/extensions/isaacsim.robot.policy.examples/isaacsim/robot/policy/examples/interactive/humanoid/humanoid_example.py#L8429-L8505
 [gaze]: ../source/extensions/isaacsim.robot.policy.examples/isaacsim/robot/policy/examples/interactive/humanoid/gaze_locomotion.py#L600-L752
 [hybrid]: ../source/extensions/isaacsim.robot.policy.examples/isaacsim/robot/policy/examples/interactive/humanoid/hybrid_locomotion.py#L62-L139
 [receiver]: ../source/extensions/isaacsim.robot.policy.examples/isaacsim/robot/policy/examples/interactive/humanoid/face_tracking_input.py
@@ -327,8 +337,8 @@ $checks = @(
 [face]: ../source/extensions/isaacsim.robot.policy.examples/isaacsim/robot/policy/examples/interactive/humanoid/facial_locomotion.py
 [squint]: ../source/extensions/isaacsim.robot.policy.examples/isaacsim/robot/policy/examples/interactive/humanoid/facial_locomotion.py#L581-L608
 [hold]: ../source/extensions/isaacsim.robot.policy.examples/isaacsim/robot/policy/examples/interactive/humanoid/facial_locomotion.py#L878-L1233
-[fit]: ../source/extensions/isaacsim.robot.policy.examples/isaacsim/robot/policy/examples/interactive/humanoid/eye_calibration.py
-[time-check]: ../source/extensions/isaacsim.robot.policy.examples/isaacsim/robot/policy/examples/interactive/humanoid/eye_calibration.py#L406-L449
+[fit]: https://github.com/soheilAppear/IsaacSim-HumanoidBehavior/blob/3c39c5373f1b7bbcbeb05c23174db4e728430df5/source/extensions/isaacsim.robot.policy.examples/isaacsim/robot/policy/examples/interactive/humanoid/eye_calibration.py
+[time-check]: https://github.com/soheilAppear/IsaacSim-HumanoidBehavior/blob/3c39c5373f1b7bbcbeb05c23174db4e728430df5/source/extensions/isaacsim.robot.policy.examples/isaacsim/robot/policy/examples/interactive/humanoid/eye_calibration.py#L406-L449
 [profiles]: https://github.com/soheilAppear/IsaacSim-HumanoidBehavior/blob/3c39c5373f1b7bbcbeb05c23174db4e728430df5/source/extensions/isaacsim.robot.policy.examples/isaacsim/robot/policy/examples/interactive/humanoid/facial_locomotion_integration.py#L200-L431
 [recovery]: ../source/extensions/isaacsim.robot.policy.examples/isaacsim/robot/policy/examples/interactive/humanoid/eye_profile_recovery.py
 [hud]: https://github.com/soheilAppear/IsaacSim-HumanoidBehavior/blob/3c39c5373f1b7bbcbeb05c23174db4e728430df5/source/extensions/isaacsim.robot.policy.examples/isaacsim/robot/policy/examples/interactive/humanoid/facial_controls_scene.py#L462-L632

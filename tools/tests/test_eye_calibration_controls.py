@@ -563,6 +563,98 @@ class TestEyeCalibrationControls(unittest.TestCase):
         self.assertAlmostEqual(result["summary"]["blink_reference"], 0.75)
         self.assertGreater(result["overrides"]["squint_max_eye_closure"], 0.30)
 
+    def test_successful_fit_paths_reject_a_turn_during_blink_onset(self) -> None:
+        saved = CALIBRATION.fit_eye_calibration(captures())["overrides"]  # Known good profile for refresh.
+        original = copy.deepcopy(saved)  # A rejected refresh must leave the working settings intact.
+        for side in ("left", "right"):  # Both turn directions take priority over a squint.
+            for pulse in ("held", "peak"):  # A single crossing can also seed continuing confirmation.
+                measured = captures()  # Keep all deliberate gestures well separated.
+                rows = [values("neutral") for _ in range(120)]  # Six seconds sampled at 20 Hz.
+                rows[15:21] = [values(f"{side}_wink") for _ in range(6)]  # Six packets span 0.25 s.
+                if pulse == "peak":  # Drop below start but stay above release with sufficient asymmetry.
+                    left, right = (0.35, 0.08) if side == "left" else (0.02, 0.24)  # Match the active side.
+                    for row in rows[16:21]:  # Only the first observation crosses the activation gate.
+                        row.update(EyesClosedL=left, EyesClosedR=right)  # Retain a continuing turn candidate.
+                rows[21:24] = [values("blink") for _ in range(3)]  # Valid bilateral closure, then reopening.
+                measured["blink"] = rows  # Do not let the bilateral peak hide the preceding unilateral onset.
+                for refresh in (False, True):  # Newly fitted and retained wink predicates must both pass.
+                    with self.subTest(side=side, pulse=pulse, refresh=refresh):
+                        with self.assertRaises(CALIBRATION.EyeCalibrationError) as error:
+                            if refresh:  # No new wink samples are required for a three-phase refresh.
+                                CALIBRATION.fit_squint_calibration(measured, saved)
+                            else:  # Both turn thresholds are newly fitted from clean deliberate winks.
+                                CALIBRATION.fit_eye_calibration(measured)
+                        self.assertEqual(error.exception.phase, "blink")  # Direct the user to the failed phase.
+                        self.assertIn(side, str(error.exception))  # Identify the unintended turn in diagnostics.
+                        self.assertNotIn("validated_wink_overrides", error.exception.summary)  # No partial install.
+        self.assertEqual(saved, original)  # Retained wink settings remain unchanged.
+
+    def test_negative_examples_include_neutral_and_the_other_wink(self) -> None:
+        saved = CALIBRATION.fit_eye_calibration(captures())["overrides"]  # Use independent refresh thresholds.
+        for side, opposite in (("left", "right_wink"), ("right", "left_wink")):  # Check both directions.
+            for phase in ("neutral", opposite):  # Neither prompt can safely start this turn.
+                measured = captures()  # One outlier leaves the fitted quantiles essentially unchanged.
+                measured[phase][40] = values(f"{side}_wink")  # Preserve the original negative evidence.
+                with self.subTest(side=side, phase=phase, mode="full"):  # Identify the conflicting gesture.
+                    with self.assertRaises(CALIBRATION.EyeCalibrationError) as err:
+                        CALIBRATION.fit_eye_calibration(measured)  # A clean squint cannot validate this wink.
+                    self.assertEqual(err.exception.phase, phase)  # Report the contaminated prompt.
+                    self.assertNotIn("validated_wink_overrides", err.exception.summary)  # No fallback.
+                if phase == "neutral":  # Refresh includes neutral but has no new deliberate wink prompts.
+                    with self.subTest(side=side, phase=phase, mode="refresh"):  # Exercise either retained gate.
+                        with self.assertRaises(CALIBRATION.EyeCalibrationError) as err:
+                            CALIBRATION.fit_squint_calibration(measured, saved)  # Check the retained settings too.
+                        self.assertEqual(err.exception.phase, phase)  # A tail spike can evade neutral p95.
+
+    def test_excluded_bilateral_samples_cannot_hide_a_wink(self) -> None:
+        measured = captures()  # This profile tolerates substantial left closure during a right wink.
+        for row in measured["left_wink"]:  # Keep deliberate left closure well above that opposite-eye limit.
+            row.update(EyesClosedL=0.95, EyesClosedR=0.08)
+        for row in measured["right_wink"]:  # The right wink can look like a bilateral blink to the outlier filter.
+            row.update(EyesClosedL=0.70, EyesClosedR=0.85)
+        saved = CALIBRATION.fit_eye_calibration(measured)["overrides"]  # Both deliberate holds qualify.
+        measured["neutral"][10] = measured["right_wink"][0].copy()  # A high bilateral row excluded from fitting.
+        for refresh in (False, True):  # Both fit modes must inspect the original measurement.
+            with self.subTest(refresh=refresh):  # Keep both modes independently diagnosable.
+                with self.assertRaises(CALIBRATION.EyeCalibrationError) as err:
+                    if refresh:  # Recheck the saved high opposite-eye limit.
+                        CALIBRATION.fit_squint_calibration(measured, saved)
+                    else:  # The same deliberate winks yield the same high limit.
+                        CALIBRATION.fit_eye_calibration(measured)
+                self.assertEqual(err.exception.phase, "neutral")  # The raw negative invalidates the fit.
+                self.assertEqual(err.exception.summary["blink_excluded_counts"]["neutral"], 1)  # Excluded row.
+
+    def test_asymmetric_blink_transition_without_a_wink_is_still_valid(self) -> None:
+        measured = captures()  # Ordinary blinks include small differences between eyes.
+        saved = CALIBRATION.fit_eye_calibration(measured)["overrides"]  # Reference for both fit paths.
+        measured["blink"][19].update(EyesClosedL=0.08, EyesClosedR=0.26)  # Too little difference to turn.
+        measured["blink"][24].update(EyesClosedL=0.53, EyesClosedR=0.18)  # Opposite eye exceeds its gate.
+        full = CALIBRATION.fit_eye_calibration(measured)  # Strong closure alone must not invalidate the fit.
+        refreshed = CALIBRATION.fit_squint_calibration(measured, saved)  # Keep accepted wink settings.
+        self.assertEqual(full["overrides"], saved)  # Correctly separated blinks leave thresholds unchanged.
+        self.assertEqual(refreshed["overrides"], saved)  # The retained predicate uses the same full checks.
+
+    def test_guided_blink_conflict_discards_rows_and_publishes_no_profile(self) -> None:
+        saved = CALIBRATION.fit_eye_calibration(captures())["overrides"]  # Exercise retained and new thresholds.
+        for retained, side in ((None, "left"), (saved, "right")):  # Cover both guided completion paths.
+            self.session.start(now_s=self.now, retained_overrides=retained)  # Explicitly start each session.
+            for _ in range(1000):  # Allow the full five-phase session to finish at 20 Hz.
+                changes = {}  # Follow each ordinary prompt outside the blink window.
+                if self.session.status()["phase"] == "blink":  # Introduce one asymmetric onset.
+                    index = len(self.session._captures["blink"])  # Do not count preparation samples.
+                    pose = "blink" if 21 <= index < 24 else "neutral"  # Close both eyes and reopen.
+                    if 15 <= index < 21:  # Six consecutive observations span the 250 ms before closure.
+                        pose = f"{side}_wink"  # A turn could confirm before ordinary blink suppression.
+                    changes["weights"] = values(pose)  # Keep all other eye samples valid.
+                status = self.tick(changes=changes)  # Run the same update used by the host.
+                if not self.session.active:  # Inspect the terminal status before starting a refresh.
+                    break
+            self.assertEqual((status["state"], status["failure_phase"]), ("failed", "blink"))  # Direct feedback.
+            self.assertEqual(status["issue"], "blink_samples")  # Existing HUD requests ordinary bilateral blinks.
+            self.assertIsNone(status["result"])  # No unsafe full profile reaches the host.
+            self.assertNotIn("validated_wink_overrides", status["summary"])  # No partial wink publication.
+            self.assertFalse(self.session._captures or self.session._capture_times)  # Release raw observations.
+
     def test_guided_capture_retains_two_brief_blinks_at_sixty_hz(self) -> None:
         previous = CALIBRATION.fit_eye_calibration(captures())["overrides"]
         for profile, repeat_peak in ((None, False), (previous, False), (None, True)):

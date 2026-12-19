@@ -206,8 +206,8 @@ class EyeGazeTracker:
         A failed query blocks selection instead of allowing a hidden button
         through an object. Nonphysical gaze panels are absent from the query.
         """
-        _, distance, _ = self._raycast(origin, direction)
-        return 0.0 if self._raycast_error_logged else distance
+        hit = self._raycast(origin, direction)  # Ask physics on every check, including after a previous error.
+        return 0.0 if hit is None else hit[1]  # Block a failed query. A successful miss has no distance limit.
 
     def _describe_input_devices(self) -> str:
         """One-line inventory of the session's XR input devices for the missing-eye-device warning.
@@ -344,12 +344,17 @@ class EyeGazeTracker:
 
     # --------------------------------------------------------------- raycast
 
-    def _raycast(self, origin: Gf.Vec3d, direction: Gf.Vec3d):
+    def _raycast(
+        self, origin: Gf.Vec3d, direction: Gf.Vec3d
+    ) -> tuple[Gf.Vec3d | None, float | None, str | None] | None:
         """Select the closest non-robot collider from an all-hit scene query.
 
         Cast from the eye, not 35 cm in front of it. Filtering every returned hit
         preserves nearby objects and works through multiple self-colliders without
         advancing the ray into or through a valid target. Results are not sorted.
+
+        Return None if the query fails. A successful query with no eligible
+        colliders returns (None, None, None), so a clear ray can be used again.
         """
         best = (None, None, None)
 
@@ -380,8 +385,9 @@ class EyeGazeTracker:
             query = get_physics_scene_query_interface()
             query.raycast_all(tuple(origin), tuple(direction), self._max_distance, on_hit, False)
         except Exception as error:
-            self._warn_raycast_broken_once(error)
-        return best
+            self._warn_raycast_broken_once(error)  # Throttle logs independently of the current query result.
+            return None  # Discard partial hits because a closer obstruction might have been missed.
+        return best  # A complete query supplies a clear ray or the closest eligible hit.
 
     def _warn_raycast_broken_once(self, error: Exception) -> None:
         """Surface a broken scene-query API once instead of failing silently forever."""
@@ -389,8 +395,8 @@ class EyeGazeTracker:
             return
         self._raycast_error_logged = True
         carb.log_warn(
-            f"EyeGazeTracker: gaze raycast failed ({error!r}) — collision info (hit marker, "
-            "box highlight, gaze_hit_* columns) is disabled until this is fixed"
+            f"EyeGazeTracker: gaze raycast failed ({error!r}). Discarding this result. "
+            "Control selection requires a successful query. Future queries will retry automatically."
         )
 
     def _decode_hit_path(self, hit) -> str | None:
@@ -669,7 +675,8 @@ class EyeGazeTracker:
             self._next_update_time += periods * self._update_period
 
         origin, direction = ray
-        hit_position, hit_distance, hit_path = self._raycast(origin, direction)
+        hit = self._raycast(origin, direction)  # Rendering shares the query code with control selection.
+        hit_position, hit_distance, hit_path = hit if hit is not None else (None, None, None)  # Clear failed hits.
         hit_valid = hit_position is not None
 
         self.latest = GazeSample(

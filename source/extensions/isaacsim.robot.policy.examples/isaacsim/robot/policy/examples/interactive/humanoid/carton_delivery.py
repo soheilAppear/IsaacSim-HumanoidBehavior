@@ -24,8 +24,8 @@ class CartonDelivery:
     """Track one identified carton from supported lift to a stable, released placement.
 
     All positions are world-space carton centers in meters. The destination height
-    is the deck height plus half the upright carton height. The two half extents
-    specify how far the *center* can move while the footprint still fits on the pad.
+    is the deck height plus half the upright carton height. Half extents bound
+    the center. For a rotating carton, check edge clearance with ``fits_on_pad``.
     Supply simulation step durations, so pausing Isaac also pauses the task clock.
     """
 

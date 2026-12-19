@@ -7882,8 +7882,6 @@ class HumanoidExample(BaseSample):
 
     def _reset_gesture_locomotion(self, *, reason: str = "control_reset") -> None:
         """Require a new deliberate gesture after resets, recentering, or faults."""
-        if self._facial_input is not None:
-            self._facial_input.reset(reason=reason)
         # Stopping must precede optional visual/scene updates, which can fail
         # during stage teardown without leaving a previous command alive.
         if self._gesture_locomotion_enabled or self._gaze_walking_enabled:
@@ -7891,6 +7889,11 @@ class HumanoidExample(BaseSample):
                 command = getattr(self, name, None)
                 if command is not None:
                     command[:] = 0.0
+        if self._facial_input is not None:  # FACE reset also updates the HUD after disarming.
+            try:
+                self._facial_input.reset(reason=reason)  # Stop may already have invalidated the toggle's USD handles.
+            except Exception as error:  # Keep the original fault latched and let the walking guard pause the timeline.
+                self._log_physics_step_error("facial reset", error)
         self._gaze_locomotion.reset()
         self._hybrid_locomotion.reset()
         self._hybrid_controller_velocity = (0.0, 0.0, 0.0)

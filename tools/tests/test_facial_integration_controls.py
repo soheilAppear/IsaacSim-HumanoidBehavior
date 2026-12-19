@@ -2184,6 +2184,59 @@ class TestFacialIntegrationControls(unittest.TestCase):
                 )
                 self.ex._gaze_controls.update_face_toggle.assert_called_with(False, 0.0)
 
+    def test_invalid_face_toggle_cannot_interrupt_timeline_stop(self) -> None:
+        """Discard intent before touching the HUD, even when Stop invalidates its USD handles."""
+        self.activate(JawDrop=0.9)  # Start with a real, nonzero facial command.
+        self.ex._base_command[:] = 0.2  # Populate the filtered command separately.
+        self.ex._keyboard_command[:] = 0.1  # Also cover the alternate input buffer.
+        at_toggle = []  # Record ordering independently of any later emergency cleanup.
+        failure = RuntimeError("Expired USD face toggle")  # Model an invalid handle during scene teardown.
+
+        def broken_toggle(enabled: bool, progress: float) -> None:
+            """Capture the actual buffers at the failing display call."""
+            buffers = (self.ex._base_command, self.ex._keyboard_command, self.ex._controller_command)
+            at_toggle.append(tuple(bool(buffer.any()) for buffer in buffers))  # Snapshot before the exception.
+            raise failure  # The remaining timeline cleanup must still run.
+
+        self.ex._gaze_controls.update_face_toggle.side_effect = broken_toggle  # Fail only the reset display.
+        timeline = types.SimpleNamespace(TimelineEventType=types.SimpleNamespace(PAUSE=2, STOP=1))
+        with patch.object(HUMANOID, "import_module", return_value=timeline):  # Drive the real Stop callback.
+            self.ex._on_navigation_timeline_event(types.SimpleNamespace(type=1))
+        self.assertEqual(at_toggle, [(False, False, False)])  # No prior velocity reaches the failed HUD update.
+        self.assert_zero_buffers()  # Later cleanup must leave all buffers clear.
+        self.assertFalse(self.ex._facial_input.enabled)  # Require explicit rearming.
+        self.ex.g1.invalidate_physics_state.assert_called_once()  # Stop must still discard the physics views.
+        self.ex._log_physics_step_error.assert_any_call("facial reset", failure)  # Retain the specific exception.
+
+    def test_invalid_face_toggle_preserves_walking_fault_and_pause(self) -> None:
+        """Both walking guards must pause the timeline despite a secondary HUD failure."""
+        for guard, reason in (("balance", "walking balance lost"), ("velocity", "walking did not follow")):
+            with self.subTest(guard=guard):
+                self.setUp()  # Each fault must latch and disarm an independently running robot.
+                self.activate(JawDrop=0.9)  # Exercise the real FACE reset with active input.
+                self.ex._base_command[:] = self.ex._controller_command  # Retain filtered intent until reset.
+                failure = RuntimeError("Expired USD face toggle")  # Keep this distinct from the guard fault.
+                self.ex._gaze_controls.update_face_toggle.side_effect = failure  # Fail only the presentation step.
+                self.ex._pause_faulted_articulation = types.MethodType(
+                    HUMANOID.HumanoidExample._pause_faulted_articulation, self.ex  # Run the production pause path.
+                )
+                timeline = Mock()  # Observe the actual pause request at the Kit boundary.
+                timeline.is_playing.return_value = True  # A running simulation must be paused.
+                module = types.SimpleNamespace(get_timeline_interface=lambda: timeline)
+                with patch.object(HUMANOID, "import_module", return_value=module):
+                    if guard == "balance":  # Trigger a fall using a low pelvis with an upright orientation.
+                        self.ex.g1.robot.get_world_poses.return_value = (Array([[0, 0, 0.3]]), Array([[1, 0, 0, 0]]))
+                        healthy = self.ex._check_gesture_balance()
+                    else:  # Cross the runaway-speed dwell threshold without requiring a foot reader.
+                        self.ex.g1.robot.get_velocities.return_value = (Array([[2, 0, 0]]), Array([[0, 0, 0]]))
+                        healthy = self.ex._check_gesture_motion(0.25, self.ex._base_command)
+                self.assertFalse(healthy)  # A failed guard must stop the physics callback.
+                timeline.pause.assert_called_once()  # The display failure cannot skip the pause.
+                self.assertTrue(self.ex._articulation_health_fault.startswith(reason))  # Keep the original fault.
+                self.ex._log_physics_step_error.assert_any_call("facial reset", failure)  # Log the secondary failure.
+                self.assertFalse(self.ex._facial_input.enabled)  # A new session must rearm FACE.
+                self.assert_zero_buffers()  # A paused robot must not retain a pending movement.
+
     def test_close_releases_receiver_and_forgets_sample(self) -> None:
         self.activate(JawDrop=0.9)
         self.ex._facial_input.close()
