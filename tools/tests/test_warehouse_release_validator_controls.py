@@ -2,6 +2,7 @@
 
 """Replay the native release fixture through the real observer without starting Kit."""
 
+import io  # Capture CLI errors without starting a native application.
 import json  # Check the aggregate report survives strict JSON serialization.
 import sys  # Limit the tools import path to this validator.
 import unittest  # Use the existing offline control suite.
@@ -9,9 +10,11 @@ from pathlib import Path  # Resolve imports independently of the launch director
 from unittest.mock import patch  # Restore the test runner's search path.
 
 import test_warehouse_delivery_controls as warehouse  # Reuse its isolated USD stage and controller dependencies.
+from humanoid_test_support import FACIAL_INPUT, FACIAL_LOCOMOTION  # Use the actual FACE sample and recognizer.
 
 with patch.object(sys, "path", [str(Path(__file__).resolve().parents[1]), *sys.path]):
     import validate_warehouse_delivery as validator  # No native application imports at module scope.
+    from gesture_lab.runtime.carry_eye_study import CarryEyeStudy  # Same observer study, without startup imports.
 
 
 class TestWarehouseReleaseValidator(unittest.TestCase):
@@ -27,6 +30,8 @@ class TestWarehouseReleaseValidator(unittest.TestCase):
         )
         self.observer.host = self.proxy  # The independent host must never receive synthetic contacts.
         self.addCleanup(setattr, self.observer, "host", self.fixture.host)  # Restore before observer cleanup.
+        self.eyes = None  # Ordinary replay tests continue to run without any eye study.
+        self.clock = 0.0  # Keep one simulated eye clock across the two rounds.
 
     def _tick(self, position: tuple, held: bool, dt: float) -> None:
         """Mirror native order zero input followed by order one observation."""
@@ -34,13 +39,30 @@ class TestWarehouseReleaseValidator(unittest.TestCase):
         sign = self.observer.markers.update.call_args.kwargs.get("hint") or "none"  # Inspect actual sign requests.
         self.proxy.observe(self.observer.task.elapsed_s, status, sign)  # Repeated polls must not earn time.
         self.proxy.drive(dt, held, position)  # Use the real contact monitor, including dwell and signal loss.
+        if self.eyes is not None:
+            self.clock += dt  # Supply a poll even between fresh 25 Hz pairs.
+            self.eyes.tick(self.observer.eye_study, self.clock, dt)  # Produce isolated FACE evidence before scoring.
         self.fixture.host._get_object_world_pose.return_value = (position, warehouse.Gf.Quatd(1))  # Upright.
         self.observer.update(dt)  # Run the observer's own contact aggregation and scoring code.
 
     def test_two_rounds_require_both_blocks_and_a_new_settle(self) -> None:
+        self._two_rounds()  # Verify the release-only path still works with no FACE study.
+
+    def test_eye_preview_reverses_dropout_without_changing_release(self) -> None:
+        self.eyes = validator._EyeReplay(FACIAL_LOCOMOTION, FACIAL_INPUT.FaceTrackingSample)  # No device.
+        self.observer.eye_study = CarryEyeStudy()  # Attach once and require normal observer reset between trials.
+        self._two_rounds()  # Exercise fresh and cached eyes alongside both contact failures.
+        self.assertFalse(self.observer.status()["carry_eyes"]["rows"])  # A reset clears the prior round.
+
+    def _two_rounds(self) -> None:
+        """Keep release verification identical with and without the extra preview."""
         start, end = self.observer.task.pickup_center, self.observer.task.target_center  # Use the authored geometry.
         for number, dt in enumerate((0.005, 0.01), 1):  # Exercise nonintegral 30 Hz sampling at both rates.
             result = self.proxy.begin(number)  # Keep each round's observations distinct.
+            if self.eyes is not None:
+                duration = self.eyes.schedule(self.clock, drop=number == 2)  # Second free squint loses its ray.
+                for _ in range(round(duration / dt)):
+                    self._tick(start, False, dt)  # Both palms remain empty throughout the initial preview.
             for _ in range(32):
                 self._tick(start, True, dt)  # Cross the opposed-contact dwell at the pickup shelf.
             self.assertTrue(self.proxy._bimanual_grasp_result.contact_supported)  # Confirm genuine qualification.
@@ -51,6 +73,10 @@ class TestWarehouseReleaseValidator(unittest.TestCase):
                     point = tuple(a + (b - a) * i / 400 for a, b in zip(current, target, strict=True))
                     self._tick(point, True, dt)  # Traverse using bounded supported displacements.
                 current = target  # Continue from the last supported position.
+                if self.eyes is not None and target == (*start[:2], high):
+                    duration = self.eyes.schedule(self.clock, drop=number == 1)  # Reverse the supported condition.
+                    for _ in range(round(duration / dt)):
+                        self._tick(current, True, dt)  # Both palms support the lifted carton.
             for _ in range(20):
                 self._tick(end, True, dt)  # Complete the set-down before removing support.
             for _ in range(int(3 / dt)):
@@ -69,6 +95,11 @@ class TestWarehouseReleaseValidator(unittest.TestCase):
             self.assertNotIn("point_world", json.dumps(result, allow_nan=False))  # No raw contact payloads.
             self.assertEqual(self.fixture.host._latest_hand_contacts, {"left": [], "right": []})  # No host mutation.
             self.assertFalse(self.fixture.host._bimanual_grasp_result.contact_supported)  # No support leakage.
+            if self.eyes is not None:
+                score = self.observer.status()["carry_eyes"]  # Use the mission's final aggregate.
+                self.eyes.verify(score, number)  # Require independent Forward recognition with or without the ray.
+                with self.assertRaisesRegex(RuntimeError, "Wrong ray count"):
+                    self.eyes.verify(score, 3 - number)  # Swapping the round labels must fail the validator.
             self.observer.reset()  # Preserve the best score while resetting the observation clock.
 
     def test_reject_stale_sign_reused_settling_and_false_clearance(self) -> None:
@@ -85,3 +116,13 @@ class TestWarehouseReleaseValidator(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "reused time"):
             self.proxy.observe(0.3, state, "none")  # The first healthy observation must start at zero.
         self.assertFalse(result["passed"])  # No failed check can set a success flag.
+
+    def test_check_eyes_requires_release_before_native_startup(self) -> None:
+        args = ["validate_warehouse_delivery.py", "--output-dir", ".", "--check-eyes"]  # Omit the required switch.
+        errors = io.StringIO()  # Check that the CLI explains the exact dependency.
+        blocked = patch.dict(sys.modules, isaacsim=None)  # Fail safely on an unexpected native import.
+        with patch.object(sys, "argv", args), patch.object(sys, "stderr", errors), blocked:
+            with self.assertRaises(SystemExit) as refused:
+                validator.main()  # Parser rejection must precede any import of the native application.
+        self.assertEqual(refused.exception.code, 2)  # Standard invalid-option exit status.
+        self.assertIn("--check-eyes requires --check-release", errors.getvalue())

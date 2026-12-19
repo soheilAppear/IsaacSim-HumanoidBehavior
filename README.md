@@ -25,6 +25,8 @@ operating the project does not require building the whole simulator.
 [Gaze and squint walkthrough](docs/gaze-and-squint.md) ·
 [Ten-cue headset check](docs/gesture-study.md) ·
 [Calibration timing experiment](docs/hold-audit.md) ·
+[Eye and mouth timing](docs/split-timing.md) ·
+[Gaze while carrying](docs/carry-eye-study.md) ·
 [Turn verification and timing results](docs/turn-verification.md) ·
 [Squint and wink experiments](docs/gesture-lab.md) ·
 [Gesture practice and retries](docs/gesture-recovery.md) ·
@@ -50,12 +52,24 @@ before it. The robot stays anchored. Use one of these starting points.
 | See both decisions on a single scripted squint | `python -B tools/run_eye_study.py --demo --verify-turns --html output/eye_study/paired.html` |
 | Repeat a missed command with a previously successful control | `python -B tools/run_eye_study.py --demo --verify-turns --follow-up --html output/eye_study/retest.html` |
 | Compare identical samples in two orders | `python -B tools/run_eye_study.py --audit-holds --html output/eye_study/holds.html` |
+| Check for a premature Forward or turn when mouth packets arrive late | `python -B tools/run_eye_study.py --audit-split --html output/eye_study/split.html` |
+| Compare gaze loss during a squint with the preceding rest, with and without hand support | `python -B tools/run_eye_study.py --carry-demo --html output/eye_study/carry-demo.html` |
 | Measure missed winks and false turns at eight rates | `python -B tools/run_eye_study.py --compare-turns --html output/eye_study/turns.html` |
 | Vary the closure of one eye at a time | `python -B tools/run_eye_study.py --map-closures --html output/eye_study/closures.html` |
 | Guided practice after [VR setup](#start-the-humanoid-in-preview) | `.\tools\launch_gesture_study.bat` |
 | Compare on the same headset packets in anchored preview | `.\tools\launch_gesture_study.bat --verify-turns` |
 | Include a separately scored [follow-up](docs/gesture-study.md#optional-follow-up) | `.\tools\launch_gesture_study.bat --verify-turns --follow-up` |
 | Inspect the completed exercise while the scene is still open | `python -B tools/run_eye_study.py --live` |
+
+**Why could a short squint start Forward?** A mouth packet could complete
+the face at 350 ms even though the last qualifying eyes were observed at
+300 ms. FACE now measures both ends of the hold on the eye clock. It still
+waits for the selected face coverage before acting. The
+[packet timing audit](docs/split-timing.md) went from **724/768 to 768/768**
+scripted cases correct. All 44 premature actions involved a delayed final
+mouth update. All 432 qualifying gestures kept their expected timing.
+The guided report also counts later full-face updates and shows the largest
+observed gap. That interval depends on local polling.
 
 **Why can calibration pass while a wink does nothing?** At 20 Hz, four
 consecutive strong samples span just 150 ms. A gesture can look strong
@@ -107,9 +121,10 @@ and older profiles that could trigger Forward or a turn at carrying rest.
 On direction changes, the old gaze or FACE command now brakes to zero
 before the opposite direction accelerates. An eye update that conflicts
 with an active facial command stops it even when the mouth update arrives later.
-**1,713 offline humanoid tests and 119 EEG tests passed locally.**
+**1,769 offline humanoid tests and 119 EEG tests passed locally.**
 Scripted Isaac Sim 6.1 checks covered the guided study, six facial walking
-directions, four gaze directions and two carton deliveries. Headset fit,
+directions, four gaze directions, six [split-packet checks](docs/split-timing.md#check-in-isaac-sim)
+and two carton deliveries. Headset fit,
 real expression accuracy and physical grasp quality still need direct checks.
 
 <details>
@@ -142,6 +157,14 @@ show why a single successful trial can miss intermittent errors.
 side by side. Silent, **1× wall-clock speed**; cuts separate the four demonstrations.
 
 ## Warehouse delivery challenge
+
+The optional [delivery eye check](docs/carry-eye-study.md) compares gaze
+availability during relaxed and tightened eyes, first with clear hands and
+then with confirmed two-palm support. Run `.\tools\launch_carry_check.bat`
+for an anchored input check. The ordinary delivery launcher keeps the observer
+off. In two scripted Isaac Sim rounds the observer recovered the programmed
+loss in opposite hand conditions. All four squints previewed Forward, including
+both without a gaze ray. No live wearer effect has been measured.
 
 Pick up one marked carton with both hands, carry it to the left rack, and set it down inside the cyan bay. The same route works as a repeatable shelf-replenishment task for gaze, face, or joystick locomotion. Timing starts when the carton lifts clear of the pickup shelf.
 

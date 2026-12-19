@@ -36,6 +36,7 @@ from isaacsim.robot.policy.examples.interactive.humanoid.eye_calibration import 
     calibration_profile_mismatch,
 )
 from isaacsim.robot.policy.examples.interactive.humanoid.eye_retry import EyeRetryCoach  # Advisory preview only.
+from isaacsim.robot.policy.examples.interactive.humanoid.eye_packet_timing import EyePacketTiming
 from isaacsim.robot.policy.examples.interactive.humanoid.eye_study import EyeStudy  # Scores published previews.
 from isaacsim.robot.policy.examples.interactive.humanoid.facial_locomotion import (
     FacialLocomotion,
@@ -194,6 +195,7 @@ class FacialLocomotionIntegration:
         self._eye_profile = None
         self._winks_updated = False
         self.controller = FacialLocomotion(self._load_calibration_profile(config))
+        self._study_timing: EyePacketTiming | None = None  # Count packet alignment only in an opt-in exercise.
         self._study: EyeStudy | None = None  # No schedule or observations until FACE owns an anchored tick.
         self._study_config = None  # A changed profile cannot inherit a partial score.
         self._study_original = None  # Only an explicitly verified, anchored study needs another recognizer.
@@ -554,6 +556,7 @@ class FacialLocomotionIntegration:
         if not eligible or gaze.control_mode != "hold":  # Cues must yield to brakes, XR loss and calibration.
             if self._study is not None:  # Do not start a study while the input is unavailable.
                 self._study.interrupt(diagnostics["blocker"] if not eligible else "gaze_mode")
+                self._study_timing.finish()  # Remove pending times immediately when the study is interrupted.
             self._study_original = None  # No background comparison after an interruption.
             return
         if self._study is None:  # Create a schedule only on a valid FACE tick.
@@ -563,6 +566,7 @@ class FacialLocomotionIntegration:
                 compare_original=config.verify_turns,  # Compare on exactly the same receiver packets.
                 follow_up=config.verify_turns and self._follow_up,  # Never alter ordinary preview or walking.
             )
+            self._study_timing = EyePacketTiming()  # Start on the first eligible FACE observation.
             self._study_config = (config, gaze)  # The immutable pair identifies these preview settings.
             if config.verify_turns:  # The reference differs only in how it confirms disputed turns.
                 self._study_original = FacialLocomotion(replace(config, verify_turns=False))  # Preview only.
@@ -579,11 +583,14 @@ class FacialLocomotionIntegration:
                     linear_speed_m_s=0.0,  # Only the displayed preview was dispatched.
                     yaw_speed_rad_s=0.0,  # There is no motion sink for the comparison.
                 )
+        if self._study.phase not in ("complete", "interrupted"):  # Never poll or record after the results page.
+            self._study_timing.observe(self.sample, now_s)  # Count once, even when two controllers see this input.
         self._study.observe(  # The prompt is never an input to facial recognition.
             self.controller.command, diagnostics, now_s, self._eye_sequence(), self._practice_tracking[0],
             original=original,  # The second decision goes exclusively to the scorer.
         )
         if self._study.phase in ("complete", "interrupted"):  # Retain aggregates alone after the exercise.
+            self._study_timing.finish()  # Preserve counts only, including any optional repeat trials.
             self._study_original = None  # A completed run must not keep processing a wearer's gestures.
         diagnostics["study_cue"] = self._study.cue  # Change only the phase label after scoring.
 
@@ -602,7 +609,13 @@ class FacialLocomotionIntegration:
         return self._retry_coach.observe(self.controller.command, diagnostics, now_s, self._eye_sequence())["hint"]
 
     def _show_eye_diagnostics(
-        self, now_s: float, button_progress: float = 0.0, *, practice_event: str | None = None, dt: float | None = None
+        self,
+        now_s: float,
+        button_progress: float = 0.0,
+        *,
+        practice_event: str | None = None,
+        dt: float | None = None,
+        ray_present: bool = False,  # Existing receiver observation only. Never read gaze a second time.
     ) -> None:
         """Display current validated signals and the guided phase using existing samples."""
         diagnostics = self.controller.recognition_diagnostics(self.sample, now_s=now_s)
@@ -643,6 +656,23 @@ class FacialLocomotionIntegration:
             diagnostics["blocker"] = "disabled"
         else:
             can_observe = practice_event == "face"  # Skip toggles and other display-only ticks.
+        delivery = getattr(self.host, "_delivery_challenge", None)  # Available only in the opt-in shelf task.
+        if can_observe and getattr(delivery, "eye_study", None) is not None:
+            config = self.controller.config  # Keep the actual configured markers and mode.
+            if config.forward_gesture == "squint" and config.control_mode == "hold" and config.squint_enabled:
+                try:
+                    delivery.eye_study.offer(  # The hand observer joins this single result later in the same tick.
+                        self.controller.command,  # Preserve the production action, including a competing turn.
+                        diagnostics,  # Read already validated bars before adding any guidance text.
+                        now_s,  # Use FACE's clock, independent of physics simulation speed.
+                        self.sample.eye_sequence,  # Mouth-only completions cannot inflate eye coverage.
+                        ray_present,  # A missing ray is an observation, never a movement instruction.
+                        preview=config.preview,  # Keep preview and walking measurements distinct.
+                        profile_token=id(self.controller),  # Never pool two fits or expose the identifier.
+                    )
+                except Exception as error:  # Optional analysis cannot block or override a published command.
+                    delivery.eye_study = None  # Keep the ordinary delivery active after a measurement failure.
+                    carb.log_warn(f"Delivery eye comparison stopped ({type(error).__name__})")  # No sensor data.
         practice = practice_event is not None and self._practice_enabled()  # Include interrupted practice ticks.
         if self._study_requested and practice_event == "face":  # Never collect while another input owns the body.
             self._update_study(diagnostics, now_s, practice and can_observe, dt)  # Read-only, after dispatch.
@@ -692,6 +722,7 @@ class FacialLocomotionIntegration:
         self.enabled = False
         self.controller.reset()
         self._retry_coach = None  # Clear any previous hint on timeline changes and recentering.
+        self._study_timing = None  # Discard timing on the same boundary as the exercise.
         self._study = None  # A reset discards all trial history, including a finished score.
         self._study_config = None  # Do not retain a previous session's settings.
         self._study_original = None  # Drop comparison history on scene resets too.
@@ -721,9 +752,11 @@ class FacialLocomotionIntegration:
         self._retry_coach = None  # Disarming, stick overrides and calibration all end a retry.
         self._study_original = None  # Start the comparison from the same disarmed state as the visible preview.
         if enabled:  # A deliberate restart creates a separate run with a new order.
+            self._study_timing = None  # New FACE activation, new observation window.
             self._study = None  # Never mix two activations.
             self._study_config = None  # Capture settings only after the next valid packet.
         elif self._study is not None:  # Leave completed results readable after FACE OFF until reset.
+            self._study_timing.finish()  # Never carry a pending pair through a handoff.
             self._study.interrupt("disarmed")  # Incomplete checks cannot resume across an ownership change.
         if enabled or self.calibration.active:  # Retain a handoff until the next exercise begins.
             self._practice_events.clear()  # A new session cannot inherit the last session's diagnosis.
@@ -948,7 +981,9 @@ class FacialLocomotionIntegration:
         host._gaze_controls.update_facial(
             command, forward_gesture=self.controller.config.forward_gesture
         )
-        self._show_eye_diagnostics(now, button_progress, practice_event="face", dt=dt)  # Match both preview clocks.
+        self._show_eye_diagnostics(
+            now, button_progress, practice_event="face", dt=dt, ray_present=ray is not None
+        )  # Both optional observers receive the existing dispatch without another receiver or tracker read.
         if command.activated_action is not None:
             carb.log_info(
                 f"Facial walking: {command.detail} (selection {command.activation_count})"
@@ -967,7 +1002,13 @@ class FacialLocomotionIntegration:
             "retry_coach": self._retry_coach.status() if self._retry_coach else None,  # Never advance on status reads.
             "verify_turns": self.controller.config.verify_turns,  # Distinguish optional and ordinary preview.
             "practice_study": (  # Include the original run's method even if a later fit changed the controller.
-                {**self._study.status(), "verify_turns": self._study_config[0].verify_turns} if self._study else None
+                {
+                    **self._study.status(),  # Keep the ten trial scores independent of timing diagnostics.
+                    "verify_turns": self._study_config[0].verify_turns,  # Preserve the original method.
+                    "packet_timing": self._study_timing.status(),  # Expose only counts and the largest delay.
+                }
+                if self._study
+                else None
             ),
             "practice_events": [  # Copy entries so callers cannot corrupt the retained in-memory explanation.
                 {"elapsed_ms": elapsed, **entry} for elapsed, entry in self._practice_events

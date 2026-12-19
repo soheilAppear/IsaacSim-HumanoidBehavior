@@ -13,17 +13,45 @@ from pathlib import Path  # Create an HTML report only when explicitly requested
 from gesture_lab.study_report import render  # Export only whitelisted counts, decisions and relative timings.
 
 
-def _live_study() -> dict:
+def _live_study(*, carry: bool = False) -> dict:
     """Ask the project's existing local Kit helper for the study summary alone."""
     import kit_exec  # Neither the demo nor an archived validation needs a running simulator.
 
     output = io.StringIO()  # Capture just the response to a fixed read-only expression.
     code = "import json; print(json.dumps(EX.facial_locomotion_status().get('practice_study')))"
+    if carry:  # Neither the output filename nor any other user input enters the remote expression.
+        code = "import json; print(json.dumps(EX.delivery_challenge_status().get('carry_eyes')))"
     with redirect_stdout(output), redirect_stderr(io.StringIO()):  # Keep raw helper errors out of the report.
         status = kit_exec.execute(code, kit_exec.DEFAULT_HOST, kit_exec.DEFAULT_PORT, 5.0)  # Loopback only.
     if status:  # Never fall back to a synthetic result on connection or evaluation failure.
         raise ValueError("Could not read the running humanoid. Check the local Isaac session and study launcher.")
-    return json.loads(output.getvalue())  # The renderer rejects absent and unfinished runs.
+    study = json.loads(output.getvalue())  # The renderer validates the requested schema before writing.
+    if carry and study is None:  # Do not mistake a disabled observer for an empty cohort.
+        raise ValueError("No delivery eye check is active. Start launch_carry_check.bat and load the delivery.")
+    return study  # A live delivery may still be in progress.
+
+
+def _carry_validation(path: Path, number: int) -> dict:
+    """Select one round after checking both delivery and eye results in a two-round native replay."""
+    from gesture_lab.carry_report import verify_scripted_round  # Share the native crossover assertions.
+
+    report = json.loads(path.read_text(encoding="utf-8"))  # No Kit import or network request for an archive.
+    flags = ("passed", "check_release", "check_eyes")  # Reject a successful run of a different protocol.
+    if not isinstance(report, dict) or any(report.get(key) is not True for key in flags):
+        raise ValueError("Choose a successful --check-release --check-eyes delivery.json file.")
+    checks, studies = report.get("release_checks"), report.get("carry_eyes")  # Require the paired reset check.
+    if any(not isinstance(group, list) or len(group) != 2 for group in (checks, studies)):
+        raise ValueError("Both scripted deliveries must be present.")
+    for index, (check, study) in enumerate(zip(checks, studies, strict=True), 1):
+        if (
+            not isinstance(check, dict)
+            or type(check.get("round")) is not int
+            or check["round"] != index
+            or check.get("passed") is not True
+        ):
+            raise ValueError("Missing or out-of-order release results.")
+        verify_scripted_round(study, index)  # Reject corruption in the selected round or its control.
+    return studies[number - 1]  # Keep the reversed dropout independent of the first round.
 
 
 def _validation(path: Path) -> dict:
@@ -40,6 +68,8 @@ def _validation(path: Path) -> dict:
         "results": report.get("study_results"),  # Export only the ten rows.
         "verify_turns": report.get("verify_turns") is True,  # Do not pool two different controller settings.
     }
+    if "study_packet_timing" in report:  # Earlier native files retain their own observation format.
+        study["packet_timing"] = report["study_packet_timing"]  # The renderer checks all six fields.
     if report.get("follow_up") is True:  # Require the native check to include the requested extra observations.
         study["follow_up"] = report["study_follow_up"]  # The renderer separately validates the source links.
     elif "study_follow_up" in report:  # Never suppress recorded errors through a mismatched method flag.
@@ -49,6 +79,17 @@ def _validation(path: Path) -> dict:
 
 def _summary(args: argparse.Namespace) -> tuple[str, str]:
     """Prepare both output formats before creating anything on disk."""
+    if args.carry_demo or args.carry_validation or args.carry_live:
+        from gesture_lab.carry_report import render_carry  # Keep moving and stationary results visibly distinct.
+
+        if args.carry_demo:
+            from gesture_lab.carry_replay import carry_demo  # Pure preview. No Kit or personal profile.
+
+            return render_carry(carry_demo(), "demo")  # Compare constant and effort-specific losses.
+        if args.carry_validation:
+            number = args.round or 1  # Make the default round visible in the generated report.
+            return render_carry(_carry_validation(args.carry_validation, number), f"validation_{number}")
+        return render_carry(_live_study(carry=True), "live")  # Never start tracking from the report command.
     if args.audit_holds:  # This experiment depends only on synthetic capture order.
         from gesture_lab.hold_audit import audit_holds  # Fit and replay each independent pair.
         from gesture_lab.hold_report import render_audit  # Report decisions and mark intervals only.
@@ -99,6 +140,11 @@ def main(argv: list[str] | None = None) -> int:
     sources.add_argument("--compare-turns", action="store_true", help="Measure false turns and missed winks offline.")
     sources.add_argument("--map-closures", action="store_true", help="Vary one scripted eye closure at a time.")
     sources.add_argument("--audit-holds", action="store_true", help="Reorder identical packets in synthetic fits.")
+    sources.add_argument("--audit-split", action="store_true", help="Vary the delay between eye and mouth packets.")
+    sources.add_argument("--carry-demo", action="store_true", help="Compare gaze loss before and during a squint.")
+    sources.add_argument("--carry-live", action="store_true", help="Read the opt-in local delivery eye check.")
+    sources.add_argument("--carry-validation", type=Path, help="Read an Isaac Sim --check-eyes delivery.json.")
+    parser.add_argument("--round", type=int, choices=(1, 2), help="Choose the scripted delivery (default 1).")
     sources.add_argument(
         "--live", action="store_true", help="Read the finished check in the running local Isaac scene."
     )
@@ -112,6 +158,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--profile", type=Path, help="Use a local schema 1 profile for an offline experiment.")
     parser.add_argument("--html", type=Path, help="Write a new, local .html file. Existing files are protected.")
     args = parser.parse_args(argv)  # Refuse mixed or implicit input sources.
+    if args.round is not None and not args.carry_validation:  # A live study observes only the current delivery.
+        parser.error("--round requires --carry-validation.")
     if args.verify_turns and not args.demo:  # Never relabel live or archived decisions with a different rule.
         parser.error("--verify-turns requires --demo. Choose the study launcher option for a headset run.")
     if args.follow_up and not args.verify_turns:  # Reject before loading a profile or connecting to local Kit.
@@ -121,7 +169,16 @@ def main(argv: list[str] | None = None) -> int:
     if args.html and (args.html.suffix.lower() != ".html" or args.html.exists()):  # Reject before reading Kit.
         parser.error("Choose a new .html filename.")
     try:
-        console, page = _summary(args)  # Use the same exclusive output policy for every source.
+        failed = False  # Observational scores by themselves cannot fail an experiment.
+        if args.audit_split:  # This synthetic replay has a known outcome for every input sequence.
+            from gesture_lab.split_audit import audit_split  # Decode OSC bundles locally without a socket.
+            from gesture_lab.split_report import render_split  # Show failures even when run from a test job.
+
+            audit = audit_split()  # No Kit, network or wearer profile.
+            console, page = render_split(audit)  # Preserve the mismatches for offline investigation.
+            failed = bool(audit["failed"])  # Make a changed controller response visible to automation.
+        else:
+            console, page = _summary(args)  # Use the same exclusive output policy for every source.
         if args.html:  # Printing a result never implicitly saves a wearer's exercise.
             args.html.parent.mkdir(parents=True, exist_ok=True)  # Permit a fresh ignored output directory.
             with args.html.open("x", encoding="utf-8") as file:  # Prevent a race from overwriting existing files.
@@ -129,9 +186,11 @@ def main(argv: list[str] | None = None) -> int:
         print(console)  # Include all ten trial outcomes even when writing HTML.
     except (KeyError, TypeError, json.JSONDecodeError):  # Never echo unexpected keys from a malformed payload.
         parser.exit(2, "Eye check stopped. The source does not contain a recognized study summary.\n")
-    except (OSError, ValueError, RuntimeError) as error:  # Surface actionable coverage or I/O problems.
+    except OSError:  # File exceptions can include a private path or account name.
+        parser.exit(2, "Eye check stopped. Check the input file and access to the output directory.\n")
+    except (ValueError, RuntimeError) as error:  # Surface actionable coverage problems.
         parser.exit(2, f"Eye check stopped. {error}\n")
-    return 0  # Successful export does not certify suitability for movement.
+    return int(failed)  # A protocol mismatch exits 1. Input or export failures exit 2 above.
 
 
 if __name__ == "__main__":

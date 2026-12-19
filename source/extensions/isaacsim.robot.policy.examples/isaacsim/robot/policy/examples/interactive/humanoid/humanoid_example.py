@@ -734,6 +734,7 @@ class HumanoidExample(BaseSample):
         self._arm_rig_target_ops = {}
         self._sample_box_root_path = "/World/G1_SampleBoxes"
         self._delivery_challenge = None
+        self._delivery_eye_check = os.environ.get("G1_DELIVERY_EYE_CHECK", "").strip() == "1"  # Explicit opt-in.
         self._sample_box_count = 10  # configured historical assisted-scene count
         self._spawned_sample_box_paths = []  # actual roots in the current fixture
         self._sample_box_seed = 12

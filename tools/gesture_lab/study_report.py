@@ -355,6 +355,7 @@ def render(study: dict, source: str, demo: dict | None = None) -> tuple[str, str
     console.extend(" | ".join(row) for row in rows)  # Suitable for terminal-only use.
     paired = _paired_previews(study, console)  # Compare actual simultaneous observations only when available.
     repeat = _follow_up(study, rows, console)  # Keep the conditional result separate from the original ten.
+    timing = _packet_timing(study, console)  # Only sessions with regional timing evidence add this section.
     header = "".join(f'<th scope="col">{escape(heading)}</th>' for heading in headings)  # Describe each column.
     body = []  # Accessible text and color carry the same status.
     for row in rows:  # Alternate the two blocks with a heavier separator.
@@ -380,7 +381,7 @@ def render(study: dict, source: str, demo: dict | None = None) -> tuple[str, str
 <p>Squint for Forward. Wink to turn toward the closed eye. Blink and rest should produce no command.
 Onset includes reaction time. Hold is the longest uninterrupted correct preview.</p>
 <div class="scroll"><table><thead><tr>{header}</tr></thead><tbody>{''.join(body)}</tbody></table></div>
-{paired}{repeat}
+{paired}{repeat}{timing}
 <h2>How often was gaze unavailable?</h2>
 <p>Rest lost and Cue lost count absent gaze rays per fresh eye sample.
 Δ pp is the change in that fraction in percentage points. A positive value means more missing rays during the cue.
@@ -390,8 +391,13 @@ An absent ray can coexist with a correct expression. A frequent gate can be part
     return text, report_page(title, source, advice, body_html)  # The caller decides whether to save a local file.
 
 
-def report_page(title: str, source: str, advice: str, body_html: str) -> str:
+def report_page(title: str, source: str, advice: str, body_html: str, *, footer: str | None = None) -> str:
     """Wrap markup produced by the study renderers in a shared, self-contained printable document."""
+    if footer is None:  # The original studies are always anchored. A warehouse report supplies its own context.
+        footer = (
+            "Anchored preview · Scripted conditions measure software behavior.\n"
+            "Wearer reliability and walking safety require separate checks."
+        )
     return f"""<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'">
@@ -412,5 +418,36 @@ tr.pass:nth-child(6),tr.flag:nth-child(6){{border-top:3px solid #718b9b}}footer{
 table{{font-size:9px}}th,td{{padding:5px 3px}}.scroll{{overflow:visible}}tr{{break-inside:avoid}}}}
 </style></head><body><main><header><small>G1 eye check · {escape(source)}</small>
 <h1>{escape(title)}</h1><p>{escape(advice)}</p></header>
-{body_html}<footer>Anchored preview · Scripted conditions measure software behavior.
-Wearer reliability and walking safety require separate checks.</footer></main></body></html>"""
+{body_html}<footer>{escape(footer)}</footer></main></body></html>"""
+
+
+def _packet_timing(study: dict, console: list[str]) -> str:
+    """Show how the local polling loop observed upper-face and whole-face refreshes."""
+    if "packet_timing" not in study:  # Earlier summaries do not establish packet ordering.
+        return ""  # Preserve their exact terminal and page layout.
+    timing = study["packet_timing"]  # Read only the documented aggregate fields.
+    if not isinstance(timing, dict) or "max_delay_ms" not in timing:
+        raise ValueError("Incomplete packet timing summary.")  # Never echo unexpected input.
+    full = _integer(timing.get("full"))  # Count newly observed complete faces.
+    together = _integer(timing.get("together"))  # Both counters advanced on one poll.
+    delayed = _integer(timing.get("delayed"))  # The eye pair was observed on an earlier poll.
+    unknown = _integer(timing.get("unknown"))  # Keep unavailable timing separate from same-poll evidence.
+    upper = _integer(timing.get("upper_only"))  # Eye-only coverage never enters the full-face total.
+    if full != together + delayed + unknown:  # Require disjoint coverage of all new complete faces.
+        raise ValueError("Packet timing counts disagree with the full-face total.")
+    maximum = timing["max_delay_ms"]  # A real sub-millisecond interval may round to zero.
+    if delayed:
+        interval = f"Longest observed gap was {_integer(maximum)} ms."  # Validate the reported peak.
+    elif maximum is not None:  # Zero is a measured duration, so it also requires a delayed observation.
+        raise ValueError("A packet timing maximum requires a later full-face observation.")
+    else:
+        interval = "No gap was measured."  # Never turn missing evidence into a zero-duration reading.
+    title = "When did the full face update?"  # Keep this separate from cue scores and gaze availability.
+    summary = (
+        f"The study observed {full} full-face updates. Of these, {together} appeared on the same poll "
+        f"as fresh eye data, {delayed} appeared on a later poll and {unknown} had unknown timing. "
+        f"Eye-only updates were counted separately ({upper})."
+    )
+    note = f"{interval} Poll timing describes local observations. It cannot measure network latency."
+    console.extend((title, summary, note))  # Terminal and page use identical counts and caveat.
+    return f"<h2>{title}</h2><p>{escape(summary)}</p><p>{escape(note)}</p>"  # No raw values or scripts.

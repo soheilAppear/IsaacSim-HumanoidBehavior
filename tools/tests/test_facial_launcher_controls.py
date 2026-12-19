@@ -22,6 +22,7 @@ class TestFacialLauncherControls(unittest.TestCase):
     def _run_launcher(
         self, *args: str, overrides: dict[str, str] | None = None, exit_code: int = 0,
         practice: bool = False, study: bool = False,  # Select which fixed launcher wraps the regular FACE profile.
+        carry: bool = False, then_delivery: bool = False,  # Optionally probe a second launch in the same shell.
     ) -> tuple[subprocess.CompletedProcess[str], dict[str, str], str]:
         """Run the actual wrapper chain against a base-launcher reporting stub."""
         env = {key: value for key, value in os.environ.items() if not key.upper().startswith("G1_")}
@@ -31,6 +32,7 @@ class TestFacialLauncherControls(unittest.TestCase):
             root = Path(directory)
             for name in (  # Copy the real launch chain into a temporary path containing spaces.
                 "launch_gesture_practice.bat", "launch_gesture_study.bat",  # Two independent anchored workflows.
+                "launch_carry_check.bat", "launch_warehouse_delivery.bat",  # Exercise the real delivery chain.
                 "launch_facial_walking.bat", "launch_gaze_walking.bat",  # Shared setup for both previews.
             ):
                 shutil.copyfile(TOOLS / name, root / name)
@@ -40,6 +42,15 @@ class TestFacialLauncherControls(unittest.TestCase):
             launcher = root / ("launch_gesture_practice.bat" if practice else "launch_facial_walking.bat")
             if study:  # Run the real wrapper, replacing only the simulator entry point.
                 launcher = root / "launch_gesture_study.bat"
+            if carry:  # Use the dedicated opt-in instead of calling the ordinary facial profile directly.
+                launcher = root / "launch_carry_check.bat"
+            if then_delivery:  # A fresh process would mask any changes to the parent environment.
+                launcher = root / "both.bat"  # Run both wrappers in the same cmd.exe.
+                launcher.write_text(  # Reuse the stub at the bottom of both call chains.
+                    '@echo off\ncall "%~dp0launch_carry_check.bat"\n'  # The first launch opts in.
+                    'call "%~dp0launch_warehouse_delivery.bat" --preview --no-recording\n',  # Ordinary delivery.
+                    encoding="ascii",  # No byte order mark before the first batch command.
+                )
             # Only fixed test fixtures enter this command. /s encloses the full
             # invocation, with inner quotes protecting the launcher path.
             tail = " " + subprocess.list2cmdline(args) if args else ""
@@ -54,6 +65,56 @@ class TestFacialLauncherControls(unittest.TestCase):
             elif name == "FACE_STUB_ARGS":
                 forwarded = value
         return result, values, forwarded
+
+    def test_carry_check_pins_the_observer_and_requires_explicit_motion(self) -> None:
+        """Exercise both complete launch paths with conflicting settings inherited from a prior session."""
+        inherited = {  # Deliberately reverse every relevant default.
+            "G1_GRASP_MODE": "assisted", "G1_DELIVERY_CHALLENGE": "0",  # Require physical delivery.
+            "G1_DELIVERY_EYE_CHECK": "0", "G1_RECORD_BEHAVIOR": "1",  # Observe without dataset recording.
+            "G1_FACE_MODE": "step", "G1_GAZE_MODE": "step",  # Neither mode should emit discrete steps.
+            "G1_FACE_FORWARD_GESTURE": "jaw", "G1_FACE_ENABLED": "0",  # Exercise continuous squint input.
+            "G1_FACE_STUDY_PREVIEW": "1", "G1_FACE_RETRY_PREVIEW": "1",  # No coaching or study prompts.
+            "G1_FACE_VERIFY_TURNS": "1", "G1_FACE_FOLLOW_UP": "1",  # No alternate turn recognizer.
+        }
+        for args, preview in (((), "1"), (("--move",), "0"), (("--MOVE",), "0")):  # Match launcher casing.
+            with self.subTest(args=args):  # Identify the failing mode in CI.
+                for prefix in ("G1_FACE", "G1_GAZE"):  # Seed the opposite of the requested topology.
+                    inherited[f"{prefix}_PREVIEW"] = "0" if preview == "1" else "1"
+                # Return a distinctive status from the base stub to exercise every intermediate wrapper.
+                result, values, tail = self._run_launcher(*args, carry=True, overrides=inherited, exit_code=17)
+                self.assertEqual((result.returncode, tail), (17, "--no-recording"))  # Propagate status and privacy.
+                for prefix in ("G1_FACE", "G1_GAZE"):  # Both modes must agree about physical motion.
+                    self.assertEqual(values[f"{prefix}_PREVIEW"], preview)  # Walk only on explicit request.
+                    self.assertEqual(values[f"{prefix}_MODE"], "hold")  # Use continuous input.
+                self.assertEqual(values["G1_LOCOMOTION_INPUT"], "gaze")  # Load the shelf layout even in preview.
+                self.assertEqual(values["G1_GRASP_MODE"], "physical")  # Require physical hand contact.
+                self.assertEqual(values["G1_FACE_FORWARD_GESTURE"], "squint")  # Exercise both eyelids.
+                self.assertEqual(values["G1_RECORD_BEHAVIOR"], "0")  # Clear the inherited recording switch.
+                for name in ("FACE_ENABLED", "DELIVERY_CHALLENGE", "DELIVERY_EYE_CHECK"):  # Opt in explicitly.
+                    self.assertEqual(values[f"G1_{name}"], "1")  # Keep the full observation chain active.
+                for name in ("STUDY_PREVIEW", "RETRY_PREVIEW", "VERIFY_TURNS", "FOLLOW_UP"):  # Isolate delivery.
+                    self.assertEqual(values[f"G1_FACE_{name}"], "0")  # Preserve ordinary FACE behavior.
+
+    def test_carry_check_rejects_other_options_before_launch(self) -> None:
+        """Reject extra or malformed arguments even when one token appears to authorize walking."""
+        for args in (  # Exercise cmd.exe argument and quote handling.
+            ("--preview",), ("--verify-turns",), ("--move=",),  # No generic flags or partial matches.
+            ("--move,",), ("--move --no-recording",), ("",),  # Reject delimiters and empty or grouped tokens.
+            ("--move", "--move"), ("--move", "--no-recording"),  # Accept exactly one motion token.
+            ("--other", "--move"), ("--move", "two words"),  # No forwarding or reordering.
+            ("", "--move"), ("--move", "", "--extra"), ("--move", ""),  # Empty arguments are still arguments.
+        ):
+            with self.subTest(args=args):  # Check each invalid form independently.
+                result, values, tail = self._run_launcher(*args, carry=True)  # Use the real parser.
+                self.assertEqual((result.returncode, values, tail), (2, {}, ""))  # Never reach the simulator stub.
+
+    def test_carry_check_does_not_enable_subsequent_delivery(self) -> None:
+        """Run an opt-in check and then ordinary delivery from the same terminal."""
+        result, _, _ = self._run_launcher(then_delivery=True)  # Exercise setlocal restoration after return.
+        self.assertEqual(result.returncode, 0, result.stderr)  # Confirm the second launch completed.
+        lines = result.stdout.splitlines()  # Inspect both stub reports before any duplicate keys are collapsed.
+        self.assertEqual(lines.count("G1_DELIVERY_CHALLENGE=1"), 2)  # Both sessions use the warehouse.
+        self.assertEqual(lines.count("G1_DELIVERY_EYE_CHECK=1"), 1)  # Only the first session opts in.
 
     def test_eye_practice_pins_both_previews_and_rejects_motion(self) -> None:
         """Run all practice wrappers with an inherited movement configuration and a stubbed Kit entry point."""

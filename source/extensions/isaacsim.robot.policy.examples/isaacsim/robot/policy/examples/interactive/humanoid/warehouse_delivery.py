@@ -14,6 +14,7 @@ import omni.usd
 from isaacsim.core.simulation_manager import SimulationManager
 from isaacsim.core.simulation_manager.impl.isaac_events import IsaacEvents
 
+from .carry_eye_study import CarryEyeStudy  # Optional paired gaze measurements, independent of the score.
 from .carton_delivery import CartonDelivery
 from .package_shelves import POST_WIDTH, SHELF_DEPTH, SHELF_PACKAGE_SPECS, SHELF_SPECS, SHELF_WIDTH
 from .warehouse_delivery_scene import DeliveryMarkers
@@ -37,6 +38,7 @@ class WarehouseDelivery:
         self._window_gate = "clear"  # Retain a brief obstruction until the next carton pose observation.
         self._release_gate = "contact_unavailable"  # No hand evidence exists before the first sample.
         self._hint = None  # Do not infer placement from an unobserved pose.
+        self.eye_study = CarryEyeStudy() if getattr(host, "_delivery_eye_check", False) is True else None
         self.completed_deliveries = 0
         self.best_time_s = None
         self.last_delivery = None
@@ -143,6 +145,19 @@ class WarehouseDelivery:
             return "held"
         return "hand_contact" if loaded else "clear"  # A hand near another carton cannot block this one.
 
+    def _observe_eyes(self, gate: str) -> None:
+        """Join the FACE result with confirmed two-palm support or a completely clear pre-lift reference."""
+        context = None  # A single loaded finger or missing coverage is neither reference condition.
+        if self.host._grasp_mode == "physical":  # An assisted joint cannot demonstrate two loaded palms.
+            if gate == "clear" and self.task.phase == "pickup":
+                if not any(self.host._latest_hand_contacts.values()):  # Exclude even contact with a different box.
+                    context = "free"  # No measured contacts on either hand before the scored lift.
+            elif gate == "held" and self.task.phase == "carry":  # Require the designated carton's actual lift.
+                palms = self.host._bimanual_grasp_result  # Do not infer two-hand support from a single-hand wrap.
+                if palms.contact_supported and palms.object_path == self.task.carton_path:
+                    context = "supported"  # A valid two-palm observation on this carton only.
+        self.eye_study.consume(context)  # Consume every tick, including invalid support and missing eye samples.
+
     def _placement_hint(self, position: Sequence[float] | None, upright: bool, fits: bool) -> str | None:
         """Offer one relevant action only at the receiving rack while the carry is still incomplete."""
         if self.task.phase != "carry" or position is None:  # Existing labels handle all other phases.
@@ -185,6 +200,12 @@ class WarehouseDelivery:
             return
         try:
             gate = self._hand_gate()  # Inspect contact coverage on every physics callback, even between poses.
+            if self.eye_study is not None:  # Only an explicitly selected study consumes these observations.
+                try:
+                    self._observe_eyes(gate)  # Hand evidence follows FACE in the same host update.
+                except Exception as error:  # Observation failure must not change a score or interrupt motion.
+                    self.eye_study = None  # Never export an incomplete pair as a valid study.
+                    carb.log_warn(f"Delivery eye comparison stopped ({type(error).__name__})")  # No sample data.
             if self._PRIORITY[gate] > self._PRIORITY[self._window_gate]:
                 self._window_gate = gate  # A later clear reading cannot erase a tap or dropout within the window.
             self._interval += dt  # Pose queries and shelf writes remain limited to 30 Hz.
@@ -211,6 +232,11 @@ class WarehouseDelivery:
                 orientation=quaternion,
                 fits_on_pad=fits,
             )
+            if self.eye_study is not None and phase != previous:  # Respect the actual mission boundaries.
+                if phase == "delivered":
+                    self.eye_study.finish()  # Preserve both conditions for inspection before a reset.
+                elif phase == "pickup":
+                    self.eye_study.reset()  # A lost pose or teleport started another attempt.
             hint = self._placement_hint(position, upright, fits)  # Determine feedback after the actual verdict.
             if phase != previous or hint != self._hint:  # Landing advice can change within the carry phase.
                 self._hint = hint  # Avoid repeated USD edits for unchanged advice.
@@ -238,6 +264,8 @@ class WarehouseDelivery:
         self._window_gate = "clear"  # A previous trial's contact cannot block a new pickup.
         self._release_gate = "contact_unavailable"  # Await a complete observation before reporting clearance.
         self._hint = None  # Restart both signs at the pickup instruction.
+        if self.eye_study is not None:  # A delivery reset cannot mix two attempts in the same comparison.
+            self.eye_study.reset()  # Discard rolling references and completed rows.
         self.task.reset()
         if self.markers is not None:
             self.markers.update("pickup")
@@ -276,6 +304,7 @@ class WarehouseDelivery:
             settle_progress=task.settle_progress,
             release_gate=self._release_gate,  # Last pose interval, independent of XR tracking confidence.
             placement_hint=self._hint,  # Match the receiving plaque without reading back from USD.
+            carry_eyes=self.eye_study.status() if self.eye_study is not None else None,  # No recording by default.
             completed_deliveries=self.completed_deliveries,
             best_time_s=round(self.best_time_s, 2) if self.best_time_s is not None else None,
             last_delivery=self.last_delivery,

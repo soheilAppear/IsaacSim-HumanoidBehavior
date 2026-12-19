@@ -183,6 +183,7 @@ sys.modules[_eye_calibration_spec.name] = EYE_CALIBRATION
 _eye_calibration_spec.loader.exec_module(EYE_CALIBRATION)
 EYE_RETRY = load_source("interactive/humanoid/eye_retry.py")  # Exercise production retry timing without XR.
 EYE_FOLLOW_UP = load_source("interactive/humanoid/eye_follow_up.py")  # Load the production selection policy.
+EYE_TIMING = load_source("interactive/humanoid/eye_packet_timing.py")  # Same observer as guided preview.
 EYE_STUDY = load_source(
     "interactive/humanoid/eye_study.py", Counter=Counter, select_follow_up=EYE_FOLLOW_UP.select_follow_up
 )  # Test the same study and optional retest used in the anchored scene.
@@ -206,6 +207,7 @@ FACIAL_INTEGRATION = load_source(
     GazeLocomotionConfig=GAZE_LOCOMOTION.GazeLocomotionConfig,
     EyeCalibration=EYE_CALIBRATION.EyeCalibration,
     EyeRetryCoach=EYE_RETRY.EyeRetryCoach,  # Use the actual advisory observer for preview tests.
+    EyePacketTiming=EYE_TIMING.EyePacketTiming,  # No live stream or simulator clock required.
     EyeStudy=EYE_STUDY.EyeStudy,  # Inject the same observer as the normal extension import.
     MIN_SAMPLES=EYE_CALIBRATION.MIN_SAMPLES,
     PROFILE_FIELDS=EYE_CALIBRATION.PROFILE_FIELDS,

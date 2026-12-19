@@ -10,6 +10,8 @@ shelf landing. The production observer reads the carton's measured pose and
 decides when the delivery is complete. A headset or a human grasp is not tested.
 Use --check-release to drive the production support monitor with scripted palm
 contacts and challenge the observer with a loaded hand and a failed contact feed.
+Add --check-eyes to compare two isolated squint previews per scripted delivery.
+Only the synthetic gaze ray drops out. The preview has no robot command path.
 
 Run with the installed Isaac python.bat and --output-dir PATH. Add --capture to
 save the prompt from the G1 head camera. Kit arguments may follow these options.
@@ -31,7 +33,68 @@ import traceback
 import uuid
 from pathlib import Path
 
+from gesture_lab.carry_report import verify_scripted_round  # Apply identical checks on re-reading delivery.json.
 from validate_gaze_walking import _capture_camera, _require
+
+
+class _EyeReplay:
+    """Run an independent FACE preview on a 25 Hz simulated eye stream."""
+
+    def __init__(self, face: object, sample: type) -> None:
+        config = face.FacialLocomotionConfig(
+            preview=True,  # Never connect this second recognizer to a motion command buffer.
+            control_mode="hold",  # Match the ordinary starter preview.
+            forward_gesture="squint",  # The fixture supplies only the four eye channels.
+            squint_threshold=0.30,  # Both tighteners must cross their activation marker.
+            squint_release_threshold=0.15,  # A relaxed lid ends the recognized hold.
+            squint_confirm_s=0.35,  # Confirm only on sustained fresh pairs.
+            wink_threshold=0.45,  # Keep the competing left wink live.
+            right_wink_threshold=0.30,  # Use the launcher's asymmetric right wink.
+            right_wink_release_threshold=0.20,  # Preserve ordinary turn hysteresis.
+            right_wink_confirm_s=0.25,  # A right turn would be recognized before Forward.
+            release_threshold=0.35,  # Match the starter left-wink release.
+        )
+        self.controller = face.FacialLocomotion(config)  # No reference to the robot, receiver or its FACE instance.
+        self._sample = sample  # Construct real FaceTrackingSample objects without opening a device.
+        self._received = -math.inf  # The first physics tick always gets a fresh pair.
+        self._sequence = 0  # Keep a single increasing sequence across both deliveries.
+        self._onset = math.inf  # Supply neutral input until the fixture schedules an effort.
+        self._drop = False  # The eye samples remain valid even when the simulated ray disappears.
+
+    def schedule(self, now: float, *, drop: bool) -> float:
+        """Reserve neutral, tight and relaxed time while the current support state remains fixed."""
+        self._onset = now + 1.5  # Allow neutral arming and a full baseline after any support change.
+        self._drop = drop  # Only the assigned tight interval loses its ray.
+        return 1.5 + 0.8 + 0.5  # Keep another half second of relaxed input before changing support.
+
+    def tick(self, study: object, now: float, dt: float) -> None:
+        """Offer a preview on every physics callback, including repeated reads between arrivals."""
+        if now - self._received + 1e-8 >= 0.04:  # Allow float32 physics timestep rounding at 100 and 200 Hz.
+            self._sequence += 1  # Advance only on a fresh measurement.
+            self._received = now  # Repeated polls preserve receipt time, gesture and ray availability.
+        tight = self._onset <= self._received < self._onset + 0.8  # Keep cue edges aligned with received pairs.
+        lid = 0.42 if tight else 0.04  # Clear activation and release margins on both sides.
+        sample = self._sample(
+            weights=dict(EyesClosedL=0.06, EyesClosedR=0.05, LidTightenerL=lid, LidTightenerR=lid),
+            valid=True,  # Facial evidence stays valid throughout a missing-ray interval.
+            reason="synthetic carry preview",  # Label the source independently of support and the ray.
+            received_at=self._received,  # Use the same simulation clock as the contact replay.
+            age_s=now - self._received,  # Cached polls cannot refresh the age of a reading.
+            confidence_upper=1.0,  # The scripted eye packet is complete.
+            confidence_lower=0.0,  # No mouth data is available.
+            sequence=self._sequence,  # The complete regional packet has a single counter.
+            eye_only=True,  # Exercise production eye-only recognition.
+            eye_sequence=self._sequence,  # A duplicate is never a second observation.
+        )
+        command = self.controller.update(
+            sample=sample, now_s=now, dt=dt, pose=None, linear_speed_m_s=0.0, yaw_speed_rad_s=0.0
+        )
+        _require(command.velocity == (0, 0, 0) and command.state != "fault", "Unexpected FACE motion or fault")
+        diagnostic = self.controller.recognition_diagnostics(sample, now_s=now)  # Observe after FACE dispatch.
+        ray = not (tight and self._drop)  # Keep simulated gaze independent of expression validity.
+        study.offer(command, diagnostic, now, self._sequence, ray, preview=True)  # Only the observer sees this.
+
+    verify = staticmethod(verify_scripted_round)  # Keep the expected crossover identical in the CLI and Kit.
 
 
 class _ReleaseCheck:
@@ -212,6 +275,16 @@ async def validate(example, output: Path, capture: bool, report: dict) -> None:
         check = _ReleaseCheck(observer.host, path, BimanualGraspMonitor(), ContactSample)  # Isolate both palms.
         report["release_checks"] = []  # Preserve each round's observations independently.
         hint_attribute = root.GetAttribute("delivery:hint")  # Read the actual sign token in the live USD stage.
+    eyes = None  # Ordinary release qualification requires no expression samples.
+    if report.get("check_eyes"):
+        from isaacsim.robot.policy.examples.interactive.humanoid import facial_locomotion
+        from isaacsim.robot.policy.examples.interactive.humanoid.carry_eye_study import CarryEyeStudy
+        from isaacsim.robot.policy.examples.interactive.humanoid.face_tracking_input import FaceTrackingSample
+
+        eyes = _EyeReplay(facial_locomotion, FaceTrackingSample)  # Independent, motionless recognition only.
+        original_study = observer.eye_study  # Restore the previous observer state during cleanup.
+        study = CarryEyeStudy()  # Let the production observer classify support at each physics step.
+        report["carry_eyes"] = []  # Save only the two completed aggregate summaries.
     clock = 0.0
     held = False
     goal = None
@@ -241,6 +314,8 @@ async def validate(example, output: Path, capture: bool, report: dict) -> None:
                 if elapsed > 0 and elapsed != check._last_s:  # Avoid repeated USD reads between pose samples.
                     check.observe(elapsed, state, hint_attribute.Get())  # Inspect before changing the evidence.
                 check.drive(dt, held, pose() if held or check._stage in ("opposed", "palm") else None)
+            if eyes is not None:
+                eyes.tick(study, clock, dt)  # Offer every tick before the order-one observer consumes the pair.
             if goal is not None:
                 # Drive a continuously moving rigid body. Release removes the
                 # fixture completely, so only physics can settle it on the rack.
@@ -291,6 +366,9 @@ async def validate(example, output: Path, capture: bool, report: dict) -> None:
             _require(pending["release_gate"] == "clear" and pending["settle_progress"] == 0, "Stale pickup evidence")
             _require(pending["placement_hint"] is None and hint_attribute.Get() == "none", "Stale pickup sign")
             check.result["pickup_gate"] = pending["release_gate"]  # Includes the reset and second warmup.
+        if eyes is not None:
+            _require(observer.eye_study is study and not pending["carry_eyes"]["rows"], "Eye round failed to reset")
+            await wait_sim(eyes.schedule(clock, drop=round_number == 2))  # Free hands lose the ray only on replay.
         start = pose()
         target = np.asarray(status["target_center"], dtype=float)
         lifted = max(float(start[2]), float(target[2])) + 0.30
@@ -300,6 +378,8 @@ async def validate(example, output: Path, capture: bool, report: dict) -> None:
         await guide((start[0], start[1], lifted))
         _require(example.delivery_challenge_status()["phase"] == "carry", "A supported lift did not start the carry")
         _require(arrows.ComputeVisibility() != UsdGeom.Tokens.invisible, "Carry phase did not show the route")
+        if eyes is not None:
+            await wait_sim(eyes.schedule(clock, drop=round_number == 1))  # Keep the lifted carton supported.
         if capture and round_number == 1:
             report["carry"] = await capture_shelf_view(
                 stage,
@@ -333,6 +413,10 @@ async def validate(example, output: Path, capture: bool, report: dict) -> None:
         _require(math.dist(measured, target) < 0.04, "The scored carton is too far from the expected support")
         result = final["last_delivery"]
         _require(final["completed_deliveries"] == round_number, "Incorrect completed delivery count")
+        if eyes is not None:
+            result_eyes = final["carry_eyes"]  # Read the observer's completed score before a reset can clear it.
+            report["carry_eyes"].append(result_eyes)  # Preserve the first round independently of the replay.
+            eyes.verify(result_eyes, round_number)  # Check condition, ray counts and true preview output.
         _require(arrows.ComputeVisibility() == UsdGeom.Tokens.invisible, "Finished round left route arrows visible")
         _require(result["placement_error_cm"] < 4.0, f"Unexpected scoring precision: {result}")
         await wait_sim(0.8)
@@ -376,6 +460,8 @@ async def validate(example, output: Path, capture: bool, report: dict) -> None:
             observer._is_held = lambda: held  # Legacy scripted support for an ordinary replay.
         else:
             observer.host = check  # Only the delivery observer sees the synthetic measurements.
+        if eyes is not None:
+            observer.eye_study = study  # Keep this same instance attached across the normal scene reset.
         if profile is not None:
             # Exclude scene loading, initial camera setup and the between-round reset.
             await wait_sim(2.0)
@@ -398,6 +484,8 @@ async def validate(example, output: Path, capture: bool, report: dict) -> None:
         _require(second["best_time_s"] == first["best_time_s"], "Slower replay replaced the best time")
         report.update(replay=second["last_delivery"], completed_deliveries=2, best_time_s=second["best_time_s"])
     finally:
+        if eyes is not None:
+            observer.eye_study = original_study  # Detach the fixture before teardown and route checks.
         if check is None:
             del observer._is_held  # Restore ordinary support classification.
         else:
@@ -418,12 +506,17 @@ def main() -> int:
         action="store_true",  # Keep the standard scripted timing when omitted.
         help="Test two blocked releases and full settling on each scripted carry",
     )
+    parser.add_argument(
+        "--check-eyes", action="store_true", help="Pair a synthetic FACE preview with --check-release on both rounds"
+    )
     options = parser.add_mutually_exclusive_group()
     options.add_argument("--capture", action="store_true")
     options.add_argument(
         "--profile-recording", choices=("on", "off"), help="Time the replay with the production recorder on or off"
     )
     args, kit_args = parser.parse_known_args()
+    if args.check_eyes and not args.check_release:
+        parser.error("--check-eyes requires --check-release")  # Refuse before creating output or launching Kit.
     output = args.output_dir.resolve()
     output.mkdir(parents=True, exist_ok=True)
     root = Path(__file__).resolve().parents[1]
@@ -438,6 +531,7 @@ def main() -> int:
     ]
     os.environ.update(
         G1_DELIVERY_CHALLENGE="1",
+        G1_DELIVERY_EYE_CHECK="0",  # Prevent inherited settings from connecting a second study to live controls.
         G1_GESTURE_WALKING="1",
         G1_LOCOMOTION_INPUT="gaze",
         G1_GAZE_PREVIEW="0",
@@ -456,9 +550,12 @@ def main() -> int:
         "passed": False,  # Remain failed until both deliveries, reset and route checks pass.
         "phase": "load",  # Report startup faults separately from scoring failures.
         "check_release": args.check_release,  # Indicate whether the production contact checks ran.
+        "check_eyes": args.check_eyes,  # Distinguish optional isolated preview from the ordinary scripted carry.
         "fixture": "Native physics with scripted carry and "
         + ("synthetic palm contacts through BimanualGraspMonitor" if args.check_release else "scripted held flag"),
     }
+    if args.check_eyes:
+        report["fixture"] += " and synthetic 25 Hz eyes in isolated FACE preview"  # Never imply a wearer trial.
     example = task = None
     try:
         from isaacsim.robot.policy.examples.interactive.humanoid import humanoid_example

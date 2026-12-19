@@ -108,15 +108,25 @@ class TestGestureStudy(unittest.TestCase):
         self.assertEqual((row["samples"], row["original_longest_ms"]), (50, 0))  # Unchanged prompt duration.
 
     def test_split_confirmation_records_onset_without_extra_eye_sample(self) -> None:
-        for cue, verdict, onset in (("squint", "brief", 400), ("rest", "unexpected", None)):  # Same signal.
+        for cue, verdict, onset in (("squint", "brief", 450), ("rest", "unexpected", None)):  # Same signal.
             run = _prompt(cue)  # The cue may change scoring but cannot change recognition.
-            run.send(_SQUINT, 6)  # Begin confirmation on complete packets.
-            run.send(eye_frame(LidTightenerL=0.45, LidTightenerR=0.45))  # Advance just the eye counter.
-            run.send(frame(), ray=False)  # Complete the face at +400 ms with no new lid pair.
+            run.send(_SQUINT, 7)  # Begin confirmation at +50 ms with a full face.
+            run.send(eye_frame(LidTightenerL=0.45, LidTightenerR=0.45))  # Eyes reach 350 ms at +400 ms.
+            run.send(frame(), ray=False)  # Complete the face at +450 ms with no new lid pair.
             row = run.row()  # Relax immediately so only the split completion can have published Forward.
             # Both prompts saw Forward, but only the requested direction earns an onset.
             self.assertEqual((row["first"], row["onset_ms"], row["verdict"]), ("forward", onset, verdict))
             self.assertEqual((row["longest_ms"], row["samples"], row["ray_missing"]), (0, 49, 0))  # No extra vote.
+
+    def test_split_confirmation_needs_eye_evidence_through_the_deadline(self) -> None:
+        for cue, verdict in (("squint", "missed"), ("rest", "rest_disturbed")):  # Tight lids still disturb rest.
+            run = _prompt(cue)
+            run.send(_SQUINT, 6)  # First observation at +50 ms, sixth at +300 ms.
+            run.send(eye_frame(LidTightenerL=0.45, LidTightenerR=0.45))  # Only 300 ms between eye endpoints.
+            run.send(frame(), ray=False)  # The mouth arrives at +400 ms. It cannot supply the missing 50 ms.
+            row = run.row()
+            self.assertEqual((row["first"], row["onset_ms"], row["verdict"]), (None, None, verdict))
+            self.assertEqual((row["samples"], row["ray_missing"]), (49, 0))  # Still no extra eye vote.
 
     def test_distinct_blinks_even_before_lid_tension_fully_relaxes(self) -> None:
         run = _prompt("blink")  # The wearer is asked to blink exactly once.

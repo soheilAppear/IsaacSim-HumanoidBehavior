@@ -22,6 +22,8 @@ Add --verify-turns to that study to replace the wrong turn with a 100 ms
 closure pulse. The first squint must remain unanswered and the second must
 still produce Forward. Add --follow-up to this verified study to repeat
 the disputed squint and a successful right wink in shuffled order.
+Use --split-preview separately to delay only the final mouth packet by 20 ms
+and check eye evidence at and just before each of three confirmation deadlines.
 The facial input callback alone receives a monotonic clock advanced by physics dt.
 This validates neither OSC transport timing nor a person's face/hand tracking or
 box carrying. Captures and JSON preserve partial failures. Only this process's
@@ -55,6 +57,91 @@ EXPRESSIONS = {
     "turn_left": {"EyesClosedL": 0.9},
     "turn_right": {"EyesClosedR": 0.32, "EyesClosedL": 0.10},
 }
+
+
+class _SplitReplay:
+    """Feed a real OSC decoder at 100 Hz without a socket or a second controller."""
+
+    def __init__(self, receiver: object, expression_names: tuple, report: dict) -> None:
+        from gesture_lab.osc_packets import bundle, eye_packet, mouth_packet  # No offline runtime or Kit imports.
+
+        self.receiver = receiver  # A fresh, unopened SteamLinkFaceInput with both eye tighteners required.
+        self.mouth = mouth_packet(expression_names)  # Lower-face expressions remain relaxed.
+        self.eyes, self.full = {}, {}  # Encode each immutable packet once.
+        for name, (left, right, lid) in {
+            "neutral": (0.05, 0.05, 0.04),  # Release both closures and tighteners.
+            "forward": (0.12, 0.04, 0.42),  # Bilateral tightening without a wink.
+            "turn_left": (0.75, 0.05, 0.04),  # Clean left closure.
+            "turn_right": (0.05, 0.50, 0.04),  # Clean right closure.
+        }.items():
+            weights = dict(EyesClosedL=left, EyesClosedR=right, LidTightenerL=lid, LidTightenerR=lid)
+            self.eyes[name] = eye_packet(weights)  # The upper confidence accompanies all four eye channels.
+            self.full[name] = bundle(self.eyes[name], self.mouth)  # Nested full-face OSC bundle.
+        delays = (("forward", 35), ("turn_left", 18), ("turn_right", 25))  # Independent deadlines in 10 ms ticks.
+        self.cases = [(action, delay, early) for action, delay in delays for early in (1, 0)]
+        self.index = self.activations = self.eye_count = self.full_count = 0  # No prior evidence.
+        self.tick = -35  # Give each effort 350 ms of neutral input.
+        self.rows = report["split_checks"] = []  # Preserve partial checks without storing packets.
+
+    @property
+    def done(self) -> bool:
+        """Stop only after all six releases have also been checked."""
+        return self.index == len(self.cases)
+
+    def poll(self, now: float) -> object:
+        """Supply a full-face snapshot even on the deliberately repeated poll."""
+        packet = self.full["neutral"]  # Fresh neutral in the margins and after the final case.
+        if not self.done:
+            action, delay, early = self.cases[self.index]
+            last = delay - early  # Eyes end exactly at the deadline or one tick short.
+            if 0 <= self.tick < last:
+                packet = self.full[action]  # Start the candidate on a complete packet.
+            elif self.tick == last:
+                packet = self.eyes[action]  # Only the eye counter advances.
+            elif self.tick == last + 1:
+                packet = None  # Neither counter may advance on a duplicate.
+            elif self.tick == last + 2:
+                packet = self.mouth  # Complete the face without any more eye evidence.
+        if packet is not None:
+            _require(self.receiver.ingest_packet(packet, now_s=now), "Rejected synthetic split OSC")
+            self.eye_count += int(packet is not self.mouth)  # Count transmitted eye bundles independently.
+            self.full_count += int(packet not in self.eyes.values())  # Include the late mouth completion.
+        sample = self.receiver.snapshot(now_s=now)  # Preserve actual field ages and confidence.
+        _require(sample.valid and not sample.eye_only, "Split fixture lost full-face coverage")
+        _require((sample.eye_sequence, sample.sequence) == (self.eye_count, self.full_count), "Split counter error")
+        return sample
+
+    def observe(self, command: object, dt: float) -> None:
+        """Verify the ordinary FACE dispatch on every callback, including release and duplicate polls."""
+        _require(abs(dt - 0.01) < 1e-7, "Split preview needs 100 Hz anchored physics")
+        action, delay, early = self.cases[self.index]
+        mouth = delay - early + 2  # The last mouth arrives after the deadline in both cases.
+        expected = action if self.tick == mouth and not early else None  # Exact coverage can commit once.
+        _require(command.activated_action == expected, f"Unexpected {action} activation at tick {self.tick}")
+        self.activations += int(expected is not None)  # Count each qualifying effort once.
+        _require(command.activation_count == self.activations, "Incorrect cumulative split activation count")
+        _require(not any(command.velocity) and command.state != "fault", "Split preview moved or faulted")
+        if 0 <= self.tick <= mouth:
+            state = "preview" if expected else "confirming"  # Cached eyes cannot earn confirmation.
+            _require(command.state == state and command.target == action, f"Lost {action} at tick {self.tick}")
+        elif self.tick >= -1:
+            _require(command.neutral_ready and command.state == "idle", "Split trial did not arm or release")
+        if self.tick == mouth:
+            self.rows.append(
+                {
+                    "action": action,  # Intended fixture command.
+                    "eye_ms": (delay - early) * 10,  # Last fresh pair relative to onset.
+                    "completion_ms": mouth * 10,  # Time of the delayed mouth.
+                    "observed": command.activated_action,  # Actual activation or none.
+                    "eye_sequence": self.eye_count,  # Verified receiver eye counter.
+                    "sequence": self.full_count,  # Verified full-face counter.
+                }
+            )
+        self.tick += 1  # Advance only after checking this physics callback.
+        if self.tick == mouth + 6:  # Allow five relaxed observations before the next case.
+            self.index += 1
+            self.tick = -35  # Fresh neutral between all attempts.
+
 
 # Independent expectations for the anchored study. The protocol supplies the order at runtime.
 _STUDY_ACTIONS = {
@@ -179,6 +266,8 @@ class _StudyReplay:
 
     def _check_results(self, study: dict) -> None:
         """Validate the answer key, held actions, early release and paired ray measurements independently."""
+        if "packet_timing" in study:  # Native and older saved test fixtures may differ.
+            self.report["study_packet_timing"] = dict(study["packet_timing"])  # Six scalar fields, no raw times.
         self.report["study_results"] = [dict(row) for row in study["results"]]  # Preserve the ten original rows.
         for start in (0, 5):  # Verify each block rather than just the totals.
             _require(set(self.prompts[start : start + 5]) == set(_STUDY_ACTIONS), "Unbalanced study block")
@@ -299,6 +388,7 @@ async def _validate(example: object, report: dict, output: Path, run_id: str) ->
     _require(face.controller.config.forward_gesture == report["forward_gesture"], "Wrong Forward gesture")
     squint_forward = face.controller.config.forward_gesture == "squint"
     study = _StudyReplay(report) if report["study_preview"] else None  # Ordinary runs retain their native gaze ray.
+    split = None  # Ordinary fixture reads remain unchanged outside the bounded split replay.
     if study is not None:  # Validate the effective configuration as well as the command-line request.
         from pxr import Gf  # Project a synthetic center ray through the authored head camera.
 
@@ -332,7 +422,13 @@ async def _validate(example: object, report: dict, output: Path, run_id: str) ->
     saved = []
     native_xr = example._xr_core
     real_time = module.time
-    selection_clock = SimpleNamespace(monotonic=lambda: fixture["elapsed_s"])
+
+    def selection_time() -> float:
+        """Preserve the exact 10 ms eye boundary despite float32 physics interval rounding."""
+        now = fixture["elapsed_s"]  # Only this dispatch uses the synthetic simulation clock.
+        return round(now, 6) if split is not None else now  # Remove sub-microsecond drift during the six cases.
+
+    selection_clock = SimpleNamespace(monotonic=selection_time)
 
     def install(owner: object, name: str, replacement: object) -> None:
         saved.append((owner, name, name in vars(owner), vars(owner).get(name)))
@@ -362,6 +458,11 @@ async def _validate(example: object, report: dict, output: Path, run_id: str) ->
         }
 
     def poll(*, now_s: float | None = None) -> FaceTrackingSample:
+        if split is not None:
+            sample = split.poll(now_s)  # Feed the normal host path a real decoded OSC snapshot.
+            if not split.done:  # The app can run additional ticks before control returns to the fixture.
+                split_timing.observe(sample, now_s)  # Count the exact six interventions, including duplicate polls.
+            return sample  # Never substitute a result based on the timing observation.
         fixture["sequence"] += 1
         values = dict.fromkeys(EXPRESSION_NAMES, 0.0)
         if squint_forward:
@@ -381,6 +482,7 @@ async def _validate(example: object, report: dict, output: Path, run_id: str) ->
             confidence_upper=1.0,
             confidence_lower=1.0,
             sequence=fixture["sequence"],
+            eye_sequence=fixture["sequence"] if study is not None else None,  # Guided input updates both together.
         )
 
     original_face = face.update
@@ -404,6 +506,9 @@ async def _validate(example: object, report: dict, output: Path, run_id: str) ->
             owned = original_face(dt, ray)
         finally:
             module.time = real_time
+        if split is not None and not split.done:
+            _require(owned, "FACE lost ownership during split preview")
+            split.observe(face.controller.command, float(dt))  # Check the actual dispatch, never a second preview.
         if study is not None and not study.done:  # Observe the scene only after the real controller has run.
             study.observe(example.facial_locomotion_status(), example._gaze_controls, fixture["elapsed_s"])
         state = face.controller.command.state
@@ -489,6 +594,29 @@ async def _validate(example: object, report: dict, output: Path, run_id: str) ->
         example.set_facial_locomotion_enabled(True)
         await neutral()
         report["start"] = snapshot()
+        if report["split_preview"]:
+            from isaacsim.robot.policy.examples.interactive.humanoid.eye_packet_timing import EyePacketTiming
+            from isaacsim.robot.policy.examples.interactive.humanoid.face_tracking_input import SteamLinkFaceInput
+
+            report["phase"] = "split_preview"  # Preserve the failed fixture identity in partial reports.
+            face.controller.reset()  # Do not inherit the ordinary fixture's packet counter or arming time.
+            decoder = SteamLinkFaceInput(require_squint=True)  # Never call start() or bind a socket.
+            split_timing = EyePacketTiming()  # Exercise the same timing reader as the guided preview.
+            split = _SplitReplay(decoder, EXPRESSION_NAMES, report)
+            deadline = fixture["elapsed_s"] + 5.0  # The six 100 Hz cases consume exactly 411 callbacks.
+            while not split.done:
+                _require(fixture["elapsed_s"] < deadline, "Timed out during the split packet replay")
+                await advance()  # Every intervening physics tick reaches the same ordinary FACE dispatch.
+            _check_study_motion(report)  # Measure native translation, rotation and both speeds during the replay.
+            split_timing.finish()  # Discard temporary pairing state before publishing the timing summary.
+            timing = report["split_packet_timing"] = split_timing.status()  # Preserve the aggregate only.
+            expected = dict(full=399, together=392, delayed=6, unknown=1, upper_only=0, max_delay_ms=20)
+            _require(timing == expected, f"Unexpected regional timing counts: {timing}")  # Check every field.
+            report["split_motion"] = report.pop("study_motion")  # Keep the protocol names distinct.
+            split = None  # Resume the original synthetic sample generator on the next poll.
+            face.controller.reset()  # Discard the separate decoder's sequence and all prior intent.
+            await neutral()  # Require the ordinary stream to arm again before any subsequent checks.
+            report["split_preview_passed"] = True
         if study is not None:  # Finish the full study before introducing unrelated gesture checks.
             limit_s = 80.0 if study.follow_up else 65.0  # Two extra five-second rounds and two more score pages.
             while not study.done:  # Native callbacks supply the signals and read the resulting scene labels.
@@ -928,6 +1056,7 @@ def main() -> int:
     previews = parser.add_mutually_exclusive_group()  # Retry hints would change the guided study.
     previews.add_argument("--retry-preview", action="store_true", help="Verify the anchored squint retry HUD.")
     previews.add_argument("--study-preview", action="store_true", help="Verify ten anchored eye study trials.")
+    previews.add_argument("--split-preview", action="store_true", help="Verify six delayed-mouth OSC cases.")
     # The verification variant uses the same study, pose checks and six additional movement previews.
     parser.add_argument("--verify-turns", action="store_true", help="Test a 100 ms turn pulse in --study-preview.")
     # The extended fixture requires the verified study with simultaneous ordinary-preview observations.
@@ -951,6 +1080,8 @@ def main() -> int:
         parser.error("--retry-preview requires --mode preview and --forward-gesture squint.")  # Keep errors actionable.
     if args.study_preview and (args.mode != "preview" or args.forward_gesture != "squint"):  # Reject before Kit.
         parser.error("--study-preview requires --mode preview --control-mode hold --forward-gesture squint.")
+    if args.split_preview and (args.mode != "preview" or args.forward_gesture != "squint"):
+        parser.error("--split-preview requires --mode preview --control-mode hold --forward-gesture squint.")
     if args.follow_up and not (args.study_preview and args.verify_turns):  # Never enable an implicit study.
         parser.error("--follow-up requires --study-preview --verify-turns.")
     if args.verify_turns and not args.study_preview:  # Inherit every anchored study restriction.
@@ -983,6 +1114,7 @@ def main() -> int:
         "control_mode": args.control_mode,  # Record the validated hold mode alongside the opt-in fixture.
         "retry_preview": args.retry_preview,  # Keep advisory and physical validation evidence separate.
         "study_preview": args.study_preview,  # Distinguish the paired ray experiment in saved evidence.
+        "split_preview": args.split_preview,  # An isolated input fixture, never a runtime controller option.
         "verify_turns": args.verify_turns,  # Identify which conflicting signal was injected in the first squint.
         "follow_up": args.follow_up,  # Keep recovery evidence distinct from the original verified fixture.
         "forward_gesture": args.forward_gesture,

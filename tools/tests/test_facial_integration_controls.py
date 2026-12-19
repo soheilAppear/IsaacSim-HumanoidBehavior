@@ -2251,7 +2251,15 @@ class TestFacialIntegrationControls(unittest.TestCase):
         self.assertEqual(face.status()["practice_events"], [])  # Nothing survives to the next exercise.
 
     def test_retry_preview_retains_conflict_across_split_face_refresh(self) -> None:
-        """A mouth packet can complete production confirmation before the next full eye reading."""
+        """A late mouth can publish a qualified wink before the next full eye reading."""
+        self._retry_split_refresh(eye_delay=0.10, qualified=True)  # Eye pair at the 250 ms deadline.
+
+    def test_retry_preview_does_not_promote_an_early_eye_pair(self) -> None:
+        """The mouth at the deadline cannot turn a 200 ms observation into a qualified wink."""
+        self._retry_split_refresh(eye_delay=0.05, qualified=False)  # Only the next eye pair can complete it.
+
+    def _retry_split_refresh(self, *, eye_delay: float, qualified: bool) -> None:
+        """Check both sides of the eye deadline without changing the controller, coach or input weights."""
         self.use_retry_preview()  # Supply a complete neutral interval before the first gesture.
         face = self.ex._facial_input  # Keep both receiver counters independent on this full-face stream.
         effort = dict(EyesClosedL=0.13, LidTightenerL=0.43, LidTightenerR=0.41)  # A disputed bilateral squeeze.
@@ -2267,12 +2275,14 @@ class TestFacialIntegrationControls(unittest.TestCase):
             return replace(self.sample(now_s=now_s), sequence=full, eye_sequence=eyes)  # Preserve all weights.
 
         face.receiver.poll.side_effect = split_poll  # Keep the actual observer and production command state.
-        self.tick(EyesClosedR=0.24, **effort)  # At 200 ms the eyes refresh before the mouth.
-        turn = self.tick(EyesClosedR=0.24, **effort)  # The full-face sequence advances at 250 ms.
-        self.assertEqual(turn.state, "preview")  # Production has now confirmed the weak turn.
+        self.tick(elapsed=eye_delay, EyesClosedR=0.24, **effort)  # Complete eyes at 200 or 250 ms.
+        turn = self.tick(EyesClosedR=0.24, **effort)  # Complete the full face 50 ms after that pair.
+        self.assertEqual(turn.state, "preview" if qualified else "confirming")  # Check the actual deadline.
+        self.assertEqual(turn.activation_count, int(qualified))  # The earlier pair cannot yet publish a turn.
         self.assertEqual(turn.target, "turn_right")  # Advice cannot change the controller direction.
         self.assertEqual(face.status()["retry_coach"]["state"], "idle")  # No hint from mouth-only evidence.
-        self.tick(EyesClosedR=0.24, **effort)  # At 300 ms both regions supply a fresh sample.
+        turn = self.tick(EyesClosedR=0.24, **effort)  # Both regions now supply a fresh, qualifying sample.
+        self.assertEqual(turn.activation_count, 1)  # The control still produces exactly one turn in both cases.
         status = face.status()["retry_coach"]  # Retrieve the deferred conflict on the first eligible tick.
         self.assertEqual(status["state"], "relax")  # The one-time veto must survive the split refresh.
         self.assertEqual(status["reason"], "wink_conflict")  # Do not misclassify it as a late turn warning.
@@ -2616,6 +2626,33 @@ class TestFacialIntegrationControls(unittest.TestCase):
                 self.ex._smooth_base_command(self.ex._controller_command, 0.005)  # Match the next physics step.
                 self.assert_zero_buffers()  # The new turn has not been confirmed yet.
                 self.assertIsNone(self.ex._articulation_health_fault)  # Confirm that this was a normal stop.
+
+
+    def test_guided_timing_measures_one_real_dispatch_and_resets_with_the_score(self) -> None:
+        """Read one observed split from a pair of previews without polling the receiver twice."""
+        self.use_retry_preview(G1_FACE_STUDY_PREVIEW="1", G1_FACE_VERIFY_TURNS="1")  # Legacy samples arm both.
+        face = self.ex._facial_input  # Use the body dispatch path, including the separate ordinary preview.
+        before = face.status()["practice_study"]["packet_timing"]  # No regional counters on legacy frames.
+        self.assertEqual(before["full"], before["unknown"])  # No delay can be inferred from one clock.
+        base = self.sequence
+        counters = iter(((1, 1), (2, 2), (2, 3), (2, 3), (3, 3)))  # New pair, cached read, late mouth.
+
+        def split_poll(*, now_s: float) -> FACIAL_INPUT.FaceTrackingSample:
+            full, eye = next(counters)  # An extra read would exhaust this finite input.
+            return replace(self.sample(now_s=now_s), sequence=base + full, eye_sequence=base + eye)
+
+        face.receiver.poll.side_effect = split_poll  # Change only the observed regional clocks.
+        for _ in range(5):
+            self.tick(elapsed=0.01)  # The delayed face arrives 20 ms after its eye pair.
+        timing = face.status()["practice_study"]["packet_timing"]
+        self.assertEqual((timing["full"] - before["full"], timing["together"], timing["delayed"]), (3, 1, 1))
+        self.assertEqual(timing["max_delay_ms"], 20)  # Re-reading the cached packet cannot shorten this value.
+        self.assert_zero_buffers()  # The additional metric never influences the controller.
+        face.set_enabled(False)  # Freeze the incomplete score for diagnosis.
+        self.assertEqual(face.status()["practice_study"]["packet_timing"], timing)
+        face.set_enabled(True)  # A new activation must have a fresh study and packet history.
+        self.assertIsNone(face.status()["practice_study"])
+        self.assertIsNone(face._study_timing)
 
 
 if __name__ == "__main__":

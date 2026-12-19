@@ -11,6 +11,10 @@ the original FACE recognizer and the gaze ray already supplied by the control lo
 missing ray can make a button hard to select while facial input still works.
 A lost XR session or stale face stream interrupts the exercise.
 
+To check timing independently of the prompts, run the [split-packet audit](split-timing.md).
+For gaze availability during free hands and after pickup, use the separate
+[delivery observer](carry-eye-study.md). It supplies no gesture labels or prompts.
+
 ## Try it
 
 | Goal | Command from the repository root |
@@ -34,6 +38,15 @@ offline demo needs no socket, hardware, simulator or extra Python packages.
 Pass `--verify-turns` before `--follow-up` on the Windows launcher. For
 `--live` and `--validation`, the session already chose its settings. Omit
 both flags when reading those results.
+
+### When the eye and mouth packets arrive separately
+
+The optional [packet timing section](split-timing.md#read-the-same-measurements-in-a-headset-session)
+counts complete face updates observed together with new eyes, completed later or
+lacking comparable timing. It reports eyes-only coverage separately. A mouth
+update can publish an eye command only if the latest matching complete eye pair
+reached its deadline. Reports from before this instrument omit the section.
+The first ten scores and follow-up selection are independent of these counts.
 
 ### In the headset
 
@@ -219,6 +232,9 @@ those settings respond to a fixed stimulus. They do not measure the wearer.
   count the same blink again. A fresh reversal before the mouth refreshes
   cancels the earlier turn timer. A fresh non-neutral eye pair also restarts
   recovery, even when the last full-face snapshot is still current.
+  A delayed mouth completion can publish a qualified eye action. The last eye
+  sample itself must reach the confirmation deadline. The ordinary and verified
+  previews both use this check.
 - **Calibration between fit samples.** Threshold statistics retain their
   original 30 Hz cadence, or 120 Hz for blinks. The turn-conflict and
   sustained-squint checks now use every fresh, complete observation received
@@ -284,16 +300,16 @@ one observation from input to the local report.
 
 | Source lines | What happens |
 | --- | --- |
-| [Study launcher 3–31](../tools/launch_gesture_study.bat#L3-L31) and [argument tests 78–111](../tools/tests/test_facial_launcher_controls.py#L78-L111) | Require explicit flags in order, isolate inherited settings and keep both previews anchored. |
-| [Carrying evidence 965–1091](../source/extensions/isaacsim.robot.policy.examples/isaacsim/robot/policy/examples/interactive/humanoid/eye_calibration.py#L965-L1091) and [startup 247–322](../source/extensions/isaacsim.robot.policy.examples/isaacsim/robot/policy/examples/interactive/humanoid/facial_locomotion_integration.py#L247-L322) | Validate carrying prompts, check neutral levels and preserve compatible turns when Forward requires recalibration. |
+| [Study launcher 3–31](../tools/launch_gesture_study.bat#L3-L31) and [argument tests 139–172](../tools/tests/test_facial_launcher_controls.py#L139-L172) | Require explicit flags in order, isolate inherited settings and keep both previews anchored. |
+| [Carrying evidence 965–1091](../source/extensions/isaacsim.robot.policy.examples/isaacsim/robot/policy/examples/interactive/humanoid/eye_calibration.py#L965-L1091) and [startup 249–324](../source/extensions/isaacsim.robot.policy.examples/isaacsim/robot/policy/examples/interactive/humanoid/facial_locomotion_integration.py#L249-L324) | Validate carrying prompts, check neutral levels and preserve compatible turns when Forward requires recalibration. |
 | [Wink clearance 897–962](../source/extensions/isaacsim.robot.policy.examples/isaacsim/robot/policy/examples/interactive/humanoid/eye_calibration.py#L897-L962) and [shared loader 1094–1118](../source/extensions/isaacsim.robot.policy.examples/isaacsim/robot/policy/examples/interactive/humanoid/eye_calibration.py#L1094-L1118) | Keep the runtime turn adjustment out of the persisted profile. |
 | [Capture 1365–1465](../source/extensions/isaacsim.robot.policy.examples/isaacsim/robot/policy/examples/interactive/humanoid/eye_calibration.py#L1365-L1465) | Separate duplicate reads, invalid coverage, full-rate observations and samples used in quantiles. |
-| [Blink 1367–1414](../source/extensions/isaacsim.robot.policy.examples/isaacsim/robot/policy/examples/interactive/humanoid/facial_locomotion.py#L1367-L1414) | Use the eye clock for blink evidence and the selected coverage clock for ordinary confirmation. |
-| [Dispatch 792–959](../source/extensions/isaacsim.robot.policy.examples/isaacsim/robot/policy/examples/interactive/humanoid/facial_locomotion_integration.py#L792-L959) and [observer 510–668](../source/extensions/isaacsim.robot.policy.examples/isaacsim/robot/policy/examples/interactive/humanoid/facial_locomotion_integration.py#L510-L668) | Publish the command first. Gate the study on anchored preview, isolate it from the coach and preserve fault messages. |
+| [Blink 1400–1446](../source/extensions/isaacsim.robot.policy.examples/isaacsim/robot/policy/examples/interactive/humanoid/facial_locomotion.py#L1400-L1446) | Use the eye clock for blink and hold evidence. Gate publication on the selected coverage clock. |
+| [Dispatch 825–994](../source/extensions/isaacsim.robot.policy.examples/isaacsim/robot/policy/examples/interactive/humanoid/facial_locomotion_integration.py#L825-L994) and [observer 512–698](../source/extensions/isaacsim.robot.policy.examples/isaacsim/robot/policy/examples/interactive/humanoid/facial_locomotion_integration.py#L512-L698) | Publish the command first. Gate the study on anchored preview, isolate it from the coach and preserve fault messages. |
 | [Trial 26–116](../source/extensions/isaacsim.robot.policy.examples/isaacsim/robot/policy/examples/interactive/humanoid/eye_study.py#L26-L116) and [schedule 127–172](../source/extensions/isaacsim.robot.policy.examples/isaacsim/robot/policy/examples/interactive/humanoid/eye_study.py#L127-L172) | Count holds, closures, release and gaze samples. Report the two primary blocks separately from any repeats. |
 | [Selection 10–38](../source/extensions/isaacsim.robot.policy.examples/isaacsim/robot/policy/examples/interactive/humanoid/eye_follow_up.py#L10-L38) and [completion 174–215](../source/extensions/isaacsim.robot.policy.examples/isaacsim/robot/policy/examples/interactive/humanoid/eye_study.py#L174-L215) | Select eligible sources after trial ten, shuffle once, link repeat outcomes and preserve the first score on interruption. |
 | [Observation 217–309](../source/extensions/isaacsim.robot.policy.examples/isaacsim/robot/policy/examples/interactive/humanoid/eye_study.py#L217-L309) and [panel 198–207](../source/extensions/isaacsim.robot.policy.examples/isaacsim/robot/policy/examples/interactive/humanoid/facial_controls_scene.py#L198-L207), [500–685](../source/extensions/isaacsim.robot.policy.examples/isaacsim/robot/policy/examples/interactive/humanoid/facial_controls_scene.py#L500-L685) | Score fresh packets, stop on gaps and rotate the prebuilt labels without waiting for the next bar update. |
-| [Scripted replay 25–109](../tools/gesture_lab/study_replay.py#L25-L109) and [CLI 16–134](../tools/run_eye_study.py#L16-L134) | Compare paired gaze conditions, select one source and create an HTML file only on request. |
-| [Primary report 60–203](../tools/gesture_lab/study_report.py#L60-L203), [follow-up 206–330](../tools/gesture_lab/study_report.py#L206-L330) and [rendering 333–416](../tools/gesture_lab/study_report.py#L333-L416) | Rebuild the selection, check source numbers and totals, then show completed repeats in their own table. |
-| [Native checks 86–269](../tools/validate_facial_walking.py#L86-L269), [timing 491–499](../tools/validate_facial_walking.py#L491-L499) and [flags 923–1028](../tools/validate_facial_walking.py#L923-L1028) | Check the panel against independent responses, paired measurements and motion samples during both extra prompts. |
+| [Scripted replay 25–109](../tools/gesture_lab/study_replay.py#L25-L109) and [CLI 16–193](../tools/run_eye_study.py#L16-L193) | Compare paired gaze conditions, select one source and create an HTML file only on request. |
+| [Primary report 60–203](../tools/gesture_lab/study_report.py#L60-L203), [follow-up 206–330](../tools/gesture_lab/study_report.py#L206-L330) and [rendering 333–453](../tools/gesture_lab/study_report.py#L333-L453) | Rebuild the selection, check source numbers and totals, then show completed repeats in their own table. |
+| [Native checks 173–358](../tools/validate_facial_walking.py#L173-L358), [timing 620–627](../tools/validate_facial_walking.py#L620-L627) and [flags 1051–1160](../tools/validate_facial_walking.py#L1051-L1160) | Check the panel against independent responses, paired measurements and motion samples during both extra prompts. |
 | [Report tests 259–392](../tools/tests/test_gesture_study_report_controls.py#L259-L392) and [validator tests 37–127](../tools/tests/test_gesture_study_validator_controls.py#L37-L127), [193–261](../tools/tests/test_gesture_study_validator_controls.py#L193-L261) | Exercise shuffled order, wrong actions, interrupted repeats, missing measurements and incompatible flags. |

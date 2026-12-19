@@ -2251,7 +2251,11 @@ run `python -B tools/run_eye_study.py --audit-holds` from the project root.
 
 ### Checking the carton release
 
-Run the [scripted contact fixture](../tools/validate_warehouse_delivery.py#L37-L140)
+For the paired visual check, add `--check-eyes` to the command below.
+The [delivery eye experiment](carry-eye-study.md) explains how to read the
+opposite dropout assignments in the two rounds.
+
+Run the [scripted contact fixture](../tools/validate_warehouse_delivery.py#L100-L203)
 in its own headless Isaac Sim process. It uses the real two-palm classifier
 with scripted contacts on an isolated observer. A velocity guide carries the
 rigid carton. PhysX handles its drop onto the shelf. The fixture leaves the
