@@ -7,6 +7,8 @@ from __future__ import annotations  # Keep annotations independent of test disco
 import os  # Check that inherited environment settings cannot contaminate validation.
 import sys  # Pass controlled CLI arguments and restore the caller's import path.
 import unittest  # Keep these regressions runnable on system Python.
+from dataclasses import replace  # Change only the opt-in verification flag on the starter profile.
+from itertools import product  # Replay both fixtures at each sample rate.
 from pathlib import Path  # Import tools relative to this checkout.
 from types import SimpleNamespace  # Model USD read access and stop before Kit startup.
 from unittest.mock import Mock, patch  # Isolate files, native startup and progress output.
@@ -33,11 +35,14 @@ class TestStudyValidator(unittest.TestCase):
     """Require a real, motionless recognition result and honest reporting of one scripted error."""
 
     def test_replay_real_controller_and_study_at_two_rates(self) -> None:
-        for hz, seed in ((20, 3), (60, 17)):  # Exercise different shuffled schedules and reaction clocks.
-            report = {}  # Keep the exact evidence structure used by native validation.
+        for (hz, seed), verify in product(((20, 3), (60, 17)), (False, True)):  # Match schedules by mode.
+            report = {"verify_turns": verify}  # Select only the first squint's conflicting signal.
             replay = validator._StudyReplay(report)  # Drive synthetic input only from the visible cue.
-            protocol = EyeStudy(STARTER.neutral_s, STARTER.max_sample_age_s, seed=seed)  # Real timing rules.
-            stream = PreviewStream(STARTER)  # No robot or socket needed for the actual expression classifier.
+            protocol = EyeStudy(  # One actual schedule for both sets of decisions.
+                STARTER.neutral_s, STARTER.max_sample_age_s, seed=seed, compare_original=verify
+            )
+            reference = PreviewStream(STARTER) if verify else None  # Run the ordinary rule in parallel.
+            stream = PreviewStream(replace(STARTER, verify_turns=verify))  # Use the real expression classifier.
             for tick in range(1, 65 * hz):  # Bound the test even if a phase fails to advance.
                 t = tick / hz  # The validator uses physics time rather than rendering latency.
                 expression = replay.expression(t)  # Includes one deliberate error and two short blinks.
@@ -50,9 +55,13 @@ class TestStudyValidator(unittest.TestCase):
                     weights.update(expression)
                 frame = dict(t=t, valid=True, sequence=tick, weights=weights)  # One new packet per physics tick.
                 command, diagnostic, now, _, _ = stream.step(frame)  # Run actual preview confirmation.
-                protocol.observe(command, diagnostic, now, tick, replay.cue != "squint")  # Lose only the gaze ray.
+                original = reference.step(frame)[0] if reference else None  # Identical frame for each rule.
+                protocol.observe(  # Lose only the gaze ray on both squints.
+                    command, diagnostic, now, tick, replay.cue != "squint", original=original
+                )
                 status = protocol.status()  # Score first and read the resulting visible cue second.
                 face = {"practice_study": status, "retry_coach": None}  # Ordinary hints are disabled.
+                face.update(verify_turns=verify, state=command.state)  # Include the actual per-tick action state.
                 replay.observe(face, _panel(status["cue"]), t)  # Check each display transition.
                 if replay.done:  # Stop after both real score pages have been observed.
                     break
@@ -60,11 +69,57 @@ class TestStudyValidator(unittest.TestCase):
             self.assertEqual(len(report["study_checks"]), 32)  # Thirty trial windows plus two summaries.
             self.assertEqual(len(report["study_results"]), 10)  # Exactly two complete cue blocks.
             squints = [row for row in report["study_results"] if row["prompt"] == "squint"]  # Both ray outages.
-            self.assertEqual([row["first"] for row in squints], ["turn_right", "forward"])  # Error then recovery.
+            first = None if verify else "turn_right"  # Verification must not substitute a Forward command.
+            self.assertEqual([row["first"] for row in squints], [first, "forward"])  # Error then recovery.
+            self.assertEqual(squints[0]["verdict"], "missed" if verify else "unexpected")  # Correct error type.
+            self.assertEqual(status["cue"], "wrong_0" if verify else "wrong_1")  # Check the final summary page.
             self.assertTrue(all(row["ray_delta_pp"] == 100 for row in squints))  # Fresh facial data throughout.
+            if verify:  # A real baseline error is required before claiming that a turn was withheld.
+                self.assertEqual(squints[0]["original_unexpected"], "turn_right")  # Same 100 ms pulse.
+                broken = [dict(row) for row in status["results"]]  # Preserve the real report for later checks.
+                broken[replay.prompts.index("squint")]["original_first"] = None  # Remove the ordinary turn.
+                with self.assertRaisesRegex(RuntimeError, "Original preview"):  # Totals alone cannot pass.
+                    replay._check_results(dict(status, results=broken))  # Reject a silent comparison stream.
+            else:  # Ordinary preview has no duplicate controller.
+                self.assertNotIn("original_first", squints[0])  # Preserve the original report layout.
             bad = dict(status, results=[{**row, "ray_delta_pp": 0.0} for row in status["results"]])  # Drop evidence.
             with self.assertRaisesRegex(RuntimeError, "paired ray change"):  # Totals alone cannot pass.
                 replay._check_results(bad)  # Check every prompt against the observed outage schedule.
+
+    def test_pulse_is_one_tenth_second_and_would_turn_without_verification(self) -> None:
+        replay = validator._StudyReplay({"verify_turns": True})  # Generate the exact native pulse offline.
+        replay.cue, replay.prompts = "squint", ["squint"]  # Isolate the manipulated cue.
+        replay.since = 2.0  # Use a nonzero origin to catch timing errors at 2.60 seconds.
+        strong = []  # Record the exact activation-level sample times.
+        actions = set()  # Keep independent evidence that this stimulus can cause a turn.
+        baseline = PreviewStream(STARTER)  # Send the pulse to the ordinary recognizer without verification.
+        for tick in range(301):  # Model a 100 Hz stationary scene with two initial seconds of neutral.
+            now = tick / 100  # The stimulus begins at 2.50 seconds.
+            signal = replay.expression(now)  # Drive the same fixture used in the headless scene.
+            if tick < 250:  # No earlier spike may seed a pending action.
+                self.assertIsNone(signal)
+            else:
+                self.assertEqual(signal["EyesClosedL"], 0.13)  # Keep the opposite eye just below release.
+                self.assertEqual((signal["LidTightenerL"], signal["LidTightenerR"]), (0.43, 0.41))  # Bilateral.
+                if signal["EyesClosedR"] == 0.32:  # Count the exact width above the right start marker.
+                    strong.append(tick)
+                else:
+                    self.assertEqual(signal["EyesClosedR"], 0.24)  # Sustain a candidate below activation.
+            weights = signal or dict.fromkeys(("EyesClosedL", "EyesClosedR", "LidTightenerL", "LidTightenerR"), 0.0)
+            command, *_ = baseline.step(dict(t=now, valid=True, sequence=tick, weights=weights))  # Normal stream.
+            if command.state == "preview":  # Ignore a pending candidate.
+                actions.add(command.target)
+        self.assertEqual(strong, list(range(250, 260)))  # Exactly ten strong samples at 100 Hz.
+        self.assertEqual(actions, {"turn_right"})  # Verify that the control case genuinely triggers a turn.
+
+    def test_disabled_verification_and_any_confirmed_pulse_command_fail(self) -> None:
+        replay = validator._StudyReplay({"verify_turns": True})  # Require actual runtime opt-in.
+        replay.cue, replay.prompts = "squint", ["squint"]  # First squint is the only withheld prompt.
+        panel = _panel("squint")  # No change of scene text should be necessary to detect this failure.
+        with self.assertRaisesRegex(RuntimeError, "verification mode"):  # Ignore a matching aggregate score.
+            replay.observe({"verify_turns": False}, panel, 1.0)  # Simulate lost environment routing.
+        with self.assertRaisesRegex(RuntimeError, "produced a command"):  # Fail on the first preview tick.
+            replay.observe({"verify_turns": True, "state": "preview"}, panel, 1.0)  # Even a short flicker fails.
 
     def test_invisible_label_or_unexpected_hint_fails_validation(self) -> None:
         status = {"practice_study": EyeStudy(0.25, 0.25).status(), "retry_coach": None}  # Initial relaxation.
@@ -96,12 +151,16 @@ class TestStudyValidator(unittest.TestCase):
                 validator._check_study_motion(report)  # A zero command alone cannot make the fixture pass.
 
     def test_incompatible_study_modes_fail_before_native_startup(self) -> None:
-        base = ["validator", "--output-dir", "unused", "--study-preview"]  # No files should be created.
+        base = ["validator", "--output-dir", "unused"]  # No files should be created.
         for option in (
-            ["--mode", "move"],  # Never accept physical locomotion.
-            ["--forward-gesture", "jaw"],  # The prompt set requires squint-based Forward.
-            ["--control-mode", "step"],  # A completed step cannot prove a sustained facial hold.
-            ["--retry-preview"],  # A coaching message could change a scored response.
+            ["--study-preview", "--mode", "move"],  # Never accept physical locomotion.
+            ["--study-preview", "--forward-gesture", "jaw"],  # The prompt set requires squint-based Forward.
+            ["--study-preview", "--control-mode", "step"],  # A completed step cannot prove a sustained hold.
+            ["--study-preview", "--retry-preview"],  # A coaching message could change a scored response.
+            ["--verify-turns"],  # Verification cannot be enabled on an ordinary preview.
+            ["--verify-turns", "--retry-preview"],  # The retry coach is a separate exercise.
+            ["--verify-turns", "--study-preview", "--mode", "move"],  # Verification must remain anchored.
+            ["--verify-turns", "--study-preview", "--forward-gesture", "jaw"],  # Require bilateral tightening.
         ):
             with (
                 patch.object(sys, "argv", base + option),  # Pass the unsafe combination to the actual parser.
@@ -113,15 +172,21 @@ class TestStudyValidator(unittest.TestCase):
                 self.assertEqual(error.exception.code, 2, option)  # Standard argument error exit status.
 
     def test_explicit_mode_isolation_preserves_kit_arguments(self) -> None:
-        for option, study, retry in (([], "0", "0"), (["--study-preview"], "1", "0"), (["--retry-preview"], "0", "1")):
+        for option, study, retry, verify in (
+            ([], "0", "0", "0"),  # Ordinary validation ignores every inherited opt-in.
+            (["--study-preview"], "1", "0", "0"),  # The original wrong-turn fixture is unchanged.
+            (["--retry-preview"], "0", "1", "0"),  # Coaching cannot enable the turn experiment.
+            (["--study-preview", "--verify-turns"], "1", "0", "1"),  # Only this case uses the brief pulse.
+        ):
             args = ["validator", "--output-dir", "unused", *option, "--/app/vulkan=false"]  # Normal Kit option.
             start = Mock(side_effect=RuntimeError("stop before native startup"))  # No real application launch.
             with (
                 patch.object(sys, "argv", args),  # Restore global command-line arguments afterward.
                 patch.dict(sys.modules, {"isaacsim": SimpleNamespace(SimulationApp=start)}),  # Fake only startup.
                 patch.dict(os.environ, G1_FACE_STUDY_PREVIEW="1", G1_FACE_RETRY_PREVIEW="1"),  # Polluted parent.
+                patch.dict(os.environ, G1_FACE_VERIFY_TURNS="1"),  # Clear an inherited experiment as well.
                 patch.object(Path, "mkdir"),  # No output directory.
-                patch.object(validator, "_write_report"),  # No local report files.
+                patch.object(validator, "_write_report") as write,  # Capture the evidence without local files.
                 patch.object(validator, "print", create=True),  # Silence the expected failure message.
             ):
                 self.assertEqual(validator.main(), 1)  # The fake native startup deliberately fails.
@@ -129,4 +194,6 @@ class TestStudyValidator(unittest.TestCase):
                 self.assertEqual(sys.argv, ["validator", "--/app/vulkan=false"])  # Pass only Kit options through.
                 self.assertEqual(os.environ["G1_FACE_STUDY_PREVIEW"], study)  # Never inherit study mode.
                 self.assertEqual(os.environ["G1_FACE_RETRY_PREVIEW"], retry)  # No simultaneous hints.
+                self.assertEqual(os.environ["G1_FACE_VERIFY_TURNS"], verify)  # Require deliberate enabling.
+                self.assertIs(write.call_args.args[1]["verify_turns"], verify == "1")  # Keep the mode in JSON.
                 self.assertEqual(os.environ["G1_FACE_MODE"], "hold")  # Match scoring semantics.

@@ -24,6 +24,7 @@ operating the project does not require building the whole simulator.
 [Setup and controls](HUMANOID_VR_CONTROL.md) ·
 [Gaze and squint walkthrough](docs/gaze-and-squint.md) ·
 [Ten-cue headset check](docs/gesture-study.md) ·
+[Turn verification and timing results](docs/turn-verification.md) ·
 [Squint and wink experiments](docs/gesture-lab.md) ·
 [Gesture practice and retries](docs/gesture-recovery.md) ·
 [G1 control and delivery walkthrough](docs/humanoid-system-walkthrough.md) ·
@@ -45,19 +46,40 @@ before it. The robot stays anchored. Use one of these starting points.
 | Goal | Command from the repository root |
 | --- | --- |
 | Scripted example without a headset | `python -B tools/run_eye_study.py --demo --html output/eye_study/demo.html` |
+| See both decisions on a single scripted squint | `python -B tools/run_eye_study.py --demo --verify-turns --html output/eye_study/paired.html` |
+| Measure missed winks and false turns at eight rates | `python -B tools/run_eye_study.py --compare-turns --html output/eye_study/turns.html` |
 | Guided practice after [VR setup](#start-the-humanoid-in-preview) | `.\tools\launch_gesture_study.bat` |
+| Compare on the same headset packets in anchored preview | `.\tools\launch_gesture_study.bat --verify-turns` |
 | Inspect the completed exercise while the scene is still open | `python -B tools/run_eye_study.py --live` |
 
-The new checks passed **1,600 offline humanoid tests** and **119 EEG
-tests**. Scripted Isaac Sim 6.1 checks covered the ten cues, six facial
-walking directions and four gaze directions. In [320 controlled trials](docs/gesture-study.md#reproducible-comparison),
-losing the gaze ray alone left FACE results unchanged. A brief right-eye
-closure during a squint could still cause an unwanted right turn. The
-exercise measures that error and keeps it visible after a correction.
+**What causes an unwanted turn?** In [320 scripted trials](docs/gesture-study.md#reproducible-comparison),
+removing the gaze ray alone left FACE results unchanged. A short closure
+of one eye during a squint could start a wink. The optional
+[time check](docs/turn-verification.md) requires sustained closure evidence
+when both lids tighten. It compares the displayed result with a separate
+ordinary preview on the same input. Neither can move the anchored robot.
 
-This revision also fixes [three sources of inconsistency](docs/gesture-study.md#other-fixes-in-this-revision)
-in blink timing, calibration between samples and older box-carrying profiles.
-Headset fit and real gesture accuracy remain open checks.
+| Starter settings, fixed-rate synthetic replays | Ordinary | Time check |
+| --- | ---: | ---: |
+| Squints that caused a turn | 24/72 | 0/72 |
+| Squints that correctly requested Forward | 26/72 | 26/72 |
+| Clean intentional winks recognized | 16/16 | 16/16 |
+| Winks with both lids tight recognized | 16/16 | 15/16 |
+| All cases correct, including ambiguous winks | 90/144 | 81/144 |
+
+The check blocked turns without recovering Forward. It also missed all eight
+intentional winks that used the same signals as a disputed squint. For that
+reason it stays **opt-in and preview-only**. Long closures can still turn.
+The [timing results](docs/turn-verification.md#uneven-polling) include
+uneven sampling, delays and pulses that begin between polls.
+
+The [recognition fixes](docs/gesture-study.md#other-fixes-in-this-revision)
+cover split blink and wink packets, gestures between calibration samples,
+and older profiles that could trigger Forward or a turn at carrying rest.
+**1,651 offline humanoid tests and 119 EEG tests passed locally.**
+Scripted Isaac Sim 6.1 checks covered the guided study, six facial walking
+directions, four gaze directions and two carton deliveries. Headset fit,
+real expression accuracy and physical grasp quality still need direct checks.
 
 <details>
 <summary>Earlier review fixes and baseline results</summary>

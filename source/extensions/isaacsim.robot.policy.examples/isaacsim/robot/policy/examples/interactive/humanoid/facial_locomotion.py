@@ -94,6 +94,7 @@ class FacialLocomotionConfig:
             Step mode rearms between commands. Armed hold mode supports direct confirmed gesture changes.
         max_sample_age_s: Maximum accepted receive age and update interruption.
         max_gesture_s: Maximum duration for completing a unilateral wink.
+        verify_turns: In preview, recheck competing turns after the longer of the two confirmation windows.
 
     Raises:
         ValueError: A value is nonfinite, has the wrong type or is outside its range.
@@ -140,6 +141,7 @@ class FacialLocomotionConfig:
     max_sample_age_s: float = 0.25
     max_gesture_s: float = 2.0
     squint_enabled: bool = True
+    verify_turns: bool = False  # Optional anchored experiment for competing bilateral tightening and wink signals.
 
     def __post_init__(self) -> None:
         """Validate settings before any gesture can request movement."""
@@ -149,6 +151,10 @@ class FacialLocomotionConfig:
             raise ValueError("heading_hold must be a boolean")
         if type(self.squint_enabled) is not bool:
             raise ValueError("squint_enabled must be a boolean")
+        if type(self.verify_turns) is not bool:  # A nonempty string must never silently change recognition.
+            raise ValueError("verify_turns must be a boolean")
+        if self.verify_turns and (not self.preview or self.control_mode != "hold" or self.forward_gesture != "squint"):
+            raise ValueError("verify_turns requires a squint hold preview")  # Exclude every walking configuration.
         if self.control_mode not in ("hold", "step"):
             raise ValueError("control_mode must be hold or step")
         if self.forward_gesture not in ("jaw", "squint"):
@@ -358,6 +364,10 @@ class FacialLocomotion:
         self._neutral_since_s: float | None = None
         self._candidate: str | None = None
         self._candidate_since_s: float | None = None
+        self._turn_overlap = None  # Retain only the side with competing evidence from a complete eye update.
+        self._withheld_turn = None  # Report an explicit abstention until the next full neutral interval.
+        self._turn_evidence: tuple[str, float, bool] | None = None  # Latest complete side, time and activation.
+        self._turn_support_s = 0.0  # Measure supported time independently of polling frequency.
         self._wink_confirmed = False
         self._blink_blocked = False
         self._blink_relaxed_since_s: float | None = None
@@ -367,9 +377,13 @@ class FacialLocomotion:
         self._squint_armed = False
         self._full_neutral_start: tuple[float, int] | None = None
 
-    def _clear_hold_candidate(self) -> None:
+    def _clear_hold_candidate(self, *, keep_eye_history: bool = False) -> None:
         """Restart confirmation without discarding the preceding neutral arming."""
         self._candidate = self._candidate_since_s = None
+        self._turn_support_s = 0.0  # No support can carry across a restarted confirmation clock.
+        if not keep_eye_history:  # A partial field can stop confirmation without proving a complete eye release.
+            self._turn_overlap = None  # A fresh release ends the disputed turn.
+            self._turn_evidence = None  # Fresh evidence is needed for the next candidate.
         self._wink_confirmed = False
 
     def _publish(
@@ -687,7 +701,9 @@ class FacialLocomotion:
             diagnostic["gesture"] = "partial_squint"
 
         if not self._neutral_ready:
-            diagnostic["blocker"] = "neutral"
+            diagnostic["blocker"] = "turn_withheld" if self._withheld_turn else "neutral"  # Explain a veto.
+            if self._withheld_turn:  # A rejected candidate never becomes a real command.
+                diagnostic["withheld_turn"] = self._withheld_turn  # Retain the side for the optional report.
         elif squint and wink is None and self.config.control_mode == "hold" and not self._squint_armed:
             diagnostic["blocker"] = "release_lids"
         elif wink is not None or squint:
@@ -978,7 +994,30 @@ class FacialLocomotion:
                 self._hold_paused_heading_yaw = None
         self._hold_paused_action = action
 
-    def _update_hold(self, values: dict[str, float], *, fresh: bool, **motion) -> FacialLocomotionCommand:
+    def _observe_turn(self, desired: str, values: dict[str, float], now_s: float) -> None:
+        """Accumulate elapsed time between adjacent strong readings, never counting isolated peaks."""
+        if self._turn_overlap != desired:  # A change of direction cannot transfer a conflict to the other eye.
+            self._turn_overlap = None
+        if not desired.startswith("turn"):  # Other requests supply no evidence about a future wink.
+            self._turn_evidence = None
+            self._turn_support_s = 0.0
+            return
+        if all(values[name] >= self._squint_threshold_for(name) for name in SQUINT_WEIGHTS):
+            self._turn_overlap = desired  # A complete competing pair may arrive before the mouth refresh.
+        eye = "EyesClosedL" if desired == "turn_left" else "EyesClosedR"  # Check the actual turning side.
+        strong = values[eye] >= self._threshold_for(desired)  # Use activation, not release, to support a start.
+        previous = self._turn_evidence  # Retain one timestamp and two categorical decisions.
+        if previous and previous[0] == desired and self._candidate == desired:
+            if strong and previous[2] and now_s - previous[1] <= self.config.max_sample_age_s + 1e-12:
+                start = max(previous[1], self._candidate_since_s)  # Exclude time before the full candidate began.
+                self._turn_support_s += now_s - start  # Both ends of this interval support activation.
+        else:
+            self._turn_support_s = 0.0  # An interrupted or reversed eye sequence cannot extend earlier support.
+        self._turn_evidence = (desired, now_s, strong)  # Retain no raw channel values.
+
+    def _update_hold(
+        self, values: dict[str, float], *, fresh: bool, fresh_eyes: bool, **motion: object
+    ) -> FacialLocomotionCommand:
         """Resolve held gestures without allowing a transient to permanently lock them out."""
         now_s = motion["now_s"]
         low = self.config.release_threshold
@@ -1002,8 +1041,9 @@ class FacialLocomotion:
                     self._neutral_since_s = now_s
                 if now_s - self._neutral_since_s + 1e-12 >= self.config.neutral_s:
                     self._neutral_ready = True
-            elif fresh:
-                self._neutral_since_s = None
+                    self._withheld_turn = None  # A new effort cannot inherit an earlier refusal.
+            elif fresh or (fresh_eyes and not neutral):  # New eyes can break a rest before the mouth refreshes.
+                self._neutral_since_s = None  # Only full coverage in the selected mode can complete arming.
             return self._publish(
                 "idle" if self._neutral_ready else "awaiting_neutral",
                 (
@@ -1070,7 +1110,7 @@ class FacialLocomotion:
                 return self.command
         resuming = desired is not None and desired == self._hold_paused_action
         if desired is None:
-            self._clear_hold_candidate()
+            self._clear_hold_candidate(keep_eye_history=self.config.verify_turns and not fresh_eyes)
             ready_for_expression = neutral or (eyes_open and no_mouth_conflict)
             state = "idle" if ready_for_expression else "confirming"
             detail = "Ready for another expression" if ready_for_expression else "Waiting for one clear expression"
@@ -1097,16 +1137,39 @@ class FacialLocomotion:
                 stop_immediately=self._hold_paused_action is not None
                 or (old_action is not None and not (eyes_open and no_mouth_conflict)),
             )
-        if not fresh:
-            return self._publish("confirming", "Waiting for a fresh expression sample", target=desired)
-        if self._candidate != desired:
+        if fresh_eyes and not fresh and self._candidate is not None and self._candidate != desired:
+            # A complete eye reversal ends the old timer and its lower release gate even if the mouth lags.
+            self._clear_hold_candidate()  # The new direction must earn its own complete confirmation.
+        if fresh and self._candidate != desired:  # Only the original coverage clock can start confirmation.
             self._candidate = desired
             self._candidate_since_s = now_s
+            self._turn_support_s = 0.0  # Reset elapsed support, keeping any earlier overlapping eye-only observation.
+        verify = self.config.verify_turns and self._squint_can_move  # The extra rule is confined to the study.
+        if verify and fresh_eyes:  # Neither partial fields nor repeated reads can prove or erase an overlap.
+            self._observe_turn(desired, values, now_s)  # Keep the independent eye and whole-face clocks separate.
+        if not fresh:  # As before, the selected full-face or eye-only clock must also advance.
+            return self._publish("confirming", "Waiting for a fresh expression sample", target=desired)
         elapsed = now_s - self._candidate_since_s
         post_blink_wink = self._blink_blocked and desired.startswith("turn")
         confirmation_s = self._confirmation_for(desired)
         if post_blink_wink:
             confirmation_s = max(confirmation_s, self.config.post_blink_wink_confirm_s)
+        if verify and self._turn_overlap == desired:  # Compare both gestures on the longer confirmation interval.
+            confirmation_s = max(confirmation_s, self.config.squint_confirm_s)  # Never shorten a blink guard.
+            if elapsed + 1e-12 >= confirmation_s:  # A strong early peak alone cannot establish a turn.
+                deadline = self._candidate_since_s + confirmation_s  # Require evidence at or after this time.
+                evidence = self._turn_evidence  # Late full-face packets may reuse previously observed eyes.
+                if evidence is None or evidence[0] != desired or evidence[1] + 1e-12 < deadline:
+                    return self._publish("confirming", "Waiting for a fresh eye pair", target=desired)
+                eye = "EyesClosedL" if desired == "turn_left" else "EyesClosedR"  # Check the current packet too.
+                span = evidence[1] - self._candidate_since_s  # Never charge a mouth-only delay to eye coverage.
+                supported = self._turn_support_s + 1e-12 >= 0.5 * span  # Reject two isolated endpoint spikes.
+                if not supported or not evidence[2] or values[eye] < self._threshold_for(desired):
+                    self._clear_recognition()  # Neither a turn nor a substitute Forward may start from this effort.
+                    self._withheld_turn = desired  # Expose the blocked side only as a diagnosis.
+                    return self._publish(  # Recovery requires a completely new neutral interval.
+                        "awaiting_neutral", "Wink weakened during squint. Relax both eyes", stop_immediately=True
+                    )
         if elapsed + 1e-12 < confirmation_s:
             return self._publish(
                 "confirming",
@@ -1342,7 +1405,7 @@ class FacialLocomotion:
             fresh_eyes = eye_sequence != previous_eye_sequence if shared_eyes else fresh
             if fresh_eyes:  # Legacy inputs without a separate eye counter retain their original timing.
                 self._update_blink_latch(values, now_s)
-            return self._update_hold(values, fresh=fresh, **arguments)
+            return self._update_hold(values, fresh=fresh, fresh_eyes=fresh_eyes, **arguments)  # Two input clocks.
         if self._action is not None:
             return self._advance_motion(**arguments)
         if not fresh:

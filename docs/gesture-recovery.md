@@ -7,8 +7,9 @@ disputed turn. **Withholding a turn still left the Forward request unanswered.**
 This experiment asks whether a fresh attempt can supply the missing evidence.
 The person chooses what to repeat. The software never turns an uncertain
 wink into Forward. The G1 panel gives advice only in anchored preview.
-The movement controller, thresholds, physical stop checks and ordinary
-launcher defaults are unchanged.
+The retry observer leaves the recognized command, thresholds and physical
+stop checks alone. The separate [turn verification experiment](turn-verification.md)
+tests withholding a disputed turn in an anchored study.
 
 ## Choose a starting point
 
@@ -101,6 +102,14 @@ on the same preview tick. The following timing values are experimental choices.
    window, complete tracking, no wrong guarded direction anywhere and a fresh
    observation after the hold stops. Preserve a later wrong turn even if the
    first retry was correct. An initial accepted wrong turn stays an error.
+
+The underlying FACE recognizer also tracks the eyes separately from a
+slower mouth stream. A complete eye pair can interrupt rest before the
+next full face arrives. In full-face mode, finishing the rest still needs
+a fresh full face. A reversal during a pending wink cancels its original
+timer. Returning to that side requires a new crossing and confirmation.
+The [split-packet checks](../tools/tests/test_gesture_turn_verification_controls.py#L202-L226)
+reproduce both cases.
 
 A separate warning handles a different case. A supported turn can remain
 active below its original start threshold because the release threshold is
@@ -251,19 +260,21 @@ order to trace a sample from the launcher or terminal to its final score.
 | [Traces 20–77](../tools/gesture_lab/retry_traces.py#L20-L77) | Define the gestures and both matched pairs. Keep eye closure and lid tightening distinct. |
 | [Traces 78–125](../tools/gesture_lab/retry_traces.py#L78-L125) | Schedule cue, release, loss and retry on one clock. Reuse the seed for matched inputs. |
 | [Acquisition 23–46](../tools/gesture_lab/acquisition.py#L23-L46) and [74–92](../tools/gesture_lab/acquisition.py#L74-L92) | Poll at measured times, skip missed deadlines, limit startup to ten seconds and release the receiver on cancellation. |
-| [Preview 67–117](../tools/gesture_lab/engine.py#L67-L117) | Carry the packet clock and age into the real hold recognizer. Reject backwards time, a fault or nonzero velocity. |
+| [Profile 44–66](../tools/gesture_lab/engine.py#L44-L66) | Check the selected profile for a conflicting resting pose, including complete carrying measurements. The retry lab replays the stored markers. The ten-cue study can apply eligible legacy adjustments in memory. |
+| [Preview 69–119](../tools/gesture_lab/engine.py#L69-L119) | Carry the packet clock and age into the real hold recognizer. Reject backwards time, a fault or nonzero velocity. |
+| [Rest 1018–1054](../source/extensions/isaacsim.robot.policy.examples/isaacsim/robot/policy/examples/interactive/humanoid/facial_locomotion.py#L1018-L1054) and [turn timing 1140–1156](../source/extensions/isaacsim.robot.policy.examples/isaacsim/robot/policy/examples/interactive/humanoid/facial_locomotion.py#L1140-L1156) | Stop interrupted rest and reversed wink attempts on the eye clock. Start a new candidate only when its selected input stream is fresh. |
 | [Guard 13–87](../source/extensions/isaacsim.robot.policy.examples/isaacsim/robot/policy/examples/interactive/humanoid/eye_retry.py#L13-L87) | Require fresh, sustained closure support when the two lid signals compete with a wink. The original lab imports this same class. |
 | [Observer 90–173](../source/extensions/isaacsim.robot.policy.examples/isaacsim/robot/policy/examples/interactive/humanoid/eye_retry.py#L90-L173) | Initialize the timers, expose a copied status, end a single retry and identify persistent blocked starts. |
 | [Observer 174–191](../source/extensions/isaacsim.robot.policy.examples/isaacsim/robot/policy/examples/interactive/humanoid/eye_retry.py#L174-L191) | Check support after an accepted turn. A short dip or duplicate eye packet cannot produce a warning by itself. |
 | [Observer 192–278](../source/extensions/isaacsim.robot.policy.examples/isaacsim/robot/policy/examples/interactive/humanoid/eye_retry.py#L192-L278) | Handle split eye and mouth updates, stale tracking, neutral timing, early attempts, expiry and independent confirmation. |
-| [Integration 482–618](../source/extensions/isaacsim.robot.policy.examples/isaacsim/robot/policy/examples/interactive/humanoid/facial_locomotion_integration.py#L482-L618) | Restrict advice to eligible preview. Save the original gate and defer to fault, session, tracking and brake messages. |
-| [Dispatch 740–919](../source/extensions/isaacsim.robot.policy.examples/isaacsim/robot/policy/examples/interactive/humanoid/facial_locomotion_integration.py#L740-L919) | Use the host's ray and control readiness, handle handoffs, publish the existing command, then copy recent practice events on status reads. |
-| [Labels 70–75](../source/extensions/isaacsim.robot.policy.examples/isaacsim/robot/policy/examples/interactive/humanoid/facial_controls_scene.py#L70-L75) and [refresh 541–566](../source/extensions/isaacsim.robot.policy.examples/isaacsim/robot/policy/examples/interactive/humanoid/facial_controls_scene.py#L541-L566) | Select existing scene text and clear obsolete advice immediately on an interruption. |
+| [Integration 494–532](../source/extensions/isaacsim.robot.policy.examples/isaacsim/robot/policy/examples/interactive/humanoid/facial_locomotion_integration.py#L494-L532) and [571–649](../source/extensions/isaacsim.robot.policy.examples/isaacsim/robot/policy/examples/interactive/humanoid/facial_locomotion_integration.py#L571-L649) | Restrict advice to eligible preview. Save the original gate and defer to fault, session, tracking and brake messages. |
+| [Dispatch 773–955](../source/extensions/isaacsim.robot.policy.examples/isaacsim/robot/policy/examples/interactive/humanoid/facial_locomotion_integration.py#L773-L955) | Use the host's ray and control readiness, handle handoffs, publish the existing command, then copy recent practice events on status reads. |
+| [Labels 70–75](../source/extensions/isaacsim.robot.policy.examples/isaacsim/robot/policy/examples/interactive/humanoid/facial_controls_scene.py#L70-L75) and [refresh 543–568](../source/extensions/isaacsim.robot.policy.examples/isaacsim/robot/policy/examples/interactive/humanoid/facial_controls_scene.py#L543-L568) | Select existing scene text and clear obsolete advice immediately on an interruption. |
 | [Live study 22–91](../tools/gesture_lab/retry_study.py#L22-L91) | Shuffle both conditions, align **NOW**, show only the assigned prompts and reject a missing start or release tail. |
 | [Observer records 14–48](../tools/gesture_lab/recovery.py#L14-L48) | Retain the derived preview and guarded responses alongside timing evidence. No cue label reaches the recognizer. |
 | [Scoring 50–145](../tools/gesture_lab/recovery.py#L50-L145) | Locate the first invitation, count all direction errors, verify a fresh release and calculate elapsed times. |
 | [Export 93–145](../tools/gesture_lab/retry_study.py#L93-L145) and [report](../tools/gesture_lab/retry_report.py) | Count every request, separate the two live conditions and write categorical scores to local CSV, JSON and offline HTML. |
-| [Native validation 410–479](../tools/validate_facial_walking.py#L410-L479) | Inject the scripted eye sequence, verify the selected USD text and actual target, interrupt tracking and check the bounded event history. |
+| [Native validation 446–515](../tools/validate_facial_walking.py#L446-L515) | Inject the scripted eye sequence, verify the selected USD text and actual target, interrupt tracking and check the bounded event history. |
 
 ## Repeat the validation
 

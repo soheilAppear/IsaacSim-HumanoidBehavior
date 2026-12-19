@@ -782,6 +782,20 @@ In `trials.csv`, `right_eye` during a left wink refers to the opposite eye.
 turn completes. Relax **both** lids and try again. See the
 [measurement protocol and results](docs/gesture-lab.md) before changing thresholds.
 
+#### Check an unintended turn
+
+Use `.\tools\launch_gesture_study.bat` for a [ten-cue check](docs/gesture-study.md)
+with the robot anchored. After loading the scene, start XR, enable FACE and
+follow the instructions on the eye panel. The score separates unexpected
+commands from missed requests. Once it appears, run `python -B tools/run_eye_study.py --live`
+while the scene is open. A normal check requires no file export.
+
+For a [comparison on the same expression](docs/turn-verification.md#compare-a-single-attempt),
+launch a new session with `.\tools\launch_gesture_study.bat --verify-turns`.
+**TURN BLOCKED RELAX** means the experimental rule withheld a turn.
+Release both lids. Check for missed intentional winks as well as unwanted
+turns in the report. The walking launcher does not enable this experiment.
+
 #### Practice a second attempt
 
 Use `.\tools\launch_gesture_practice.bat` without arguments. It starts the

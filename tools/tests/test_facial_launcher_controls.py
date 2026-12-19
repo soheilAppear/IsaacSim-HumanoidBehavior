@@ -95,6 +95,19 @@ class TestFacialLauncherControls(unittest.TestCase):
         _, values, _ = self._run_launcher(practice=True, overrides={"G1_FACE_STUDY_PREVIEW": "1"})
         self.assertEqual(values["G1_FACE_STUDY_PREVIEW"], "0")  # Practice must still use the retry coach.
 
+    def test_turn_check_is_explicit_and_cannot_forward_motion(self) -> None:
+        """Exercise the comparison flag in the actual Windows launcher chain."""
+        inherited = {"G1_FACE_VERIFY_TURNS": "1", "G1_FACE_PREVIEW": "0", "G1_GAZE_PREVIEW": "0"}
+        _, values, _ = self._run_launcher(study=True, overrides=inherited)  # Ignore a stale opt-in.
+        self.assertEqual(values["G1_FACE_VERIFY_TURNS"], "0")  # Keep the original condition reproducible.
+        result, values, args = self._run_launcher("--verify-turns", study=True, overrides=inherited)
+        self.assertEqual((result.returncode, args), (0, "--no-recording"))  # Never forward comparison flags.
+        for key in ("G1_FACE_VERIFY_TURNS", "G1_FACE_STUDY_PREVIEW", "G1_FACE_PREVIEW", "G1_GAZE_PREVIEW"):
+            self.assertEqual(values[key], "1")  # Require an explicit check in both anchored previews.
+        for options in (("--verify-turns", "--move"), ("--move", "--verify-turns"), ("--other",)):
+            result, values, _ = self._run_launcher(*options, study=True)  # Validate all unsupported shapes.
+            self.assertEqual((result.returncode, values), (2, {}))  # Reject before starting Isaac Sim.
+
     def test_default_preview_overrides_inherited_motion(self) -> None:
         result, values, forwarded = self._run_launcher(
             overrides={"G1_GAZE_PREVIEW": "0", "G1_FACE_PREVIEW": "0", "G1_FACE_ENABLED": "0"}

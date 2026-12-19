@@ -23,6 +23,8 @@ _ACTIONS = {  # Never display a free-form target received from the running appli
     "strafe_right": "Step right",  # Keep the side visible.
     "back": "Backward",  # A pucker may be an unexpected response.
 }
+_TARGETS = {"squint": "forward", "wink_left": "turn_left", "wink_right": "turn_right"}  # Blink and rest are quiet.
+_ORIGINAL = {"original_first", "original_unexpected", "original_onset_ms", "original_longest_ms"}  # One complete view.
 _VERDICTS = {  # Translate each score into an operator-readable explanation.
     "matched": "Matched",  # Includes a successful release.
     "unexpected": "Unexpected",  # Include the first incorrect action even after a correct one.
@@ -43,6 +45,7 @@ _GATES = {  # Limit gate text to the controller's fixed vocabulary.
     "right_squint_strength": "Check right lid",  # Check both markers in preview.
     "confirming": "Confirming",  # A normal pending interval can dominate this column.
     "neutral": "Relax first",  # Observe the neutral requirement before trying again.
+    "turn_withheld": "Turn blocked",  # The optional late check requested a new neutral interval.
     None: "—",  # No recorded gate.
 }
 
@@ -78,6 +81,8 @@ def rows_for_display(study: dict) -> list[tuple[str, ...]]:
             raise ValueError("Inconsistent trial verdict.")
         if row["unexpected"] is not None:  # A corrected direction can otherwise hide the actual failure.
             verdict += " · " + _ACTIONS[row["unexpected"]]  # Show what went wrong.
+        if row.get("withheld") in ("turn_left", "turn_right"):  # Older summaries omitted explicit abstentions.
+            verdict += " · " + _ACTIONS[row["withheld"]] + " blocked"  # Keep a miss distinct from a correction.
         onset = row["onset_ms"]  # Silence is not a zero-millisecond response.
         output.append(  # Never copy raw values, sample dictionaries, thresholds or file names.
             (
@@ -101,12 +106,88 @@ def guidance(study: dict) -> str:
     rows = study["results"]  # Use the same completed run as the table.
     if any(row["unexpected"] is not None for row in rows):  # Never hide a wrong direction behind the total.
         return "Stay in preview. Repeat the unexpected cue after relaxing both eyes. Check the direction before moving."
+    if any(row.get("withheld") for row in rows):  # Show the tradeoff when a competing turn was refused.
+        return (
+            "A competing turn was blocked. Relax both eyes before trying again. A blocked turn cannot recover Forward."
+        )
     for eye in ("left", "right"):  # A blocked wink calls for the opposite eye to stay open.
         if any(row["gate"] == f"{eye}_eye" and row["verdict"] == "missed" for row in rows):
             return f"Watch the {eye} closure bar during the opposite wink. Repeat full eye calibration in preview."
     if any(not row["matched"] for row in rows):  # Include late releases and inconclusive negative controls.
         return "Repeat the flagged prompts in preview. Relax when asked and check the confirmation and release bars."
     return "Repeat the check after refitting the headset. Ten matches alone cannot establish reliable walking."
+
+
+def _response(row: dict, prefix: str) -> tuple[str, str, int, int | None]:
+    """Check command and timing consistency for either view of the same instruction."""
+    first = row[prefix + "first"]  # An initial error and a later correction can coexist.
+    unexpected = row[prefix + "unexpected"]  # A correct start can also be followed by an error.
+    for action in (first, unexpected):  # Refuse unknown commands without echoing arbitrary source values.
+        if action is not None and (type(action) is not str or action not in _ACTIONS):
+            raise ValueError("Unknown paired preview action.")
+    target = _TARGETS.get(row["prompt"])  # Infer the requested command only from a validated prompt.
+    hold = _integer(row[prefix + "longest_ms"])  # Measure only a continuous requested action during the cue.
+    onset = row[prefix + "onset_ms"]  # Absent timings must never be treated as zero delay.
+    if onset is None:
+        if hold or first != unexpected:  # Without a requested response, any first command is unexpected.
+            raise ValueError("Inconsistent paired preview without a requested response.")
+    else:
+        onset = _integer(onset)  # Reject booleans and fractional or negative milliseconds.
+        if target is None or first is None or (first != target and first != unexpected):
+            raise ValueError("Inconsistent paired preview response.")  # Quiet controls have no target onset.
+        if onset + hold > 2751:  # 2.5 s prompt plus at most one 250 ms packet gap and rounding.
+            raise ValueError("Paired timing exceeds the prompt window.")
+    return _ACTIONS[first], _ACTIONS[unexpected], hold, onset  # Pass only known labels and validated numbers.
+
+
+def _paired_previews(study: dict, console: list[str]) -> str:
+    """Compare simultaneous responses without grading the original controller on another preview's release."""
+    rows = study["results"]  # The main table has already required two balanced five-cue blocks.
+    if not any(_ORIGINAL.intersection(row) for row in rows):  # Older verified runs have no simultaneous reference.
+        return ""  # Never manufacture a baseline from the displayed commands.
+    if study.get("verify_turns") is not True or not all(_ORIGINAL.issubset(row) for row in rows):
+        raise ValueError("Expected both previews on every cue of a verified study.")  # Reject partial pairings.
+    headings = ("#", "Cue", "First actions", "Unexpected actions", "Hold ms", "Onset change ms")  # Shared order.
+    pairs = []  # Keep terminal and HTML cells identical.
+    for index, row in enumerate(rows, 1):  # Match by cue instance, including each repeated gesture.
+        first, wrong, hold, onset = _response(row, "original_")  # Read the independent ordinary controller.
+        shown, error, duration, when = _response(row, "")  # Read the verified controller shown to the wearer.
+        change = "—" if onset is None or when is None else f"{when - onset:+d}"  # Both must reach the target.
+        pairs.append(
+            (
+                str(index),  # Use the same number as the graded result.
+                _CUES[row["prompt"]],  # Only panel labels, never arbitrary strings.
+                f"{first} / {shown}",  # Silence is distinct from a withheld command.
+                f"{wrong} / {error}",  # Preserve errors even after a correction.
+                f"{hold} / {duration}",  # Print both holds even when an onset is absent.
+                change,  # Positive means the visible preview was slower.
+            )
+        )
+    counts = []  # Report observations only. The original preview did not control the exercise.
+    for prefix, label in (("original_", "Original"), ("", "Displayed")):
+        errors = sum(row[prefix + "unexpected"] is not None for row in rows)  # Count affected trials once.
+        hits = sum(row[prefix + "onset_ms"] is not None for row in rows)  # Include even brief confirmations.
+        counts.append(f"{label} preview reached {hits}/6 targets and had unexpected actions on {errors}/10 trials.")
+    title = "Same signals, two previews"  # Keep this separate from the visible preview's verdict.
+    note = (
+        "Each pair shows original / displayed on the same packets. "
+        "Only the displayed preview set the schedule and received a release grade. "
+        "Hold measures the longest continuous target action. Onset change is displayed minus original "
+        "when both reached the target. Positive values mean a later displayed response."
+    )
+    totals = " ".join(counts)  # Make both the avoided errors and the missed commands visible together.
+    console.extend((title, totals, note, " | ".join(headings)))  # Include the interpretation without HTML.
+    console.extend(" | ".join(cells) for cells in pairs)  # The caller converts absent timings for Windows.
+    header = "".join(f'<th scope="col">{escape(label)}</th>' for label in headings)  # Name each measure.
+    body = []  # The number ties both tables to the same prompt.
+    for row, (number, *cells) in zip(rows, pairs, strict=True):  # Emphasize differences in first or unexpected actions.
+        differs = row["first"] != row["original_first"] or row["unexpected"] != row["original_unexpected"]
+        mark = ' class="flag"' if differs else ""  # The two action columns also name the precise difference.
+        values = "".join(f"<td>{escape(cell)}</td>" for cell in cells)  # Escape every visible cell.
+        body.append(f'<tr{mark}><th scope="row">{escape(number)}</th>{values}</tr>')  # Accessible row label.
+    return f"""<h2>{escape(title)}</h2>
+<p><strong>{escape(totals)}</strong></p><p>{escape(note)}</p>
+<div class="scroll"><table><thead><tr>{header}</tr></thead><tbody>{''.join(body)}</tbody></table></div>"""
 
 
 def render(study: dict, source: str, demo: dict | None = None) -> tuple[str, str]:
@@ -130,6 +211,7 @@ def render(study: dict, source: str, demo: dict | None = None) -> tuple[str, str
     )
     console = [source, title, advice, " | ".join(headings)]  # No connection or raw sensor details.
     console.extend(" | ".join(row) for row in rows)  # Suitable for terminal-only use.
+    paired = _paired_previews(study, console)  # Compare actual simultaneous observations only when available.
     header = "".join(f'<th scope="col">{escape(heading)}</th>' for heading in headings)  # Describe each column.
     body = []  # Accessible text and color carry the same status.
     for row in rows:  # Alternate the two blocks with a heavier separator.
@@ -151,7 +233,23 @@ def render(study: dict, source: str, demo: dict | None = None) -> tuple[str, str
         In the missing-ray runs, both squints lose gaze while fresh facial input continues.</p>
         <div class="scroll"><table><thead><tr><th>Rate</th><th>Clean · ray</th><th>Clean · missing</th>
         <th>Pulse · ray</th><th>Pulse · missing</th></tr></thead><tbody>{''.join(grid)}</tbody></table></div>"""
-    page = f"""<!doctype html>
+    body_html = f"""<h2>Which command appeared?</h2>
+<p>Squint for Forward. Wink to turn toward the closed eye. Blink and rest should produce no command.
+Onset includes reaction time. Hold is the longest uninterrupted correct preview.</p>
+<div class="scroll"><table><thead><tr>{header}</tr></thead><tbody>{''.join(body)}</tbody></table></div>
+{paired}
+<h2>How often was gaze unavailable?</h2>
+<p>Rest lost and Cue lost count absent gaze rays per fresh eye sample.
+Δ pp is the change in that fraction in percentage points. A positive value means more missing rays during the cue.
+An absent ray can coexist with a correct expression. A frequent gate can be part of normal confirmation.</p>
+{experiment}"""
+    text = "\n".join(console).replace("Δ", "Delta").replace("·", "-").replace("—", "-")  # Windows pipes.
+    return text, report_page(title, source, advice, body_html)  # The caller decides whether to save a local file.
+
+
+def report_page(title: str, source: str, advice: str, body_html: str) -> str:
+    """Wrap markup produced by the study renderers in a shared, self-contained printable document."""
+    return f"""<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'">
 <title>G1 eye check · {escape(title)}</title>
@@ -171,15 +269,5 @@ tr.pass:nth-child(6),tr.flag:nth-child(6){{border-top:3px solid #718b9b}}footer{
 table{{font-size:9px}}th,td{{padding:5px 3px}}.scroll{{overflow:visible}}tr{{break-inside:avoid}}}}
 </style></head><body><main><header><small>G1 eye check · {escape(source)}</small>
 <h1>{escape(title)}</h1><p>{escape(advice)}</p></header>
-<h2>Which command appeared?</h2>
-<p>Squint for Forward. Wink to turn toward the closed eye. Blink and rest should produce no command.
-Onset includes reaction time. Hold is the longest uninterrupted correct preview.</p>
-<div class="scroll"><table><thead><tr>{header}</tr></thead><tbody>{''.join(body)}</tbody></table></div>
-<h2>How often was gaze unavailable?</h2>
-<p>Rest lost and Cue lost count absent gaze rays per fresh eye sample.
-Δ pp is the change in that fraction in percentage points. A positive value means more missing rays during the cue.
-An absent ray can coexist with a correct expression. A frequent gate can be part of normal confirmation.</p>
-{experiment}<footer>Anchored preview · The scripted conditions measure software behavior.
+{body_html}<footer>Anchored preview · Scripted conditions measure software behavior.
 Wearer reliability and walking safety require separate checks.</footer></main></body></html>"""
-    text = "\n".join(console).replace("Δ", "Delta").replace("·", "-").replace("—", "-")  # Windows pipes.
-    return text, page  # The caller chooses whether to create a local file.

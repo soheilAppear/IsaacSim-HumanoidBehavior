@@ -732,26 +732,78 @@ def ease_right_wink_calibration(result: dict) -> dict:
     activation, _ = _threshold_pair(
         neutral, held, "Right wink", phase="right_wink", activation_fraction=RIGHT_WINK_ACTIVATION_FRACTION
     )
-    # Aggregates omit the pairing between the two eyes. Stay above the upper
-    # tail of right-eye closure in squints, even if their asymmetry is unknown.
-    squint_high = channel("squint", "EyesClosedR")["p95"]
+    # Aggregates omit the pairing between the two eyes. A carrying pose can
+    # raise one closure even at rest, before a squint is requested.
+    closure_high = channel("squint", "EyesClosedR")["p95"]  # Preserve the ordinary squint clearance.
     raw = summary.get("phases", {})  # Some older fits kept the carrying block only in their raw summary.
     if not isinstance(raw, dict):  # An unreadable history cannot establish that easing is safe.
         return updated
-    if any("neutral_box" in group or "squint_box" in group for group in (raw, phases)):
-        carrying = [group for group in (raw, phases) if "squint_box" in group]  # Check every available range.
-        if not carrying:  # A neutral-only carrying block is missing the critical negative example.
+    carrying = collect_carrying_poses(raw, phases)  # Both raw and fitted resting closures can constrain a turn.
+    if carrying is None:  # An orphaned carrying neutral lacks a measured squint.
+        return updated
+    for phase, group in carrying:  # A lower fitted percentile must not hide a higher recorded value.
+        try:
+            high = channel(phase, "EyesClosedR", group)["p95"]  # Require adequate, ordered evidence.
+        except EyeCalibrationError:  # Keep the previous marker if either carrying summary is unusable.
             return updated
-        for group in carrying:  # A lower fitted percentile must not hide a larger recorded value.
-            try:
-                high = channel("squint_box", "EyesClosedR", group)["p95"]  # Require adequate, ordered evidence.
-            except EyeCalibrationError:  # Keep the previous marker if either carrying summary is unusable.
-                return updated
-            squint_high = max(squint_high, high)  # Apply the same clearance to free and occupied hands.
-    eased = max(activation, opposite_limit + 0.025, squint_high + 0.02)
+        closure_high = max(closure_high, high)  # Reserve space for each measured negative example.
+    eased = max(activation, opposite_limit + 0.025, closure_high + 0.02)  # Leave clearance above the worst pose.
     if eased < overrides["right_wink_threshold"]:
         updated["overrides"]["right_wink_threshold"] = eased
     return updated
+
+
+def collect_carrying_poses(raw: dict, fitted: dict) -> list[tuple[str, dict]] | None:
+    """Locate recorded carrying poses that must stay clear of a new turn threshold.
+
+    Args:
+        raw: Saved prompt statistics before blink filtering.
+        fitted: Statistics used to fit the markers, or the raw mapping if no separate fit was stored.
+
+    Returns:
+        Each prompt name paired with its source mapping, or None if carrying rest lacks a matching squint.
+    """
+    sources = (raw,) if raw is fitted else (raw, fitted)  # Some profiles have no separate filtered copy.
+    prompts = ("neutral_box", "squint_box")  # Both rest and deliberate squint must stay clear of turns.
+    found = [(phase, source) for source in sources for phase in prompts if phase in source]  # Keep both ranges.
+    if found and not any(phase == "squint_box" for phase, _ in found):
+        return None  # A neutral-only capture cannot bound the stronger effort.
+    return found  # Historical squint-only blocks remain useful for turn clearance.
+
+
+def _saved_eye_channels(stats: object) -> dict | None:
+    """Require adequate coverage and ordered finite quantiles before using one saved prompt."""
+    if not isinstance(stats, dict) or type(stats.get("count")) is not int or stats["count"] < MIN_SAMPLES:
+        return None  # An interrupted capture cannot supply a measured range.
+    channels = stats.get("channels")  # Validate closure and lid evidence together.
+    if not isinstance(channels, dict):
+        return None  # Missing channels cannot establish compatibility or a new marker.
+    for field in EYE_FIELDS:  # A complete eye pair includes both closures and both tighteners.
+        channel = channels.get(field)
+        if not isinstance(channel, dict):
+            return None  # Do not fill an absent channel with the other eye's data.
+        values = [channel.get(name) for name in ("p05", "p20", "p50", "p95")]  # Check the stored order.
+        if any(not _finite(v) or not 0 <= v <= 1 for v in values) or values != sorted(values):
+            return None  # Ignore contradictory or out-of-range quantiles.
+    return channels  # Preserve the original summary for persistence.
+
+
+def _carrying_ranges(summary: dict) -> list[tuple[dict | None, dict | None]]:
+    """Keep every recorded carrying pair, marking incomplete evidence so refits can decline it."""
+    prompts = ("neutral_box", "squint_box")  # Relaxation and intent must come from the same carrying block.
+    completed = summary.get("completed_phases")  # Historical full profiles often lack this list.
+    ranges = []  # The raw and fitted summaries can contain different carrying ranges.
+    for source in (summary.get("phases"), summary.get("fit_phases")):
+        if not isinstance(source, dict) or not any(name in source for name in prompts):
+            continue  # Ordinary five-prompt profiles contribute no carrying constraints.
+        if completed is not None and not (isinstance(completed, list) and all(name in completed for name in prompts)):
+            return [(None, None)]  # Explicitly incomplete phases cannot qualify through row counts.
+        relaxed = _saved_eye_channels(source.get("neutral_box"))  # Retain higher carrying rest levels.
+        held = _saved_eye_channels(source.get("squint_box"))  # Retain weaker deliberate carrying squints.
+        ranges.append((relaxed, held))  # A malformed source must still block automatic easing.
+    if not ranges and isinstance(completed, list) and any(name in completed for name in prompts):
+        return [(None, None)]  # Missing historical measurements cannot silently disappear from a new fit.
+    return ranges
 
 
 def ease_squint_calibration(result: dict) -> dict:
@@ -787,29 +839,19 @@ def ease_squint_calibration(result: dict) -> dict:
     phases = summary.get("fit_phases", summary["phases"])
     if not isinstance(phases, dict):
         raise EyeCalibrationError("profile", "The saved fitting statistics are invalid")
-    neutral_phases, squint_phases = ["neutral"], ["squint"]
-    if "neutral_box" in phases or "squint_box" in phases:
-        neutral_phases.append("neutral_box")
-        squint_phases.append("squint_box")
-    for phase in neutral_phases + squint_phases:
-        stats = phases.get(phase)
-        if (
-            not isinstance(stats, dict)
-            or type(stats.get("count")) is not int
-            or stats["count"] < MIN_SAMPLES
-            or not isinstance(stats.get("channels"), dict)
-        ):
-            raise EyeCalibrationError("profile", f"Missing or insufficient aggregate samples for {phase}")
-        for field in EYE_FIELDS:
-            quantiles = stats["channels"].get(field)
-            if not isinstance(quantiles, dict):
-                raise EyeCalibrationError("profile", f"Missing {phase} {field} quantiles")
-            ordered = [quantiles.get(label) for label in ("p05", "p20", "p50", "p95")]
-            if any(not _finite(value) or not 0 <= value <= 1 for value in ordered) or ordered != sorted(ordered):
-                raise EyeCalibrationError("profile", f"Invalid {phase} {field} quantiles")
+    neutral = _saved_eye_channels(phases.get("neutral"))  # Preserve the established free-hands fit.
+    squint = _saved_eye_channels(phases.get("squint"))  # Require both deliberate lids and closures.
+    if neutral is None or squint is None:
+        raise EyeCalibrationError("profile", "Missing or invalid saved neutral or squint measurements")
+    relaxed_ranges, held_ranges = [neutral], [squint]  # Add any historical carrying measurements independently.
+    for relaxed, held in _carrying_ranges(summary):
+        if relaxed is None or held is None:  # A partial carrying block cannot justify lowering either marker.
+            raise EyeCalibrationError("profile", "Incomplete or invalid saved carrying measurements")
+        relaxed_ranges.append(relaxed)  # Require room above both free and carrying relaxation.
+        held_ranges.append(held)  # Preserve separation from blink closure under either condition.
     blink_floor = summary.get("blink_reference")
     squint_closure = max(
-        phases[phase]["channels"][field]["p95"] for phase in squint_phases for field in ("EyesClosedL", "EyesClosedR")
+        channels[field]["p95"] for channels in held_ranges for field in ("EyesClosedL", "EyesClosedR")
     )
     if not _finite(blink_floor) or not 0 <= blink_floor <= 1 or blink_floor - squint_closure < 0.08:
         raise EyeCalibrationError("blink_overlap", "Saved squint and blink ranges are insufficiently separated")
@@ -818,8 +860,8 @@ def ease_squint_calibration(result: dict) -> dict:
         ("LidTightenerL", "squint_threshold", "squint_release_threshold"),
         ("LidTightenerR", "right_squint_threshold", "right_squint_release_threshold"),
     ):
-        neutral_high = max(phases[phase]["channels"][field]["p95"] for phase in neutral_phases)
-        intent_low = min(phases[phase]["channels"][field]["p20"] for phase in squint_phases)
+        neutral_high = max(channels[field]["p95"] for channels in relaxed_ranges)  # Clear every relaxed range.
+        intent_low = min(channels[field]["p20"] for channels in held_ranges)  # Stay within the weakest intent.
         activation, release = _squint_threshold_pair(
             neutral_high,
             intent_low,
@@ -887,25 +929,21 @@ def calibration_profile_mismatch(status_or_summary: dict, overrides: dict) -> bo
     if not isinstance(summary, dict) or not isinstance(summary.get("phases"), dict):
         return False
     phases = summary["phases"]
-    neutral = phases.get("neutral")
-    if (
-        not isinstance(neutral, dict)
-        or type(neutral.get("count")) is not int
-        or neutral["count"] < MIN_SAMPLES
-        or not isinstance(neutral.get("channels"), dict)
-    ):
-        return False
+    neutral = _saved_eye_channels(phases.get("neutral"))  # Use the same coverage and quantile checks as migration.
+    if neutral is None:
+        return False  # Incomplete baseline data cannot establish a mismatch.
     completed = summary.get("completed_phases")
     if completed is not None:
         qualified = isinstance(completed, list) and "neutral" in completed
     else:
         # Earlier successful fits stored all phases. An interrupted historical
         # run can also prove neutral completion by having reached a later phase.
+        schedule = SQUINT_PHASES if summary.get("mode") == "squint" else PHASES  # Refreshes retain existing winks.
         full_capture = all(
             isinstance(phases.get(phase), dict)
             and type(phases[phase].get("count")) is int
             and phases[phase]["count"] >= MIN_SAMPLES
-            for phase in CAPTURE_PHASES
+            for phase, _, duration_s in schedule if duration_s  # Only the prompts required by this type of fit.
         )
         duration = summary.get("duration_s")
         later_phase = status_or_summary.get("phase") in CAPTURE_PHASES[1:] or any(
@@ -917,13 +955,17 @@ def calibration_profile_mismatch(status_or_summary: dict, overrides: dict) -> bo
         qualified = full_capture or (_finite(duration) and duration >= sum(PHASES[0][1:]) and later_phase)
     if not qualified:
         return False
-    for field in EYE_FIELDS:
-        channel = neutral["channels"].get(field)
-        if not isinstance(channel, dict):
-            return False
-        quantiles = [channel.get(name) for name in ("p05", "p20", "p50", "p95")]
-        if any(not _finite(value) or not 0 <= value <= 1 for value in quantiles) or quantiles != sorted(quantiles):
-            return False
+    if _neutral_mismatch(neutral, overrides):  # Keep the existing free-hands safety check.
+        return True
+    return any(  # A profile migrated by an older build may conflict only while carrying a box.
+        _neutral_mismatch(relaxed, overrides)
+        for relaxed, held in _carrying_ranges(summary)
+        if relaxed is not None and held is not None  # Only a complete carrying block can establish a conflict.
+    )
+
+
+def _neutral_mismatch(neutral: dict, overrides: dict) -> bool:
+    """Evaluate each completed neutral pose independently to avoid combining different left and right poses."""
     neutral_can_start = True
     neutral_blocks_arming = False
     for field, activation_key, release_key in (
@@ -935,7 +977,7 @@ def calibration_profile_mismatch(status_or_summary: dict, overrides: dict) -> bo
             return False
         if not _finite(release) or not 0 <= release <= 0.50 or release >= activation:
             return False
-        channel = neutral["channels"][field]
+        channel = neutral[field]  # Use the same pose for both sides of the bilateral start check.
         # Use the median here so a brief spike in a labelled neutral capture
         # cannot, by itself, invalidate the profile. Equality can start Forward.
         neutral_can_start = neutral_can_start and channel["p50"] >= activation

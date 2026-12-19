@@ -35,43 +35,69 @@ def _validation(path: Path) -> dict:
         or report.get("study_preview_passed") is not True
     ):
         raise ValueError("Choose a successful native --study-preview validation JSON file.")
-    return {"phase": "complete", "results": report.get("study_results")}  # Drop paths and other session data.
+    return {  # Drop all paths, measurements and other session data.
+        "phase": "complete",  # The validator passed every required phase.
+        "results": report.get("study_results"),  # Export only the ten rows.
+        "verify_turns": report.get("verify_turns") is True,  # Do not pool two different controller settings.
+    }
+
+
+def _summary(args: argparse.Namespace) -> tuple[str, str]:
+    """Prepare both output formats before creating anything on disk."""
+    if args.compare_turns:  # Keep the alternative controller experiment independent of a real wearer.
+        from gesture_lab.engine import load_config  # Use effective markers without saving a legacy migration.
+        from gesture_lab.turn_experiment import compare_timing, compare_turns  # Fixed and shifted poll clocks.
+        from gesture_lab.turn_report import render_comparison  # Show abstentions, lost winks and added latency.
+
+        config, evidence = load_config(args.profile, as_launched=True)  # No application or receiver is needed.
+        regular = compare_turns(config)  # Aligned pulses and fixed-rate control trials.
+        timing = compare_timing(config)  # Repeat with timestamp jitter and onsets between polls.
+        return render_comparison(regular, evidence, timing)  # Never pass a private filename to the renderer.
+    demo = None  # A completed session has no synthetic control matrix.
+    if args.demo:
+        from gesture_lab.study_replay import experiment  # Simulate each pre-cue and prompt on a real preview.
+
+        demo = experiment(args.profile, verify_turns=args.verify_turns)  # Keep the original comparison local.
+        study = demo["study"]  # Report one representative run alongside the paired matrix.
+        profile = "saved profile" if args.profile else "starter"  # Never print the selected path.
+        source = f"Scripted pulse and missing rays · {demo['hz']} Hz · {profile}"
+        if demo["evidence"] in ("unknown", "short"):  # Historical amplitude alone cannot prove a hold.
+            source += " · Recheck full eye calibration. Saved hold duration is short or unknown."
+    elif args.validation:
+        study = _validation(args.validation)  # Native replays are always labeled as scripted.
+        source = "Scripted Isaac Sim validation"  # No implication of wearer input.
+    else:
+        study = _live_study()  # Query the existing local session once, without polling a receiver.
+        source = "Local Isaac Sim session"  # Sensor provenance cannot be inferred from this summary.
+    if isinstance(study, dict) and study.get("verify_turns") is True:  # Label the nondefault comparison.
+        source += " · Turn verification enabled"  # Prevent experimental scores being read as ordinary ones.
+    return render(study, source, demo)  # Finish validation before creating a report.
 
 
 def main(argv: list[str] | None = None) -> int:
     """Print an exercise summary and optionally create a new self-contained HTML report."""
-    parser = argparse.ArgumentParser(description=__doc__)  # Show the three distinct sources in command help.
+    parser = argparse.ArgumentParser(description=__doc__)  # Show all supported inputs in command help.
     sources = parser.add_mutually_exclusive_group(required=True)  # A local file never implies a live connection.
     sources.add_argument("--demo", action="store_true", help="Run eight rates and four scripted conditions offline.")
+    sources.add_argument("--compare-turns", action="store_true", help="Measure false turns and missed winks offline.")
     sources.add_argument(
         "--live", action="store_true", help="Read the finished check in the running local Isaac scene."
     )
     sources.add_argument("--validation", type=Path, help="Read an existing --study-preview validator JSON.")
-    parser.add_argument("--profile", type=Path, help="Use this local schema 1 profile for the offline demo only.")
+    parser.add_argument(  # A live or saved run already chose its own controller at startup.
+        "--verify-turns", action="store_true", help="Run --demo with an ordinary and a verified preview together."
+    )
+    parser.add_argument("--profile", type=Path, help="Use a local schema 1 profile for either offline experiment.")
     parser.add_argument("--html", type=Path, help="Write a new, local .html file. Existing files are protected.")
     args = parser.parse_args(argv)  # Refuse mixed or implicit input sources.
-    if args.profile and not args.demo:  # A recorded result cannot be rescored using different settings.
-        parser.error("--profile requires --demo.")
+    if args.verify_turns and not args.demo:  # Never relabel live or archived decisions with a different rule.
+        parser.error("--verify-turns requires --demo. Choose the study launcher option for a headset run.")
+    if args.profile and not (args.demo or args.compare_turns):  # A recorded result already used its own markers.
+        parser.error("--profile requires --demo or --compare-turns.")
     if args.html and (args.html.suffix.lower() != ".html" or args.html.exists()):  # Reject before reading Kit.
         parser.error("Choose a new .html filename.")
     try:
-        demo = None  # A completed session has no synthetic control matrix.
-        if args.demo:
-            from gesture_lab.study_replay import experiment  # Only this path constructs a preview controller.
-
-            demo = experiment(args.profile)  # Keep optional legacy adjustments entirely in memory.
-            study = demo["study"]  # Report one representative run alongside the paired matrix.
-            profile = "saved profile" if args.profile else "starter"  # Never print the selected path.
-            source = f"Scripted pulse and missing rays · {demo['hz']} Hz · {profile}"
-            if demo["evidence"] in ("unknown", "short"):  # Historical amplitude alone cannot prove a hold.
-                source += " · Recheck full eye calibration. Saved hold duration is short or unknown."
-        elif args.validation:
-            study = _validation(args.validation)  # Native replays are always labeled as scripted.
-            source = "Scripted Isaac Sim validation"  # No implication of wearer input.
-        else:
-            study = _live_study()  # Query the existing local session once, without polling a receiver.
-            source = "Local Isaac Sim session"  # Sensor provenance cannot be inferred from this summary.
-        console, page = render(study, source, demo)  # Finish validation before creating a report.
+        console, page = _summary(args)  # Use the same exclusive output policy for every source.
         if args.html:  # Printing a result never implicitly saves a wearer's exercise.
             args.html.parent.mkdir(parents=True, exist_ok=True)  # Permit a fresh ignored output directory.
             with args.html.open("x", encoding="utf-8") as file:  # Prevent a race from overwriting existing files.

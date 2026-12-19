@@ -2219,6 +2219,24 @@ published command. The current exercise retains the last 24 changes in
 accepts `--retry-preview` only with `--mode preview` and squint Forward.
 See [the headless replay procedure](gesture-recovery.md#repeat-the-validation).
 
+### Compare turn decisions in anchored preview
+
+The [guided eye check](gesture-study.md) measures missing rays relative to
+each prompt's relaxed baseline. Its [optional turn comparison](turn-verification.md)
+runs a second preview after dispatch, using the same input sample and
+timestamp. Only the displayed controller can update the host. A verified
+trial stores four extra fields on its existing result row. The
+`original_first` and `original_unexpected` fields preserve action order.
+`original_onset_ms` and `original_longest_ms` describe the requested action.
+Only the displayed preview determines when to start a new cue.
+
+`tools/launch_gesture_study.bat --verify-turns` selects
+`G1_FACE_STUDY_PREVIEW=1` and `G1_FACE_VERIFY_TURNS=1`. Both controls run in
+hold preview. A failed comparison interrupts the exercise. Normal preview
+and moving sessions do not allocate a second controller. For the automated
+check, [run the native validator](gesture-study.md#verification) with both
+`--study-preview` and `--verify-turns`.
+
 ### Full humanoid suite
 
 Run from the repository root with an Isaac Sim standalone Python wrapper:

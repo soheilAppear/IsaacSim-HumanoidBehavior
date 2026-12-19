@@ -197,6 +197,8 @@ class FacialControlsScene(GazeControlsScene):
         )
         # Capture the launch setting once. A later environment change cannot switch a live walking scene into a study.
         self._study_preview = self.preview and os.environ.get("G1_FACE_STUDY_PREVIEW", "").strip() == "1"
+        if self._study_preview and os.environ.get("G1_FACE_VERIFY_TURNS", "").strip() == "1":
+            self._EYE_BLOCKERS = {**self._EYE_BLOCKERS, "turn_withheld": "TURN BLOCKED RELAX"}  # Bitmap letters.
 
     @property
     def eye_display_distance_m(self) -> float:

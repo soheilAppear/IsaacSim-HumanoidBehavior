@@ -7,6 +7,7 @@ from __future__ import annotations
 import sys  # Resolve local modules without a simulator installation.
 import unittest  # Exercise the study on standard Python.
 from pathlib import Path  # Locate both the lab and the OSC fixtures.
+from types import SimpleNamespace  # Supply only the read-only command fields consumed by the study.
 from unittest.mock import patch  # Restore normal import paths after loading the controls.
 
 _TESTS = Path(__file__).resolve().parent  # Support standalone runs and discovery from the repository root.
@@ -71,6 +72,40 @@ def _prompt(cue: str) -> _Replay:
 
 class TestGestureStudy(unittest.TestCase):
     """Check scoring, timing and privacy at the boundary between recognition and display."""
+
+    def test_missing_or_invalid_original_cannot_be_scored_as_a_prevented_turn(self) -> None:
+        quiet = SimpleNamespace(state="idle", neutral_ready=True, target=None, velocity=(0, 0, 0))  # Ready.
+        diagnostic = {"valid": True, "gesture": "neutral", "blocker": "none"}  # Good primary evidence.
+        for original in (  # Check the comparison independently of the valid displayed preview.
+            None,  # A missing controller is different from an observed idle response.
+            SimpleNamespace(state="unavailable"),  # Do not pool a tracking interruption.
+            SimpleNamespace(state="fault"),  # An unobserved failure could otherwise improve the comparison.
+            SimpleNamespace(state="preview", velocity=(0.1, 0, 0)),  # Both controls must be motionless.
+        ):
+            with self.subTest(original=original):
+                study = EyeStudy(0.25, 0.25, compare_original=True)  # Require a paired result.
+                study.observe(quiet, diagnostic, 0.1, 1, True, original=original)  # One bad observation suffices.
+                study.observe(quiet, diagnostic, 0.2, 2, True, original=quiet)  # Recovery needs a new run.
+                self.assertEqual(study.phase, "interrupted")  # Never display a misleading zero-error score.
+                self.assertEqual(study.status()["reason"], "original_preview")  # Explain why it stopped.
+                self.assertEqual(study.status()["results"], [])  # Do not fabricate either command.
+
+    def test_original_on_split_update_cannot_move_the_visible_schedule(self) -> None:
+        study = EyeStudy(0.25, 0.25, seed=3, compare_original=True)  # The displayed preview remains idle.
+        ready = SimpleNamespace(state="idle", neutral_ready=True, target=None, velocity=(0, 0, 0))  # Relaxed.
+        turning = SimpleNamespace(state="preview", target="turn_right", velocity=(0, 0, 0))  # Comparison only.
+        diagnostic = {"valid": True, "gesture": "neutral", "blocker": "none"}  # Stable displayed rest.
+        for tick in range(101):  # Exactly 1 s of reference, 2.5 s of prompt and 1.5 s of release at 20 Hz.
+            study.observe(ready, diagnostic, tick / 20, tick, True, original=ready)  # Complete eye packets.
+            if tick == 15:  # A command on a delayed mouth refresh occurs in the original baseline.
+                study.observe(ready, diagnostic, 0.76, tick, False, original=turning)  # Reuse this eye counter.
+        row = study.status()["results"][0]  # Only the displayed preview determines cue and release boundaries.
+        self.assertEqual(row["original_first"], "turn_right")  # A single off-clock turn is still real.
+        self.assertEqual(row["original_unexpected"], "turn_right")  # A premature response is always an error.
+        self.assertIsNone(row["first"])  # The comparison never changes the primary response.
+        self.assertIsNone(row["unexpected"])  # The panel's score stays independent.
+        self.assertEqual((row["baseline_samples"], row["baseline_ray_missing"]), (21, 0))  # No duplicated ray.
+        self.assertEqual((row["samples"], row["original_longest_ms"]), (50, 0))  # Unchanged prompt duration.
 
     def test_split_confirmation_records_onset_without_extra_eye_sample(self) -> None:
         for cue, verdict, onset in (("squint", "brief", 400), ("rest", "unexpected", None)):  # Same signal.
@@ -193,7 +228,7 @@ class TestGestureStudy(unittest.TestCase):
         self.assertCountEqual(order[5:], packets.keys())  # Every cue once again, no additional rows.
         self.assertNotEqual(order[4], order[5])  # No adjacent repeats across blocks.
         keys = (  # No raw weights, gaze geometry, profile paths or absolute time.
-            "prompt expected first unexpected verdict matched onset_ms longest_ms released gate "
+            "prompt expected first unexpected withheld verdict matched onset_ms longest_ms released gate "
             "baseline_samples baseline_ray_missing samples ray_missing ray_delta_pp"
         )
         for row in status["results"]:  # Require the same allowlist on movement and control trials.

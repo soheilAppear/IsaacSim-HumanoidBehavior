@@ -27,6 +27,7 @@ class _Trial:
         self.baseline_samples = self.baseline_missing = 0  # Count only the final continuous relaxed interval.
         self.samples = self.missing = 0  # Pair ray availability with distinct eye packets during the prompt.
         self.first = self.unexpected = None  # Keep an incorrect action even if a correct one follows.
+        self.withheld = None  # Keep the first rejected turn separate from any actual activation.
         self.onset_ms = None  # Measure latency to the first correct preview from the cue's appearance.
         self.hold_start = None  # A break in preview ends a continuous hold.
         self.longest_s = 0.0  # Brief correct flickers must not pass a sustained command check.
@@ -51,6 +52,13 @@ class _Trial:
             self.hold_start = None  # Never join two short holds into one long success.
         self.last_action = action  # Use the immediately preceding tick for release checks.
 
+    def observe_hold(self, elapsed: float) -> None:
+        """Measure a continuous correct preview on fresh eyes for either decision stream."""
+        if self.expected is not None and self.last_action == self.expected:  # Require a confirmed hold.
+            if self.hold_start is None:  # Begin or restart the current uninterrupted run.
+                self.hold_start = elapsed  # Do not backdate to the pending candidate.
+            self.longest_s = max(self.longest_s, elapsed - self.hold_start)  # Retain the best continuous hold.
+
     def observe_prompt(self, diagnostic: dict, elapsed: float, ray: bool) -> None:
         """Advance cue evidence exactly once for each distinct, valid eye packet."""
         self.samples += 1  # Duplicated polling must not improve coverage.
@@ -59,10 +67,7 @@ class _Trial:
         gate = diagnostic["blocker"]  # Read the original gate before any optional coaching.
         if gate != "none":  # Preserve the most frequent reason for a delayed or absent confirmation.
             self.gates[gate] += 1  # One vote per eye sample.
-        if self.expected is not None and self.last_action == self.expected:  # Require a confirmed hold.
-            if self.hold_start is None:  # Begin or restart the current uninterrupted run.
-                self.hold_start = elapsed  # Do not backdate to the pending candidate.
-            self.longest_s = max(self.longest_s, elapsed - self.hold_start)  # Retain the best continuous hold.
+        self.observe_hold(elapsed)  # Apply the same hold definition to the preview the participant saw.
         self.rest_quiet &= gesture == "neutral"  # Silent conflicts must not qualify as quiet rest.
         if gesture == "blink" and not self._was_blink:  # Detect a fresh closure after any distinct reopening.
             self.blink_start = elapsed  # Start the observed closure interval.
@@ -94,6 +99,7 @@ class _Trial:
             "expected": self.expected,  # Empty for negative controls.
             "first": self.first,  # First actual action across the trial.
             "unexpected": self.unexpected,  # First out-of-place command, including a late reactivation.
+            "withheld": self.withheld,  # An intentionally blocked command is still a missed request.
             "verdict": verdict,  # One reason per trial for the summary.
             "matched": verdict == "matched",  # Simplify callers that only need totals.
             "onset_ms": self.onset_ms,  # Actual first requested preview, including a split packet completion.
@@ -116,7 +122,9 @@ class EyeStudy:
     could not have seen the new instruction when that tick was captured.
     """
 
-    def __init__(self, neutral_s: float, max_gap_s: float, *, seed: int | None = None) -> None:
+    def __init__(
+        self, neutral_s: float, max_gap_s: float, *, seed: int | None = None, compare_original: bool = False
+    ) -> None:
         rng = random.Random(seed)  # Use a private generator; deterministic tests supply their own seed.
         block = list(_EXPECTED)  # Each cue appears exactly once per block.
         rng.shuffle(block)  # Avoid beginning every run with a squint.
@@ -125,6 +133,7 @@ class EyeStudy:
         self._neutral_s = max(0.25, neutral_s)  # Respect stricter profiles during release.
         self._gap_s = min(0.25, max_gap_s)  # Never bridge a quarter second of missing eye evidence.
         self._trial = _Trial(self._order[0])  # Do not reveal the first cue before the initial baseline.
+        self._original = _Trial(self._trial.prompt) if compare_original else None  # No second schedule or panel.
         self._rows: list[dict] = []  # This run is bounded to ten aggregate rows.
         self._last_poll = self._last_fresh = self._sequence = None  # A cached poll cannot establish coverage.
         self._start = self._quiet = None  # Record phase entry and uninterrupted relaxation separately.
@@ -163,6 +172,8 @@ class EyeStudy:
         elapsed = now - self._start  # No catch-up through unseen phases.
         if self.phase == "prompt":  # A reaction can occur anywhere within the displayed window.
             trial.observe_prompt(diagnostic, elapsed, ray)  # Include the last tick before release appears.
+            if self._original is not None:  # Both streams see identical fresh eye packets and cue boundaries.
+                self._original.observe_hold(elapsed)  # The comparison cannot alter release timing or a verdict.
             if elapsed + _EPS >= 2.5:  # Allow time to read, respond and confirm.
                 self._enter("release", now)  # The next observation is the first possible reaction to RELAX NOW.
             return
@@ -178,15 +189,34 @@ class EyeStudy:
             elif elapsed >= 8.0:  # A stuck gate must not leave the wearer waiting indefinitely.
                 self.interrupt("neutral_timeout")  # The operator can restart after checking the panel.
         elif elapsed + _EPS >= 1.5:  # Give every response the same release opportunity.
-            self._rows.append(trial.result(quiet_s + _EPS >= self._neutral_s))  # Save the paired observation.
+            row = trial.result(quiet_s + _EPS >= self._neutral_s)  # Grade only the displayed controller.
+            if self._original is not None:  # Keep just four scalar fields from the undisplayed original preview.
+                row.update(
+                    original_first=self._original.first,  # Include early movement during the relaxed reference.
+                    original_unexpected=self._original.unexpected,  # A later correction cannot erase a wrong turn.
+                    original_onset_ms=self._original.onset_ms,  # Compare first correct commands on the same clock.
+                    original_longest_ms=round(self._original.longest_s * 1000),  # Preserve short holds as well.
+                )
+            self._rows.append(row)  # Save one bounded observation per displayed instruction.
             if len(self._rows) == len(self._order):  # Finish exactly once.
                 self._enter("complete", now)  # Retain totals until an explicit restart.
                 self.cue = f"score_{self.status()['matched']}"  # Display the score immediately.
             else:
                 self._trial = _Trial(self._order[len(self._rows)])  # Do not carry evidence across instructions.
+                if self._original is not None:  # Clear paired scoring while preserving both controllers' history.
+                    self._original = _Trial(self._trial.prompt)  # Follow the next displayed instruction exactly.
                 self._enter("relax", now)  # Require another independent neutral interval.
 
-    def observe(self, command: object, diagnostic: dict, now: float, sequence: int, ray_present: bool) -> None:
+    def observe(
+        self,
+        command: object,
+        diagnostic: dict,
+        now: float,
+        sequence: int,
+        ray_present: bool,
+        *,
+        original: object | None = None,
+    ) -> None:
         """Observe one post-dispatch sample without calling the receiver or altering the controller."""
         if self.phase == "interrupted":  # Lost evidence cannot be repaired by a later good reading.
             return
@@ -210,7 +240,16 @@ class EyeStudy:
             return
         action = command.target if command.state == "preview" else None  # Ignore pending and stale targets.
         elapsed = now - self._start if self._start is not None else 0.0  # Keep time relative to cue onset.
+        if self._original is not None:  # Missing comparison evidence must never look like a blocked turn.
+            if original is None or original.state in ("fault", "unavailable") or any(original.velocity):
+                self.interrupt("original_preview")  # Discard the unfinished comparison if either stream fails.
+                return
+            reference = original.target if original.state == "preview" else None  # Ignore pending gestures.
+            self._original.observe_action(self.phase, reference, elapsed)  # Capture split mouth completions too.
         self._trial.observe_action(self.phase, action, elapsed)  # Count real actions even on split face refreshes.
+        withheld = diagnostic.get("withheld_turn")  # Never count a blocked turn as an actual response.
+        if self.phase == "prompt" and withheld in ("turn_left", "turn_right"):  # Only the two defined sides.
+            self._trial.withheld = self._trial.withheld or withheld  # Do not let a later release erase the veto.
         ready = command.neutral_ready and diagnostic["gesture"] == "neutral" and command.state == "idle"
         if not ready:  # Even a partial update can invalidate a continuous relaxed interval.
             self._quiet = None  # A new neutral sample must restart timing.

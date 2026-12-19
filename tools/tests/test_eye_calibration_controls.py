@@ -58,6 +58,20 @@ def old_profile() -> dict:
     return result
 
 
+def carrying_profile() -> dict:
+    """Recreate a five-prompt fit with extra carrying captures only in the raw summary."""
+    profile = old_profile()  # Start with the historical, stronger squint markers.
+    summary = profile["summary"]  # Keep recorded and fitted measurements independent.
+    raw = summary["phases"]  # Previously stored carrying prompts survived only here on some versions.
+    summary["fit_phases"] = copy.deepcopy(raw)  # The ordinary prompt fit omits the extra carrying block.
+    raw["neutral_box"] = copy.deepcopy(raw["neutral"])  # Simulate greater baseline lid tension under load.
+    raw["squint_box"] = copy.deepcopy(raw["squint"])  # Retain a distinct deliberate carrying squint.
+    for side, level in (("L", 0.17), ("R", 0.15)):  # Both levels exceed the free-hands eased thresholds.
+        channels = raw["neutral_box"]["channels"]  # Keep the observed eye closures unchanged.
+        channels["LidTightener" + side] = dict.fromkeys(("p05", "p20", "p50", "p95"), level)
+    return profile  # No file or operator-specific profile is needed.
+
+
 class TestEyeCalibrationControls(unittest.TestCase):
     def setUp(self) -> None:
         self.session = CALIBRATION.EyeCalibration()
@@ -329,6 +343,25 @@ class TestEyeCalibrationControls(unittest.TestCase):
         source["summary"]["fit_phases"]["squint"]["channels"]["EyesClosedR"]["p95"] = 0.50
         self.assertEqual(CALIBRATION.ease_right_wink_calibration(source), source)
 
+    def test_legacy_wink_clearance_includes_both_carrying_poses(self) -> None:
+        """Never lower the turn threshold into the measured range of a carrying rest."""
+        for neutral in ("phases", "fit_phases"):  # Both raw and filtered rest levels can matter.
+            for held in ("phases", "fit_phases"):  # Some profiles split the two poses across summaries.
+                with self.subTest(neutral=neutral, held=held):
+                    source = CALIBRATION.fit_eye_calibration(captures())  # Use a fresh synthetic full fit.
+                    source["overrides"]["right_wink_threshold"] = 0.32  # Restore the legacy 60% marker.
+                    summary = source["summary"]  # Record the squint first to check the older layout too.
+                    summary[held]["squint_box"] = copy.deepcopy(summary[held]["squint"])  # A valid single prompt.
+                    ease = CALIBRATION.ease_right_wink_calibration  # All checks use the startup migration.
+                    self.assertAlmostEqual(ease(source)["overrides"]["right_wink_threshold"], 0.2525)
+                    rest = copy.deepcopy(summary[neutral]["neutral"])  # Add a higher right closure at rest.
+                    summary[neutral]["neutral_box"] = rest  # Preserve every ordinary negative example.
+                    right = rest["channels"]["EyesClosedR"]  # Keep all quantiles in the measured range.
+                    right.update(dict.fromkeys(right, 0.28))  # Above the nominal 45% marker.
+                    self.assertAlmostEqual(ease(source)["overrides"]["right_wink_threshold"], 0.30)
+                    right["p20"] = 0.5  # Unordered measurements cannot establish safe turn clearance.
+                    self.assertEqual(ease(source), source)  # Retain the original 60% marker.
+
     def test_easing_saved_profile_changes_only_squint_thresholds(self) -> None:
         source = old_profile()
         source["version"] = 1
@@ -369,6 +402,60 @@ class TestEyeCalibrationControls(unittest.TestCase):
         self.assertAlmostEqual(eased["overrides"]["right_squint_threshold"], 0.12 + 0.15 * 0.38)
         self.assertAlmostEqual(eased["overrides"]["squint_release_threshold"], 0.10 + 0.06 * 0.50)
         self.assertAlmostEqual(eased["overrides"]["right_squint_release_threshold"], 0.12 + 0.06 * 0.38)
+
+    def test_carrying_ranges_use_both_raw_and_fitted_evidence(self) -> None:
+        source = carrying_profile()  # Raw-only carrying neutral previously triggered Forward after migration.
+        raw, fitted = source["summary"]["phases"], source["summary"]["fit_phases"]
+        for include_fit in (False, True):  # With two sources the lower intentional range must also constrain effort.
+            with self.subTest(include_fit=include_fit):
+                if include_fit:  # Give the fitted copy a lower relaxed level but also a weaker deliberate left lid.
+                    fitted["neutral_box"] = copy.deepcopy(fitted["neutral"])  # Cannot overrule raw relaxation.
+                    fitted["squint_box"] = copy.deepcopy(raw["squint_box"])  # Add an independent carrying fit.
+                    left = fitted["squint_box"]["channels"]["LidTightenerL"]  # Tighten the usable signal gap.
+                    left.update(dict.fromkeys(left, 0.50))  # All fitted quantiles support the same lower effort.
+                eased = CALIBRATION.ease_squint_calibration(source)["overrides"]  # Compute proposed launch settings.
+                held = 0.50 if include_fit else 0.70  # Preserve the lowest deliberate carrying range.
+                self.assertAlmostEqual(eased["squint_threshold"], 0.17 + 0.15 * (held - 0.17))
+                self.assertAlmostEqual(eased["right_squint_threshold"], 0.15 + 0.15 * (0.55 - 0.15))
+                self.assertFalse(CALIBRATION.calibration_profile_mismatch(source, eased))  # Allow relaxed carrying.
+
+    def test_carrying_mismatch_checks_only_complete_valid_evidence(self) -> None:
+        eased = CALIBRATION.fit_eye_calibration(captures())["overrides"]  # Recreate an unsafe earlier migration.
+        for location in ("phases", "fit_phases"):  # Either historical source may hold the only carrying block.
+            source = carrying_profile()  # The original thresholds still permit neutral carrying.
+            summary = source["summary"]  # Both ordinary neutral ranges are safe.
+            if location == "fit_phases":  # Move the extra evidence to the other supported layout.
+                summary["phases"], summary["fit_phases"] = summary["fit_phases"], summary["phases"]
+            self.assertFalse(CALIBRATION.calibration_profile_mismatch(source, source["overrides"]))
+            self.assertTrue(CALIBRATION.calibration_profile_mismatch(source, eased))  # Both lids could start Forward.
+            for fault in ("missing", "count", "invalid", "unfinished"):  # Keep unusable evidence out of decisions.
+                with self.subTest(location=location, fault=fault):
+                    damaged = copy.deepcopy(source)  # Preserve valid controls for the next mutation.
+                    phases = damaged["summary"][location]  # Damage only the selected carrying aggregate.
+                    if fault == "missing":  # One prompt cannot establish the complete measured range.
+                        phases.pop("squint_box")
+                    elif fault == "count":  # A short interrupted neutral phase cannot disqualify a saved profile.
+                        phases["neutral_box"]["count"] = CALIBRATION.MIN_SAMPLES - 1
+                    elif fault == "invalid":  # Ignore unordered or nonfinite quantiles.
+                        phases["neutral_box"]["channels"]["LidTightenerR"]["p20"] = math.nan
+                    else:  # Explicit completion metadata takes precedence over a populated row count.
+                        damaged["summary"]["completed_phases"] = list(CALIBRATION.CAPTURE_PHASES)
+                    self.assertFalse(CALIBRATION.calibration_profile_mismatch(damaged, eased))
+                    with self.assertRaises(CALIBRATION.EyeCalibrationError):  # Never ease from partial evidence.
+                        CALIBRATION.ease_squint_calibration(damaged)
+
+    def test_carrying_refit_requires_separation_and_recorded_ranges(self) -> None:
+        source = carrying_profile()  # The fitted summary has no carrying data of its own.
+        summary = source["summary"]  # Keep every ordinary prompt valid.
+        raw = summary["phases"]  # Only the historical carrying pair changes in these cases.
+        raw["squint_box"]["channels"]["EyesClosedL"]["p95"] = summary["blink_reference"]  # Overlap a blink.
+        with self.assertRaises(CALIBRATION.EyeCalibrationError) as raised:
+            CALIBRATION.ease_squint_calibration(source)  # Require blink clearance during carrying too.
+        self.assertEqual(raised.exception.issue, "blink_overlap")  # Report the measured cause.
+        summary["completed_phases"] = list(raw)  # Keep the record of the carrying prompts.
+        summary["phases"] = copy.deepcopy(summary["fit_phases"])  # Simulate loss of their measurements.
+        with self.assertRaises(CALIBRATION.EyeCalibrationError):
+            CALIBRATION.ease_squint_calibration(source)  # Preserve existing settings when the block is missing.
 
     def test_easing_rejects_invalid_aggregate_evidence_without_changing_input(self) -> None:
         for fault in ("missing", "count", "nan", "order", "overlap", "blink", "partial_legacy", "already_lower"):
@@ -908,6 +995,21 @@ class TestEyeCalibrationControls(unittest.TestCase):
                 self.assertFalse(CALIBRATION.calibration_profile_mismatch(evidence, current))
         self.assertFalse(CALIBRATION.calibration_profile_mismatch(None, overrides))
         self.assertFalse(CALIBRATION.calibration_profile_mismatch({"summary": None}, overrides))
+
+    def test_refresh_neutral_mismatch_uses_its_three_required_prompts(self) -> None:
+        """A completed refresh without session timing still supplies valid neutral evidence."""
+        rows = captures()  # Independent offline captures have no completion metadata.
+        prior = CALIBRATION.fit_eye_calibration(rows)["overrides"]  # Retain both previously measured turns.
+        refresh = {name: rows[name] for name, _, _ in CALIBRATION.SQUINT_PHASES}  # No wink prompts are repeated.
+        summary = CALIBRATION.fit_squint_calibration(refresh, prior)["summary"]  # Use a real three-prompt fit.
+        prior.update(squint_threshold=0.05, squint_release_threshold=0.015)  # This side cannot rearm at rest.
+        check = CALIBRATION.calibration_profile_mismatch  # Evaluate only the recorded evidence.
+        self.assertTrue(check(summary, prior))  # Both the raw summary and saved form should detect the conflict.
+        self.assertTrue(check({"summary": summary}, prior))
+        self.assertFalse(check({**summary, "completed_phases": []}, prior))  # Explicit interruption wins.
+        self.assertFalse(check({**summary, "mode": "full"}, prior))  # A full fit still requires both winks.
+        summary["phases"]["squint"]["count"] = CALIBRATION.MIN_SAMPLES - 1  # Simulate a truncated prompt.
+        self.assertFalse(check(summary, prior))  # Incomplete coverage cannot invalidate the previous profile.
 
     def test_neutral_mismatch_uses_both_squint_start_and_hold_boundaries(self) -> None:
         result = CALIBRATION.fit_eye_calibration(captures())

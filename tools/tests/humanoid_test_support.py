@@ -207,6 +207,7 @@ FACIAL_INTEGRATION = load_source(
     MIN_SAMPLES=EYE_CALIBRATION.MIN_SAMPLES,
     PROFILE_FIELDS=EYE_CALIBRATION.PROFILE_FIELDS,
     SQUINT_PROFILE_FIELDS=EYE_CALIBRATION.SQUINT_PROFILE_FIELDS,
+    collect_carrying_poses=EYE_CALIBRATION.collect_carrying_poses,  # Match the host's loaded carrying summaries.
     resolve_legacy_profile=EYE_CALIBRATION.resolve_legacy_profile,  # Match offline and simulator migrations.
     calibration_profile_mismatch=EYE_CALIBRATION.calibration_profile_mismatch,
     CalibrationAudio=lambda **kwargs: Mock(

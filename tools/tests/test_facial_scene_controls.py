@@ -280,6 +280,18 @@ class TestFacialSceneControls(unittest.TestCase):
         self.assertTrue(changes)  # Ensure USD notifications were delivered.
         self.assertFalse(any(resync for resync, _ in changes))  # Preauthored options never rebuild the stage.
 
+    def test_optional_turn_withholding_uses_supported_bitmap_letters(self) -> None:
+        """Exercise the opt-in label with the real mesh font and make sure other scenes do not inherit it."""
+        self.assertNotIn("turn_withheld", self.scene._EYE_BLOCKERS)  # No additional mesh on the original panel.
+        with patch.dict(os.environ, {"G1_FACE_VERIFY_TURNS": "1"}):  # Opt into the comparison at creation time.
+            self.create_study_panel()  # Unsupported characters would fail during real text mesh creation.
+        self.scene.update_face_toggle(True, 0.0)  # Enable the anchored display.
+        blocked = self.eye_diagnostics(study_cue="squint", blocker="turn_withheld")  # Act on the competing cue.
+        self.scene.update_eye_diagnostics(blocked, now_s=1.0)  # Keep cue and response separate.
+        self.assertEqual(self.eye_label("Blocker"), "TURN BLOCKED RELAX")  # Tell the wearer to return to neutral.
+        self.assertEqual(self.eye_label("Phase"), "HOLD A SQUINT")  # Keep the original instruction visible.
+        self.assertNotIn("turn_withheld", FACE.FacialControlsScene._EYE_BLOCKERS)  # Instance-local labels only.
+
     def test_study_cues_require_opted_in_preview(self) -> None:
         """No study meshes or cue selection in ordinary preview or physical mode."""
         for physical in (False, True):  # Ordinary preview exists before the explicit live-mode opt-in.

@@ -18,6 +18,9 @@ Forward defaults to bilateral squint, matching the facial launcher. Select
 Add --study-preview to verify ten anchored eye prompts, including one wrong
 turn and missing gaze rays during both squints. This mode supplies synthetic
 camera-center rays to the FACE callback outside the two squint prompts.
+Add --verify-turns to that study to replace the wrong turn with a 100 ms
+closure pulse. The first squint must remain unanswered and the second must
+still produce Forward.
 The facial input callback alone receives a monotonic clock advanced by physics dt.
 This validates neither OSC transport timing nor a person's face/hand tracking or
 box carrying. Captures and JSON preserve partial failures. Only this process's
@@ -54,7 +57,7 @@ EXPRESSIONS = {
 
 # Independent expectations for the anchored study. The protocol supplies the order at runtime.
 _STUDY_ACTIONS = {
-    "squint": "forward",  # One of the two squints will instead be given a clear right closure.
+    "squint": "forward",  # The first squint receives a deliberately conflicting right closure.
     "wink_left": "turn_left",  # Reuse the existing synthetic held expressions.
     "wink_right": "turn_right",  # Preserve the right-eye starter threshold.
     "blink": None,  # An observed closure and reopening must produce no movement.
@@ -68,7 +71,8 @@ _STUDY_TEXT = {
     "blink": "BLINK ONCE",  # This is a single brief closure.
     "rest": "KEEP EYES OPEN",  # No closure during the quiet control.
     "release": "RELAX NOW",  # A new neutral interval must follow each attempt.
-    "score_9": "9 OF 10 MATCHED",  # Exactly one intentionally incorrect action.
+    "score_9": "9 OF 10 MATCHED",  # Exactly one deliberately unsuccessful trial.
+    "wrong_0": "0 UNEXPECTED",  # The pulse must remain silent under turn verification.
     "wrong_1": "1 UNEXPECTED",  # Distinguish a wrong turn from a missed command.
 }
 
@@ -78,6 +82,7 @@ class _StudyReplay:
 
     def __init__(self, report: dict) -> None:
         self.report = report  # Preserve partial evidence if an assertion fails during the replay.
+        self.verify_turns = report.get("verify_turns", False)  # Match the selected fixture to its expected score.
         self.checks = report["study_checks"] = []  # Ten sets of three prompts followed by two summaries.
         self.prompts = []  # Observe the shuffled instructions without reading the hidden schedule.
         self.cue = None  # Supply neutral evidence before the first visible instruction.
@@ -87,16 +92,30 @@ class _StudyReplay:
     def expression(self, now: float) -> str | dict | None:
         """Drive the existing receiver fixture without changing recognition or motion state."""
         elapsed = now - self.since  # The transition tick belonged to the preceding phase.
+        if self.verify_turns:  # Keep both pulse edges on the intended ticks despite float32 physics steps.
+            elapsed = round(elapsed, 6)  # A microsecond is much shorter than one sample at any supported rate.
         if elapsed < 0.50:  # Allow a short reaction interval on each prompt.
             return None
         if self.cue == "blink":  # Require the study to observe both closure and reopening.
             return {"EyesClosedL": 0.9, "EyesClosedR": 0.9} if elapsed < 0.70 else None
-        if self.cue == "squint" and self.prompts.count("squint") == 1:  # Insert one unequivocally wrong turn.
+        if self.cue == "squint" and self.prompts.count("squint") == 1:  # Challenge only the first squint.
+            if self.verify_turns:  # Sustain both lid signals after the brief right-eye closure.
+                return {
+                    "EyesClosedL": 0.13,  # Pass the opposite-eye gate.
+                    "EyesClosedR": 0.32 if elapsed < 0.60 else 0.24,  # Activate for [0.50, 0.60), then ease.
+                    "LidTightenerL": 0.43,  # Both lids exceed the starter squint thresholds.
+                    "LidTightenerR": 0.41,  # Keep the same bilateral effort until the release cue.
+                }
+            # The original fixture still injects a clear wrong turn during this squint.
             return {"EyesClosedL": 0.04, "EyesClosedR": 0.80, "LidTightenerL": 0.43, "LidTightenerR": 0.41}
         return _STUDY_ACTIONS.get(self.cue)  # Use ordinary commands and relax in every other window.
 
     def observe(self, status: dict, panel: object, now: float) -> None:
         """Compare the protocol, selected USD text and visible mesh at each transition."""
+        _require(status.get("verify_turns", False) is self.verify_turns, "Wrong turn verification mode")
+        if self.verify_turns and self.cue == "squint" and self.prompts.count("squint") == 1:
+            # A single confirmed action would fail even if the scorer later overlooked it.
+            _require(status["state"] != "preview", "The closure pulse produced a command")
         study = status["practice_study"]  # Read one post-dispatch snapshot without polling the receiver.
         if study is None and not self.checks and now < 0.75:  # Let the controller become neutral initially.
             return
@@ -114,7 +133,8 @@ class _StudyReplay:
             _require(cue in _STUDY_ACTIONS, f"Unexpected study prompt {cue}")
             self.prompts.append(cue)  # Remember the displayed order for independent outcome checks.
         elif phase == "complete":  # Both score pages must appear in order.
-            _require(cue == ("score_9" if step == 30 else "wrong_1"), f"Unexpected score page {cue}")
+            errors = "wrong_0" if self.verify_turns else "wrong_1"  # A missed action is never an unexpected one.
+            _require(cue == ("score_9" if step == 30 else errors), f"Unexpected score page {cue}")
             self._check_results(study)  # Validate the score against individual trials on both pages.
         else:
             _require(cue == phase, f"Wrong instruction during {phase}")  # No lingering gesture instruction.
@@ -136,17 +156,33 @@ class _StudyReplay:
         self.report["study_results"] = study["results"]  # Save the ten aggregate rows for later inspection.
         for start in (0, 5):  # Verify each block rather than just the totals.
             _require(set(self.prompts[start : start + 5]) == set(_STUDY_ACTIONS), "Unbalanced study block")
-        _require((study["matched"], study["unexpected"]) == (9, 1), "Expected nine matches and one wrong turn")
+        error = None if self.verify_turns else "turn_right"  # Only the original fixture should confirm a turn.
+        verdict = "missed" if self.verify_turns else "unexpected"  # Suppression does not recover Forward.
+        totals = (9, int(error is not None))  # Both fixtures must still score the second squint correctly.
+        _require((study["matched"], study["unexpected"]) == totals, f"Expected matched and unexpected {totals}")
         for i, row in enumerate(study["results"]):  # Match each result to the original displayed instruction.
             cue = self.prompts[i]  # The study cannot use its own recorded label as the answer key.
             expected = _STUDY_ACTIONS[cue]  # Silence is correct only for the two negative controls.
-            wrong = i == self.prompts.index("squint")  # First squint receives the deliberately wrong right turn.
+            challenge = i == self.prompts.index("squint")  # Identify the manipulated prompt by displayed order.
             _require((row["prompt"], row["expected"]) == (cue, expected), f"Wrong scoring key at trial {i + 1}")
-            _require(row["first"] == ("turn_right" if wrong else expected), f"Wrong first action for {cue}")
-            _require(row["unexpected"] == ("turn_right" if wrong else None), f"Wrong turn evidence for {cue}")
-            _require(row["verdict"] == ("unexpected" if wrong else "matched"), f"Bad verdict for {cue}")
-            _require(row["matched"] == (not wrong) and row["released"], f"Match or release failed for {cue}")
-            if expected and not wrong:  # A single short preview flicker must not pass.
+            _require(row["first"] == (error if challenge else expected), f"Wrong first action for {cue}")
+            _require(row["unexpected"] == (error if challenge else None), f"Wrong turn evidence for {cue}")
+            _require(row["verdict"] == (verdict if challenge else "matched"), f"Bad verdict for {cue}")
+            _require(row["matched"] == (not challenge) and row["released"], f"Match or release failed for {cue}")
+            if self.verify_turns:  # An undisplayed ordinary preview must see the exact same pulse on this tick.
+                first = "turn_right" if challenge else expected  # The pulse would cause an ordinary right turn.
+                _require(row["original_first"] == first, f"Original preview disagreed for {cue}")
+                unexpected = "turn_right" if challenge else None  # No other prompt should produce a wrong action.
+                _require(row["original_unexpected"] == unexpected, f"Wrong original error for {cue}")
+                if challenge:  # A competing wink must never receive credit for a Forward response.
+                    _require(row["original_onset_ms"] is None and not row["original_longest_ms"], "False Forward")
+                else:  # These ordinary poses should agree exactly on the common cue and observation clocks.
+                    _require(row["original_onset_ms"] == row["onset_ms"], f"Different onset for {cue}")
+                    _require(row["original_longest_ms"] == row["longest_ms"], f"Different hold for {cue}")
+            if challenge and self.verify_turns:  # Reject a hidden or momentary Forward substitution.
+                _require(row.get("withheld") == "turn_right", "Pulse lacked explicit right-turn rejection evidence")
+                _require(row["onset_ms"] is None and row["longest_ms"] == 0, "Pulse earned Forward credit")
+            if expected and not challenge:  # A single short preview flicker must not pass.
                 _require(row["longest_ms"] >= 250 and row["onset_ms"] is not None, f"Missing hold for {cue}")
             _require(row["baseline_samples"] > 0 and row["baseline_ray_missing"] == 0, "Missing reference ray")
             missing = cue == "squint"  # Remove only the ray while eye packets remain valid throughout the cue.
@@ -837,6 +873,8 @@ def main() -> int:
     previews = parser.add_mutually_exclusive_group()  # Retry hints would change the guided study.
     previews.add_argument("--retry-preview", action="store_true", help="Verify the anchored squint retry HUD.")
     previews.add_argument("--study-preview", action="store_true", help="Verify ten anchored eye study trials.")
+    # The verification variant uses the same study, pose checks and six additional movement previews.
+    parser.add_argument("--verify-turns", action="store_true", help="Test a 100 ms turn pulse in --study-preview.")
     parser.add_argument("--forward-gesture", choices=("squint", "jaw"), default="squint")
     parser.add_argument("--output-dir", type=Path, required=True)
     parser.add_argument("--hold-s", type=float, default=1.5)
@@ -856,6 +894,8 @@ def main() -> int:
         parser.error("--retry-preview requires --mode preview and --forward-gesture squint.")  # Keep errors actionable.
     if args.study_preview and (args.mode != "preview" or args.forward_gesture != "squint"):  # Reject before Kit.
         parser.error("--study-preview requires --mode preview --control-mode hold --forward-gesture squint.")
+    if args.verify_turns and not args.study_preview:  # Inherit every anchored study restriction.
+        parser.error("--verify-turns requires --study-preview.")
     if not math.isfinite(args.speed_scale) or not 1.0 <= args.speed_scale <= 3.0:
         parser.error("--speed-scale must be finite and in [1,3]")
     for name, upper in (
@@ -884,6 +924,7 @@ def main() -> int:
         "control_mode": args.control_mode,  # Record the validated hold mode alongside the opt-in fixture.
         "retry_preview": args.retry_preview,  # Keep advisory and physical validation evidence separate.
         "study_preview": args.study_preview,  # Distinguish the paired ray experiment in saved evidence.
+        "verify_turns": args.verify_turns,  # Identify which conflicting signal was injected in the first squint.
         "forward_gesture": args.forward_gesture,
         "speed_scale": args.speed_scale,
         "requested_speeds": {
@@ -923,6 +964,7 @@ def main() -> int:
             "G1_FACE_PREVIEW": preview,
             "G1_FACE_RETRY_PREVIEW": "1" if args.retry_preview else "0",  # Ignore ambient host preferences.
             "G1_FACE_STUDY_PREVIEW": "1" if args.study_preview else "0",  # Explicitly disable on all other runs.
+            "G1_FACE_VERIFY_TURNS": "1" if args.verify_turns else "0",  # Ignore any inherited experiment setting.
             "G1_FACE_MODE": args.control_mode,  # Keep the effective mode synchronized with the test report.
             "G1_FACE_FORWARD_GESTURE": args.forward_gesture,
             "G1_FACE_CALIBRATION_FILE": "",

@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+from dataclasses import replace  # Change just the verification flag for the simultaneous reference.
 from pathlib import Path  # Accept a saved profile only when the operator selects one.
 
 from gesture_lab.engine import PreviewStream, load_config  # Run the production hold classifier without Kit.
@@ -33,7 +34,10 @@ def _pose(cue: str, elapsed: float, spike: bool) -> tuple[float, ...]:
 def replay(config: FacialLocomotionConfig, hz: int, *, spike: bool, hide_ray: bool, seed: int = 42) -> dict:
     """Respond to each visible instruction with independently controlled facial and gaze inputs."""
     stream = PreviewStream(config)  # One controller timeline across all ten responses.
-    study = EyeStudy(config.neutral_s, config.max_sample_age_s, seed=seed)  # Match the order across conditions.
+    baseline = PreviewStream(replace(config, verify_turns=False)) if config.verify_turns else None  # Preview only.
+    study = EyeStudy(  # Match the visible schedule across conditions and any comparison stream.
+        config.neutral_s, config.max_sample_age_s, seed=seed, compare_original=config.verify_turns
+    )
     previous = None  # Detect label transitions after the controller has published its command.
     squints = 0  # The second squint is always an unmodified within-run reference.
     for tick in range(1, 130 * hz + 1):  # Bound even a badly mismatched profile or a broken schedule.
@@ -50,17 +54,19 @@ def replay(config: FacialLocomotionConfig, hz: int, *, spike: bool, hide_ray: bo
         }
         command, diagnostic, now, _, _ = stream.step(frame)  # Run the production state machine exactly once.
         ray = not (hide_ray and cue == "squint")  # Remove gaze only during both squint instructions.
-        study.observe(command, diagnostic, now, tick, ray)  # Observe the already published decision.
+        original = baseline.step(frame)[0] if baseline else None  # Compare the same samples on the same cue clock.
+        study.observe(command, diagnostic, now, tick, ray, original=original)  # Only one command drives the score.
         if study.phase == "interrupted":  # An unarmed baseline cannot count as a successful negative control.
             raise ValueError(f"Exercise stopped ({study.status()['reason']}). Check the profile in anchored preview.")
         if study.phase == "complete":  # Return only the same bounded summary visible from Isaac.
-            return study.status()
+            return {**study.status(), "verify_turns": config.verify_turns}  # Label the choice as the host does.
     raise RuntimeError("The ten-prompt rehearsal did not finish within its time limit.")
 
 
-def experiment(profile: Path | None, *, rates: tuple[int, ...] = RATES) -> dict:
+def experiment(profile: Path | None, *, rates: tuple[int, ...] = RATES, verify_turns: bool = False) -> dict:
     """Run matched 2 × 2 comparisons and retain one detailed example and a table of paired differences."""
     config, evidence = load_config(profile, as_launched=True)  # Use the launcher's migration rules without writes.
+    config = replace(config, verify_turns=verify_turns)  # Mirror the explicit study choice on both gaze conditions.
     matrix = []  # One summary per polling rate.
     example = None  # Keep the disputed run at 60 Hz for a readable trial-by-trial explanation.
     for hz in rates:  # Use a common seed within and across all comparisons.

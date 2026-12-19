@@ -46,6 +46,7 @@ class TestFacialIntegrationControls(unittest.TestCase):
             "G1_FACE_PREVIEW": "1" if preview else "0",
             "G1_FACE_RETRY_PREVIEW": "0",  # Keep unrelated tests independent of the launcher's opt-in.
             "G1_FACE_STUDY_PREVIEW": "0",  # Isolate the guided check from any inherited launcher setting.
+            "G1_FACE_VERIFY_TURNS": "0",  # Use ordinary confirmation except in the explicit comparison.
             "G1_FACE_MODE": "hold",
             "G1_FACE_FORWARD_GESTURE": "jaw",
             "G1_FACE_CALIBRATION_FILE": "",
@@ -880,6 +881,22 @@ class TestFacialIntegrationControls(unittest.TestCase):
             self.assertNotIn("requires_recalibration", json.loads(path.read_text()))
             face.set_enabled(True)
 
+    def test_saved_neutral_mismatch_is_detected_before_a_new_calibration(self) -> None:
+        """Reject a known resting conflict on load even if an older file lacks the invalidation flag."""
+        profile = {"schema_version": 1, **self.fitted_eye_profile()}  # Both resting tighteners measure 0.05.
+        profile["overrides"].update(
+            squint_threshold=0.05, right_squint_threshold=0.05,  # Equality can start Forward.
+            squint_release_threshold=0.015, right_squint_release_threshold=0.015,  # Neutral cannot rearm.
+        )
+        with tempfile.TemporaryDirectory() as root:  # Keep this simulated contradiction local to the fixture.
+            file = Path(root) / "unflagged.json"
+            previous = json.dumps(profile)  # Absence of a flag must not supersede the recorded evidence.
+            file.write_text(previous, encoding="utf-8")  # No new fit or user action has occurred.
+            face = self.use_saved_eye_profile(file)  # Run normal startup validation.
+            self.assertTrue(face.calibration_required)  # Gate the unreliable Forward channel immediately.
+            self.assertFalse(face.controller.config.squint_enabled)  # The operator can still select other gestures.
+            self.assertEqual(file.read_text(encoding="utf-8"), previous)  # Preserve the historical measurements.
+
     def test_completed_neutral_mismatch_disables_only_squint_until_successful_fit(
         self,
     ) -> None:
@@ -890,6 +907,11 @@ class TestFacialIntegrationControls(unittest.TestCase):
             squint_release_threshold=0.015,
             right_squint_release_threshold=0.015,
         )
+        # Start with a compatible profile, so the later neutral capture independently triggers invalidation.
+        for source in ("phases", "fit_phases"):  # Keep the original and fitted baseline consistent.
+            for field in ("LidTightenerL", "LidTightenerR"):  # The prior wearer could relax below 0.015.
+                channels = profile["summary"][source]["neutral"]["channels"]
+                channels[field] = dict.fromkeys(("p05", "p20", "p50", "p95"), 0.01)
         summary = copy.deepcopy(profile["summary"])
         summary["completed_phases"] = ["neutral"]
         for name, value in (("LidTightenerL", 0.1117), ("LidTightenerR", 0.0940)):
@@ -900,6 +922,7 @@ class TestFacialIntegrationControls(unittest.TestCase):
             path = Path(folder) / "eyes.json"
             path.write_text(json.dumps(profile), encoding="utf-8")
             face = self.use_saved_eye_profile(path)
+            self.assertFalse(face.calibration_required)  # The later session is the first sign of a mismatch.
             face.calibration.state = "failed"
             face.calibration.summary = summary
             face._check_calibration_baseline()
@@ -1224,6 +1247,40 @@ class TestFacialIntegrationControls(unittest.TestCase):
         for field, value in profile["overrides"].items():
             self.assertEqual(getattr(restored.controller.config, field), value)
 
+    def test_carrying_rest_cannot_start_forward_during_or_after_legacy_migration(self) -> None:
+        """Retain box evidence even when a fitted five-prompt summary omitted the carrying block."""
+        for old in (True, False):  # Cover both the migration and a previously migrated file.
+            with self.subTest(old=old), tempfile.TemporaryDirectory() as root:
+                profile = self.older_eye_profile() if old else {"schema_version": 1, **self.fitted_eye_profile()}
+                raw = profile["summary"]["phases"]  # Preserve the original observed carrying range.
+                profile["summary"]["fit_phases"] = copy.deepcopy(raw)  # Historical fitter retained only five phases.
+                raw["neutral_box"] = copy.deepcopy(raw["neutral"])  # The user tenses both lids while carrying.
+                raw["squint_box"] = copy.deepcopy(raw["squint"])  # Complete the separate block.
+                for field, value in (("LidTightenerL", 0.17), ("LidTightenerR", 0.15)):
+                    raw["neutral_box"]["channels"][field] = dict.fromkeys(("p05", "p20", "p50", "p95"), value)
+                path = Path(root) / "carry.json"  # Never select the operator's local calibration file.
+                saved = json.dumps(profile)  # A previously migrated file needs a warning, not another rewrite.
+                path.write_text(saved, encoding="utf-8")  # Load through the actual FACE profile path.
+                face = self.use_saved_eye_profile(path)  # Observe actual motion intent through the host fixture.
+                if not old:  # The earlier lowered pair is already contradicted by this neutral measurement.
+                    self.assertTrue(face.calibration_required)  # Ask for a new full fit to restore Forward.
+                    self.assertFalse(face.controller.config.squint_enabled)  # Independent winks remain available.
+                    self.assertEqual(path.read_text(encoding="utf-8"), saved)  # Preserve the original file.
+                face.set_enabled(True)  # Reproduce an operator arming at rest before picking up a box.
+                for _ in range(10):  # First arm from a fully relaxed pose.
+                    self.tick()
+                for _ in range(20):  # Replay a full second of carrying without an intentional squint.
+                    command = self.tick(
+                        EyesClosedL=0.05, EyesClosedR=0.05, LidTightenerL=0.17, LidTightenerR=0.15
+                    )
+                    self.assertNotEqual(command.target, "forward")  # Even a pending Forward would be unsafe.
+                    self.assert_zero_buffers()  # No transient request reaches the body.
+                for _ in range(10):  # Relax before checking the independent turn.
+                    self.tick()
+                for _ in range(12):  # A deliberate, strongly asymmetric wink remains usable.
+                    command = self.tick(EyesClosedL=0.85, EyesClosedR=0.02)
+                self.assertEqual(command.target, "turn_left")  # Blocking Forward should preserve an eligible turn.
+
     def test_saved_older_squint_fit_loads_gentler_values_and_saves_atomically(
         self,
     ) -> None:
@@ -1372,6 +1429,47 @@ class TestFacialIntegrationControls(unittest.TestCase):
                 self.assertEqual(command.target, "forward")  # Retain the original carrying gesture.
                 expected = 0.32 if source in ("missing", "invalid") else 0.30  # Apply a two-point clearance.
                 self.assertAlmostEqual(face.controller.config.right_wink_threshold, expected)
+
+    def test_carrying_rest_stays_idle_after_legacy_wink_easing(self) -> None:
+        """An asymmetric but measured carrying rest must never issue a new turn after launch."""
+        for key in ("phases", "fit_phases"):  # Either observation can dominate the other.
+            with self.subTest(key=key), tempfile.TemporaryDirectory() as folder:
+                profile = {"schema_version": 1, **self.fitted_eye_profile()}  # Use only synthetic measurements.
+                profile["overrides"]["right_wink_threshold"] = 0.32  # Recreate the legacy activation.
+                summary = profile["summary"]  # Record the two carrying poses in both sources.
+                for phases in (summary["phases"], summary["fit_phases"]):
+                    phases["squint_box"] = copy.deepcopy(phases["squint"])  # The existing squint is unambiguous.
+                    phases["neutral_box"] = copy.deepcopy(phases["neutral"])  # A low value must not mask a high one.
+                right = summary[key]["neutral_box"]["channels"]["EyesClosedR"]  # Only one source shows the change.
+                right.update(dict.fromkeys(right, 0.28))  # This used to activate the eased 0.2525 marker.
+                path = Path(folder) / "eyes.json"  # Never inspect a wearer's saved profile.
+                path.write_text(json.dumps(profile), encoding="utf-8")  # Load via normal startup.
+                face = self.use_saved_eye_profile(path)  # Exercise actual body dispatch with simulated samples.
+                self.assertAlmostEqual(face.controller.config.right_wink_threshold, 0.30)  # Preserve 0.02 clearance.
+                face.set_enabled(True)  # Start from a confirmed relaxed baseline.
+                for _ in range(8):  # Establish ordinary neutral before picking up the carton.
+                    self.tick()
+                for _ in range(20):  # Last longer than the right turn confirmation.
+                    command = self.tick(EyesClosedL=0.05, EyesClosedR=0.28, LidTightenerL=0.05, LidTightenerR=0.05)
+                    self.assertIsNone(command.target)  # A pending turn would already be a false positive.
+                    self.assert_zero_buffers()  # No request may reach the simulated body.
+
+    def test_separate_winks_reject_conflicting_or_malformed_carrying_rest(self) -> None:
+        """An independently fitted turn must clear carrying rest on each eye."""
+        profile = self.fitted_eye_profile()  # Use a validated pair of separate turn thresholds.
+        check = FACIAL_INTEGRATION.FacialLocomotionIntegration._winks_clear_saved_squint
+        for eye in ("EyesClosedL", "EyesClosedR"):  # Catch left and right closure conflicts independently.
+            with self.subTest(eye=eye):
+                summary = copy.deepcopy(profile["summary"])  # Separate the two negative examples.
+                raw, fitted = summary["phases"], summary["fit_phases"]  # Exercise the split arrangement.
+                fitted["squint_box"] = copy.deepcopy(fitted["squint"])  # An ordinary effort qualifies.
+                raw["neutral_box"] = copy.deepcopy(raw["neutral"])  # The second summary records carrying rest.
+                self.assertTrue(check(summary, profile["overrides"]))  # Keep compatible new turns.
+                channel = raw["neutral_box"]["channels"][eye]  # Only the selected closure changes.
+                channel["p95"] = 0.60  # This would overlap a new turn during carrying.
+                self.assertFalse(check(summary, profile["overrides"]))  # Reject a mixed fit.
+                channel["p95"] = 0.01  # A malformed neutral cannot justify a lower turn marker either.
+                self.assertFalse(check(summary, profile["overrides"]))  # Retain the original pair.
 
     def test_previous_35_percent_profile_metadata_is_migrated(self) -> None:
         profile = self.older_eye_profile()
@@ -1910,6 +2008,52 @@ class TestFacialIntegrationControls(unittest.TestCase):
         face.set_enabled(True)  # Require new neutral evidence.
         for _ in range(6):  # Supply 250 ms of initial relaxation.
             self.tick()
+
+    def test_verification_is_scoped_to_the_selected_anchored_run(self) -> None:
+        """A comparison flag cannot modify regular practice, physical walking or mixed preview."""
+        flag = {"G1_FACE_VERIFY_TURNS": "1", "G1_FACE_FORWARD_GESTURE": "squint"}  # Simulate inherited settings.
+        for face, gaze, study in (("0", "0", "1"), ("1", "0", "1"), ("1", "1", "0")):  # Exclude each mode.
+            example = self.make_example(
+                **flag, G1_FACE_PREVIEW=face, G1_GAZE_PREVIEW=gaze, G1_FACE_STUDY_PREVIEW=study
+            )
+            self.assertFalse(example.facial_locomotion_status()["verify_turns"])  # Ordinary recognition.
+        self.use_retry_preview(**flag, G1_FACE_STUDY_PREVIEW="1")  # Eligible anchored exercise.
+        status = self.ex.facial_locomotion_status()  # Verify the same source and exported method.
+        self.assertTrue(status["verify_turns"])  # Method in effect on the active controller.
+        self.assertTrue(status["practice_study"]["verify_turns"])  # Preserve it in the bounded result.
+        self.assertIsNone(status["retry_coach"])  # Do not combine optional rules.
+
+    def test_original_preview_receives_the_same_polls_without_driving_the_panel_or_robot(self) -> None:
+        """A disputed closure should cause a turn only in the undisplayed comparison."""
+        self.use_retry_preview(G1_FACE_STUDY_PREVIEW="1", G1_FACE_VERIFY_TURNS="1")  # Both anchored controls.
+        face = self.ex._facial_input  # Observe production dispatch with its real receiver fixture.
+        original = face._study_original  # Inspect whether the separate recognizer stays isolated.
+        self.assertEqual(original.config, replace(face.controller.config, verify_turns=False))  # Same profile.
+        polls = face.receiver.poll.call_count  # A second poll would change the evidence for the two methods.
+        tight = {"LidTightenerL": 0.53, "LidTightenerR": 0.51}  # Both lids exceed the starter activation.
+        turns = []  # Observe actual activations, never a pending target.
+        with patch.object(original, "update", wraps=original.update) as compare:  # Inspect the shared inputs.
+            for tick in range(12):  # Both confirmation deadlines pass within the next 550 ms.
+                action = self.tick(EyesClosedR=0.36 if tick < 2 else 0.24, **tight)  # A 100 ms peak.
+                self.assertIs(compare.call_args.kwargs["sample"], face.sample)  # Reuse the exact same object.
+                self.assertEqual(compare.call_args.kwargs["now_s"], self.time)  # No second wall-clock read.
+                self.assertEqual(compare.call_args.kwargs["dt"], 0.005)  # Preserve the actual integration step.
+                if original.command.state == "preview":  # The ordinary controller should accept the turn.
+                    turns.append(original.command.target)
+                self.assertNotEqual(action.state, "preview")  # Only the verified command reaches the panel.
+                self.assert_zero_buffers()  # No background state can issue a velocity.
+            self.assertEqual(compare.call_count, 12)  # Exactly one independent observation per host tick.
+        self.assertEqual(set(turns), {"turn_right"})  # The comparison actually encountered the false turn.
+        self.assertEqual(face.receiver.poll.call_count, polls + 12)  # No extra receipt or replay.
+        self.assertEqual(face.controller.command.state, "awaiting_neutral")  # Require full recovery.
+        face.set_enabled(False)  # Disarm both streams together.
+        self.assertIsNone(face._study_original)  # A paused study retains no secondary recognition state.
+        face.set_enabled(True)  # A new study must earn fresh neutral evidence.
+        self.tick()  # Allocate a new comparison only on a valid FACE tick.
+        self.assertIsNot(face._study_original, original)  # Never resume an old turn after rearming.
+        self.assertIsNone(face._study_original.command.last_action)  # Old target cannot leak into the new run.
+        face.reset()  # Check the independent timeline-reset path too.
+        self.assertIsNone(face._study_original)  # Nothing continues processing after the scene stops.
 
     def test_guided_check_cannot_collect_in_mixed_or_moving_modes(self) -> None:
         """The new observer requires a stationary hold preview with squint available on every tick."""

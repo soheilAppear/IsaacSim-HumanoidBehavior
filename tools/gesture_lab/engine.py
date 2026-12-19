@@ -57,7 +57,9 @@ def load_config(path: Path | None, *, as_launched: bool = False) -> tuple[Facial
         raise ValueError("The eye profile requires recalibration before this comparison.")
     config = replace(STARTER, **overrides)  # The allowlist excludes mode, preview and velocity settings.
     if as_launched:  # Keep historical lab comparisons reproducible with their exact stored markers.
-        config, _, _ = resolve_legacy_profile(config, profile)  # Never persist a migration from an experiment.
+        proposed, saved, _ = resolve_legacy_profile(config, profile)  # Keep any legacy adjustment in memory.
+        if not calibration_profile_mismatch(saved, saved["overrides"]):  # Match the launcher's final safety check.
+            config = proposed  # Never persist a migration from an experiment.
     hold = summary.get("squint_hold_s")  # Older aggregate fits omit temporal evidence.
     if type(hold) not in (int, float) or not math.isfinite(hold) or hold < 0:
         return config, "unknown"  # Missing data cannot prove or disprove a continuous hold.

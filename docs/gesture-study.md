@@ -6,8 +6,8 @@ Use the **ten-cue eye check** to separate three questions.
 2. Did the gaze ray disappear more often than when the eyes were relaxed?
 3. Could the wearer release the expression and return to neutral?
 
-The exercise is an optional part of the G1 simulator. It uses the original
-FACE recognizer and the gaze ray already supplied by the control loop. A
+The exercise is an optional part of the G1 simulator. By default it uses
+the original FACE recognizer and the gaze ray already supplied by the control loop. A
 missing ray can make a button hard to select while facial input still works.
 A lost XR session or stale face stream interrupts the exercise.
 
@@ -16,8 +16,11 @@ A lost XR session or stale face stream interrupts the exercise.
 | Goal | Command from the repository root |
 | --- | --- |
 | Run a scripted example on Python 3.10+ without Isaac or a headset | `python -B tools/run_eye_study.py --demo --html output/eye_study/demo.html` |
+| See both previews on identical scripted inputs | `python -B tools/run_eye_study.py --demo --verify-turns --html output/eye_study/paired.html` |
+| Test pulse duration, timing and intentional wink loss | `python -B tools/run_eye_study.py --compare-turns --html output/eye_study/turns.html` |
 | Compare those scripted signals with a local profile | `python -B tools/run_eye_study.py --demo --profile output/eye_calibration_profile.json` |
 | Start the anchored headset check on Windows | `.\tools\launch_gesture_study.bat` |
+| Show the time check and compare the original on the same packets | `.\tools\launch_gesture_study.bat --verify-turns` |
 | Inspect the finished check while the local scene is still loaded | `python -B tools/run_eye_study.py --live --html output/eye_study/check-01.html` |
 | Read a successful native validation run | `python -B tools/run_eye_study.py --validation PATH_TO_VALIDATION.json` |
 
@@ -29,8 +32,8 @@ offline demo needs no socket, hardware, simulator or extra Python packages.
 ### In the headset
 
 1. Follow [the Steam Link and Isaac setup](../README.md#start-the-humanoid-in-preview).
-   Close any other receiver using port 9015. Run the study launcher without
-   arguments. It sets **both** previews to hold mode, anchors the base and
+   Close any other receiver using port 9015. Choose one of the two launch
+   commands above. Each sets **both** previews to hold mode, anchors the base and
    passes `--no-recording`. There is no `--move` option.
 2. Load the humanoid example, press **Play** and start XR. For an older or
    poorly fitting eye profile, select [CALIBRATE](../README.md#calibrate-eyes-in-the-headset)
@@ -49,6 +52,10 @@ offline demo needs no socket, hardware, simulator or extra Python packages.
    next FACE activation, a reset or closing the scene. If the panel shows
    **RESTART FACE**, resolve the interruption and toggle FACE off and on.
    An interrupted run cannot be exported as a complete score.
+6. With `--verify-turns`, **TURN BLOCKED RELAX** means that closure did not
+   support a turn through the longer confirmation interval. Relax fully.
+   If the prompt is still visible you can try it again. A blocked action
+   remains visible in the report even if a retry succeeds.
 
 | Instruction | Evidence needed |
 | --- | --- |
@@ -82,6 +89,24 @@ disputed turn, compare the closure bars and lid-tightening bars with the
   operator reacts. A newly activated command, a wrong direction at any time,
   or a command before the cue is a separate failure. If a trial has several
   problems, its unexpected action takes precedence over a missed hold.
+
+### Compare the same expression under two rules
+
+With `--verify-turns`, the panel shows the [experimental time check](turn-verification.md).
+After dispatch, a separate ordinary preview receives the very same validated
+sample, timestamp and physics step. It has its own confirmation history and
+no path to the robot or HUD. Only the visible result controls the schedule.
+Both streams use a single receiver poll. An absent, faulted or moving
+reference interrupts the comparison.
+
+The **Same signals, two previews** table shows original / displayed responses.
+Read first and unexpected actions together because a later correction can
+hide a wrong turn. Each of the six motion cues can contribute a target onset,
+even for a short hold. Onset change subtracts the original time from the
+displayed time only when both occurred. A positive value indicates a delay.
+The other four cues test blink and rest. Only the displayed preview receives a
+release grade. This comparison describes the two decisions on one input
+stream. People may respond differently if they see different feedback.
 
 ### What the project adds
 
@@ -127,6 +152,12 @@ on squint trials may change when the ray is removed. This checks separation
 of the data paths by construction. It cannot establish that headset fit,
 facial effort and gaze loss are independent in people.
 
+Running the same matrix with `--demo --verify-turns` keeps all ten clean
+matches. In the pulse condition the ordinary reference still turns right,
+while the displayed preview scores **9 matched, 0 unexpected, 1 missed**.
+The time check withheld the right turn without supplying a Forward command.
+Both results hold with and without the ray at all eight rates.
+
 The optional `--profile` uses the same in-memory legacy adjustments as
 the simulator with starter settings. The previous [gesture lab](gesture-lab.md)
 keeps its as-stored profile semantics for reproducibility. Neither offline
@@ -140,7 +171,9 @@ those settings respond to a fixed stimulus. They do not measure the wearer.
   previous mouth values remain valid. The controller now observes the blink
   on the independent eye counter. A short, uneven reopening must clear the
   longer 500 ms post-blink confirmation. A cached mouth refresh cannot
-  count the same blink again.
+  count the same blink again. A fresh reversal before the mouth refreshes
+  cancels the earlier turn timer. A fresh non-neutral eye pair also restarts
+  recovery, even when the last full-face snapshot is still current.
 - **Calibration between fit samples.** Threshold statistics retain their
   original 30 Hz cadence, or 120 Hz for blinks. The turn-conflict and
   sustained-squint checks now use every fresh, complete observation received
@@ -150,14 +183,23 @@ those settings respond to a fixed stimulus. They do not measure the wearer.
   A packet never observed by the poller cannot be recovered.
 - **Older carrying measurements.** Before lowering a saved right-wink
   marker, the loader checks the highest available right-closure 95th
-  percentile in both ordinary and box-carrying squints. It leaves a 0.02
-  margin. Missing or unusable carrying evidence preserves the existing
-  marker. A stored aggregate cannot reconstruct a historical spike.
+  percentile in ordinary squints and any recorded carrying rest or squint.
+  It leaves a 0.02 margin. A carrying rest with no carrying squint, or invalid
+  recorded closure evidence, preserves the existing marker. A stored
+  aggregate cannot reconstruct a historical spike.
+- **Relaxation after profile migration.** A squint refit respects the higher
+  resting and lower intentional lid levels across complete raw and fitted
+  carrying blocks. Incomplete carrying pairs prevent automatic refitting.
+  A completed neutral capture that contradicts already-saved markers disables
+  squint Forward until recalibration. This includes three-prompt refreshes.
+  Eligible winks remain usable. The offline profile replay rejects such a
+  profile instead of scoring the unavailable gesture.
 
 ## Verification
 
 ```powershell
 python -B -m unittest discover -s tools/tests -p "test_gesture_study*_controls.py"
+python -B -m unittest discover -s tools/tests -p "test_gesture_turn*_controls.py"
 & "$env:ISAAC_DIR\python.bat" tools/run_humanoid_tests.py
 & "$env:ISAAC_DIR\python.bat" tools/validate_facial_walking.py `
     --mode preview --study-preview --control-mode hold --forward-gesture squint `
@@ -170,8 +212,15 @@ deliberately supplies a strong right wink in place of the first requested
 squint. Both squint trials lose the ray. The validator checks the selected
 text and visible USD geometry for 32 panel states, the paired counts, one
 intentional error and zero change in robot position or orientation.
-It then tests the usual six anchored previews. The two headless runs on
-Isaac Sim 6.1 passed. Headset readability, the live connection to a
+It then tests the usual six anchored previews. To exercise the time check,
+add `--verify-turns` to the native command and use a fresh output directory.
+That fixture sends a 100 ms right closure of 0.32, then 0.24. It requires a
+right turn in the ordinary reference, no command on the displayed preview,
+an explicit withheld right turn, and a successful second squint.
+In Isaac Sim 6.1 the paired fixture passed all 32 display states with
+**9 matched, 0 unexpected, 1 missed**. Neither squint had a ray during
+the cue. The same packets produced one unexpected turn in the reference.
+Headset readability, the live connection to a
 wearer's session and physical input quality still need direct checks.
 
 ## Code walkthrough
@@ -181,16 +230,17 @@ one observation from input to the local report.
 
 | Source lines | What happens |
 | --- | --- |
-| [Study launcher](../tools/launch_gesture_study.bat) | Keep flags local, reject arguments, fix both previews and disable dataset recording. |
-| [Profile resolution](../source/extensions/isaacsim.robot.policy.examples/isaacsim/robot/policy/examples/interactive/humanoid/eye_calibration.py#L688-L754) and [shared loader](../source/extensions/isaacsim.robot.policy.examples/isaacsim/robot/policy/examples/interactive/humanoid/eye_calibration.py#L843-L867) | Validate carrying evidence and keep the runtime turn adjustment out of the persisted profile. |
-| [Capture 1086–1183](../source/extensions/isaacsim.robot.policy.examples/isaacsim/robot/policy/examples/interactive/humanoid/eye_calibration.py#L1086-L1183) | Split duplicate reads, invalid coverage, full-rate observations and samples used in quantiles. |
-| [Blink 1299–1346](../source/extensions/isaacsim.robot.policy.examples/isaacsim/robot/policy/examples/interactive/humanoid/facial_locomotion.py#L1299-L1346) | Use the eye clock for blink evidence and the selected coverage clock for ordinary confirmation. |
-| [Dispatch 740–907](../source/extensions/isaacsim.robot.policy.examples/isaacsim/robot/policy/examples/interactive/humanoid/facial_locomotion_integration.py#L740-L907) | Consume the original face and gaze inputs, apply ownership and publish a command before updating the panel. |
-| [Observer 482–618](../source/extensions/isaacsim.robot.policy.examples/isaacsim/robot/policy/examples/interactive/humanoid/facial_locomotion_integration.py#L482-L618) | Gate the exercise on anchored preview, isolate it from the coach and protect fault and tracking messages. |
-| [Trial 21–108](../source/extensions/isaacsim.robot.policy.examples/isaacsim/robot/policy/examples/interactive/humanoid/eye_study.py#L21-L108) | Count confirmed actions, continuous holds, closure episodes, release and both gaze denominators. |
-| [Schedule 111–187](../source/extensions/isaacsim.robot.policy.examples/isaacsim/robot/policy/examples/interactive/humanoid/eye_study.py#L111-L187) | Order cues, gather the paired baseline, time each response and commit a bounded result. |
-| [Observation 189–223](../source/extensions/isaacsim.robot.policy.examples/isaacsim/robot/policy/examples/interactive/humanoid/eye_study.py#L189-L223) | Separate actual command transitions from fresh eye evidence, stop on gaps and rotate scores. |
-| [Display 492–677](../source/extensions/isaacsim.robot.policy.examples/isaacsim/robot/policy/examples/interactive/humanoid/facial_controls_scene.py#L492-L677) | Select existing USD labels and show the new instruction without waiting for the next bar refresh. |
-| [Scripted replay 24–89](../tools/gesture_lab/study_replay.py#L24-L89) | Change the input conditions independently and compare paired results at every rate. |
-| [Report 57–185](../tools/gesture_lab/study_report.py#L57-L185) and [CLI 16–88](../tools/run_eye_study.py#L16-L88) | Check balanced blocks and privacy, format fixed fields and create a file only on request. |
-| [Native checks 76–157](../tools/validate_facial_walking.py#L76-L157) | Respond to the visible panel and reject missing, invisible or wrongly scored transitions. |
+| [Study launcher](../tools/launch_gesture_study.bat) | Keep flags local, accept only the optional verification choice, fix both previews and disable dataset recording. |
+| [Carrying evidence 774–882](../source/extensions/isaacsim.robot.policy.examples/isaacsim/robot/policy/examples/interactive/humanoid/eye_calibration.py#L774-L882) and [startup 238–313](../source/extensions/isaacsim.robot.policy.examples/isaacsim/robot/policy/examples/interactive/humanoid/facial_locomotion_integration.py#L238-L313) | Validate both carrying prompts, test saved neutral levels before and after migration and preserve compatible turns when Forward requires recalibration. |
+| [Wink clearance 688–771](../source/extensions/isaacsim.robot.policy.examples/isaacsim/robot/policy/examples/interactive/humanoid/eye_calibration.py#L688-L771) and [shared loader 885–909](../source/extensions/isaacsim.robot.policy.examples/isaacsim/robot/policy/examples/interactive/humanoid/eye_calibration.py#L885-L909) | Validate carrying evidence and keep the runtime turn adjustment out of the persisted profile. |
+| [Capture 1128–1225](../source/extensions/isaacsim.robot.policy.examples/isaacsim/robot/policy/examples/interactive/humanoid/eye_calibration.py#L1128-L1225) | Split duplicate reads, invalid coverage, full-rate observations and samples used in quantiles. |
+| [Blink 1361–1408](../source/extensions/isaacsim.robot.policy.examples/isaacsim/robot/policy/examples/interactive/humanoid/facial_locomotion.py#L1361-L1408) | Use the eye clock for blink evidence and the selected coverage clock for ordinary confirmation. |
+| [Dispatch 773–940](../source/extensions/isaacsim.robot.policy.examples/isaacsim/robot/policy/examples/interactive/humanoid/facial_locomotion_integration.py#L773-L940) | Consume the original face and gaze inputs, apply ownership and publish a command before updating the panel. |
+| [Observer 494–649](../source/extensions/isaacsim.robot.policy.examples/isaacsim/robot/policy/examples/interactive/humanoid/facial_locomotion_integration.py#L494-L649) | Gate the exercise on anchored preview, isolate it from the coach and protect fault and tracking messages. |
+| [Trial 21–114](../source/extensions/isaacsim.robot.policy.examples/isaacsim/robot/policy/examples/interactive/humanoid/eye_study.py#L21-L114) | Count confirmed actions, continuous holds, closure episodes, release and both gaze denominators. |
+| [Schedule 117–208](../source/extensions/isaacsim.robot.policy.examples/isaacsim/robot/policy/examples/interactive/humanoid/eye_study.py#L117-L208) | Order cues, gather the paired baseline, time each response and commit a bounded result. |
+| [Observation 210–262](../source/extensions/isaacsim.robot.policy.examples/isaacsim/robot/policy/examples/interactive/humanoid/eye_study.py#L210-L262) | Separate actual command transitions from fresh eye evidence, stop on gaps and rotate scores. |
+| [Display 494–679](../source/extensions/isaacsim.robot.policy.examples/isaacsim/robot/policy/examples/interactive/humanoid/facial_controls_scene.py#L494-L679) | Select existing USD labels and show the new instruction without waiting for the next bar refresh. |
+| [Scripted replay 25–95](../tools/gesture_lab/study_replay.py#L25-L95) | Change the input conditions independently and compare paired results at every rate. |
+| [Report 60–273](../tools/gesture_lab/study_report.py#L60-L273) and [CLI 16–110](../tools/run_eye_study.py#L16-L110) | Check balanced blocks and privacy, format fixed fields and create a file only on request. |
+| [Native checks 80–193](../tools/validate_facial_walking.py#L80-L193) | Respond to the visible panel and reject missing, invisible or wrongly scored transitions. |
