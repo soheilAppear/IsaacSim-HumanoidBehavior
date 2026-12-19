@@ -55,15 +55,24 @@ class HumanoidExampleExtension(omni.ext.IExt):
         sample = HumanoidExample()
         if sample._gaze_walking_enabled:
             config = sample._gaze_locomotion.config
-            overview = "Eye-gaze preview: the base is anchored. " if config.preview else "Eye-gaze walking: "
+            if config.preview:  # Only the gaze profile determines whether the pelvis is anchored.
+                launcher = "launch_facial_walking.bat" if sample._face_feature_enabled else "launch_gaze_walking.bat"
+                overview = (
+                    "PREVIEW ONLY. The base is anchored. To walk, exit Isaac and run "
+                    f".\\tools\\{launcher} --move --no-recording from the project folder.\n\n"  # Mode comes first.
+                )
+            else:
+                overview = "LIVE WALK. Gaze can move the robot. "  # Independent of dataset recording.
+            if sample._face_feature_enabled:  # The facial switch hides the gaze targets when enabled.
+                overview += "Leave FACE OFF to use the gaze buttons. "
             overview += "Look between the side buttons first. "
             if config.dwell_s > 0:
                 overview += f"Then dwell for {config.dwell_s:g} seconds; the ring shows selection progress. "
             else:
                 overview += "Looking at a button activates it immediately, including a quick glance; no dwell ring. "
             if config.control_mode == "hold":
-                overview += "Keep looking at the same button to continue moving; look away to stop. "
-                overview += "Loss of valid eye tracking also stops movement. "
+                overview += "Keep looking at the same button to hold the request. Look away to stop. "
+                overview += "Loss of valid eye tracking also ends the request. "  # Applies to both base modes.
             else:
                 overview += (
                     f"Forward/Back request {config.distance_m:g} m; turns request {config.turn_degrees:g} degrees. "
@@ -88,22 +97,32 @@ class HumanoidExampleExtension(omni.ext.IExt):
         else:
             overview = "The G1 stands anchored in place. Walking and turning inputs are disabled. "
         if sample._face_feature_enabled:
-            face_mode = (
-                "Facial preview (base anchored). "
-                if sample._facial_input.controller.config.preview
-                else "Facial walking. "
+            face = sample._facial_input.controller.config  # Use the effective settings after profile validation.
+            overview += "\n\nFACE previews gestures only. " if face.preview else "\n\nFACE can move the robot. "
+            overview += (
+                "To switch from gaze to gestures, look at FACE OFF for 0.7 seconds. Look away and relax "
+                f"with both eyes open for {face.neutral_s:g} seconds to arm. "  # Respect the selected rest time.
             )
-            overview = (
-                face_mode
-                + "Look between the controls, then dwell on FACE OFF for 0.7 seconds to enable facial control. "
-                + "Relax your face with both eyes open to arm. Hold a left/right wink to turn, move lips left/right "
-                + "to sidestep, open your mouth to walk forward, or pucker to reverse. Relax to stop. "
-                + "Use one expression at a time. Both-eye blinks and conflicting expressions stop the request. "
-                + "Look at FACE ON to switch back to gaze, especially before speaking. "
-                + "Check gesture recognition in preview before enabling physical movement.\n\n"
-                + overview
-            )
-        overview += "Arms, fingers, gaze, and recording remain active."
+            overview += "Check one expression at a time in preview before walking. "  # Keep the practice reminder.
+            if face.forward_gesture == "jaw":  # Jaw opening is a separate, explicitly selected profile.
+                overview += "Open your mouth for Forward. "
+            elif face.squint_enabled:  # Both lids must remain active through the confirmation interval.
+                overview += f"For Forward, gently squint both eyes for at least {face.squint_confirm_s:g} seconds. "
+            else:
+                overview += "Squint Forward is disabled. Use CALIBRATE with FACE OFF to refit it. "
+            if face.control_mode == "hold":  # A step wink commits only on reopening.
+                overview += "Hold a left or right wink to turn. Relax to stop. "
+            else:
+                overview += "Wink and reopen the eye to request a short turn. "
+            overview += "Move lips left or right to sidestep or pucker to reverse. Look at FACE ON to return to gaze. "
+        overview += "\n\nArms, fingers and gaze remain active. "  # Recording is a separate launch option.
+        recording = getattr(sample, "_behavioral_data_enabled", None)  # Startup can describe intent, not saved files.
+        if recording is True:
+            overview += "Dataset recording is enabled."
+        elif recording is False:
+            overview += "Dataset recording is disabled."
+        else:
+            overview += "Dataset recording status is unknown."  # Never infer recording from the walking mode.
         overview += " The robot-mounted view follows tracked head rotation through a stabilized neck-and-eye motion; room-scale headset translation does not move it."
         overview += "\n\nHand tracking: move individual fingers and thumb opposition. Reach with an open hand, "
         overview += "enclose the object with opposing thumb and finger contact, "

@@ -52,7 +52,8 @@ set "ISAAC_ARGS=%*"
 :read_launch_option
 if /i "%~1"=="--no-recording" (
     set "G1_RECORD_BEHAVIOR=0"
-    echo Practice mode: behavioral CSV and recording camera disabled for this launch.
+    REM Recording and simulated locomotion are independent options.
+    echo Recording off. Behavioral CSV and the recording camera are disabled for this launch.
     goto consume_launch_option
 )
 if /i "%~1"=="--xr-verbose" (

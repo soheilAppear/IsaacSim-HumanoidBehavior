@@ -1,6 +1,7 @@
 # Why a squint can turn the G1 or leave it standing still
 
-The first question is **which input owns the body?** With FACE off, looking at a
+Check the panel title first. **PREVIEW ONLY** keeps the base anchored.
+In **LIVE WALK** with FACE off, looking at a
 movement button can start walking immediately. With FACE on, a squint requests
 Forward even if the gaze ray disappears. The headset sends gaze direction and
 facial expression through separate interfaces. Both can be affected by a change
@@ -8,6 +9,7 @@ in headset fit.
 
 | What you see | First thing to check |
 | --- | --- |
+| A button registers but G1 neither walks nor turns | [Check the launch mode](#a-button-lights-up-but-the-robot-stays-still) before adjusting your eye profile. |
 | Looking at Forward works but squinting does nothing | Enable FACE, look away from the toggle and relax for 0.25 s. Check `sample_valid`, `calibration_required` and the two lid bars. |
 | Squinting starts a turn | Look for one **closure** bar crossing its wink threshold while the opposite eye stays open. A wink takes priority, even with high values on both **tightening** bars. |
 | SQUINT appears briefly but Forward never starts | A single qualifying pair can change the label. A new hold needs fresh pairs for the full confirmation time, 0.35 s with the launcher. |
@@ -40,6 +42,34 @@ the original gate and the advisory text separate. It distinguishes a missing
 gaze ray, an invalid expression sample, a lost XR session and a stick takeover.
 The [retry study](gesture-recovery.md) checks a second effort after neutral
 without guessing the direction of the original gesture.
+
+## A button lights up but the robot stays still
+
+The [study launcher](../tools/launch_gesture_study.bat) always anchors the base.
+In **PREVIEW ONLY**, a valid eye ray can select Forward or a turn and increase
+`activation_count`. The [selection code](../source/extensions/isaacsim.robot.policy.examples/isaacsim/robot/policy/examples/interactive/humanoid/gaze_locomotion.py#L351-L390)
+records `last_action` while the [published velocity](../source/extensions/isaacsim.robot.policy.examples/isaacsim/robot/policy/examples/interactive/humanoid/gaze_locomotion.py#L271-L285)
+stays zero. Recalibrating the eyes cannot change the launch mode.
+
+1. Save any work, exit Isaac and run this command from the repository root.
+   Place `--move` first. The separate `--no-recording` option disables the
+   behavioral CSV and recording camera.
+
+   ```powershell
+   .\tools\launch_facial_walking.bat --move --no-recording
+   ```
+
+2. Load the Humanoid example, press **Play** and start XR. Check for **LIVE WALK**
+   on the gaze panel. Leave **FACE OFF** for the arrows. Turning FACE on gives
+   control to facial gestures and hides the arrows.
+3. Center both sticks and look at empty space between the buttons to rearm.
+   Hold your gaze on **Forward** or a turn button. Look away to stop, then try
+   the next direction.
+
+If **LIVE WALK** still shows no motion, check `eye_valid`, `state` and `detail`
+while holding the button. A ray drawn in the scene can outlast a valid tracking
+sample. An obstacle between the eye and a button can also block selection.
+The [host input checks][gaze-host] run before a command reaches the base.
 
 ## What changed in this review
 
@@ -111,8 +141,8 @@ and finger updates occur later in the caller.
 | --- | --- |
 | [`eye_gaze_tracker.py` 158–201][ray] | Require active XR, display and viewport. Iterate unified eye poses with `tracked_only=True`. The head-forward ray used for visualization cannot select a movement button. The XR descriptor gives no capture timestamp. |
 | [`gaze_controls_scene.py` 319–424][panel] | Position the panels relative to the displayed camera, transform the ray to panel coordinates and test the button bounds. |
-| [`humanoid_example.py` 8443–8463][gaze-host] | Repeat a candidate hit with the nearest non-robot collider as a distance limit. A blocked hit becomes `occluded`. It cannot count as a deliberate look away. |
-| [`humanoid_example.py` 8464–8519][gaze-host] | Measure base pose and speed, check readiness, and update selection. Only the owning input writes the command. Ordinary release can be smoothed. Loss of tracked eyes clears the hold command immediately. |
+| [`humanoid_example.py` 8448–8468][gaze-host] | Repeat a candidate hit with the nearest non-robot collider as a distance limit. A blocked hit becomes `occluded`. It cannot count as a deliberate look away. |
+| [`humanoid_example.py` 8469–8524][gaze-host] | Measure base pose and speed, check readiness, and update selection. Only the owning input writes the command. Ordinary release can be smoothed. Loss of tracked eyes clears the hold command immediately. |
 | [`gaze_locomotion.py` 629–678][gaze] | Check clocks, pose, readiness and interruption. Stop a held action on loss or release. A different valid button can replace it immediately. |
 | [`gaze_locomotion.py` 679–752][gaze] | Clear incomplete dwell after a gap or invalid input. A valid outside sample rearms selection. Zero dwell activates immediately. Positive dwell waits for the same target over time. |
 | [`hybrid_locomotion.py` 62–139][hybrid] | A tracked, armed stick can claim the body. Conflicting metadata stops it. Ending that claim inserts a stopped handoff and requires a fresh gaze selection. |
@@ -388,7 +418,7 @@ $checks = @(
 [dispatch]: ../source/extensions/isaacsim.robot.policy.examples/isaacsim/robot/policy/examples/interactive/humanoid/humanoid_example.py#L8614-L8652
 [ray]: ../source/extensions/isaacsim.robot.policy.examples/isaacsim/robot/policy/examples/interactive/humanoid/eye_gaze_tracker.py#L158-L210
 [panel]: ../source/extensions/isaacsim.robot.policy.examples/isaacsim/robot/policy/examples/interactive/humanoid/gaze_controls_scene.py#L319-L424
-[gaze-host]: ../source/extensions/isaacsim.robot.policy.examples/isaacsim/robot/policy/examples/interactive/humanoid/humanoid_example.py#L8444-L8520
+[gaze-host]: ../source/extensions/isaacsim.robot.policy.examples/isaacsim/robot/policy/examples/interactive/humanoid/humanoid_example.py#L8448-L8524
 [gaze]: ../source/extensions/isaacsim.robot.policy.examples/isaacsim/robot/policy/examples/interactive/humanoid/gaze_locomotion.py#L600-L752
 [hybrid]: ../source/extensions/isaacsim.robot.policy.examples/isaacsim/robot/policy/examples/interactive/humanoid/hybrid_locomotion.py#L62-L139
 [receiver]: ../source/extensions/isaacsim.robot.policy.examples/isaacsim/robot/policy/examples/interactive/humanoid/face_tracking_input.py

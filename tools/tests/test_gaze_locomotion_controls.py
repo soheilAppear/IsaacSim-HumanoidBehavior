@@ -790,6 +790,33 @@ class TestGazeLocomotionControls(unittest.TestCase):
         self.assertEqual(self.controller.stop_diagnostics["action"], "back")
         self.assertTrue(self.controller.stop_diagnostics["verified_outside"])
 
+    def test_same_button_selection_previews_or_moves_as_labeled(self) -> None:
+        """Keep preview diagnostics consistent with both the selection and the requested velocity."""
+        for preview in (True, False):
+            for dwell in (0.0, 0.3):  # Hold starts instantly by default, while steps have a dwell period.
+                mode = "hold" if dwell == 0 else "step"
+                for action in ("forward", "back", "turn_left", "turn_right"):
+                    with self.subTest(preview=preview, mode=mode, action=action):
+                        config = replace(self.config, preview=preview, dwell_s=dwell, control_mode=mode)
+                        self.controller = GAZE.GazeLocomotion(config)  # Model a fresh launch for each base.
+                        ready = self.tick()  # Arm with a valid observation between buttons.
+                        self.assertEqual(ready.state, "idle")
+                        self.assertEqual("Preview only" in ready.detail, preview)
+                        if preview:
+                            self.assertIn("G1 stays still", ready.detail)
+                            self.assertNotIn("to move", ready.detail)
+                        selected = self.tick(action)  # First hit on the target.
+                        if dwell:
+                            self.assertEqual(selected.state, "dwelling")
+                            self.assertEqual("Preview only" in selected.detail, preview)
+                            for _ in range(3):  # Finish the 300 ms dwell on fresh samples.
+                                selected = self.tick(action)
+                        self.assertEqual(selected.activated_action, action)  # Both modes see the same hit.
+                        self.assertEqual(selected.activation_count, 1)
+                        self.assertEqual(selected.state, "preview" if preview else "active")
+                        self.assertEqual("Preview only" in selected.detail, preview)
+                        self.assertEqual(any(selected.velocity), not preview)  # Only the free base can move.
+
     def test_hold_preview_is_zero_and_one_activation_per_released_fixation(self) -> None:
         for invalid in (
             {"eye_valid": False},

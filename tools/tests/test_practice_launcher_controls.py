@@ -50,6 +50,9 @@ class TestPracticeLauncher(unittest.TestCase):
                     self.assertEqual(result.returncode, 19, result.stderr)
                     self.assertIn(f"RECORD=[{recording}]", result.stdout)
                     self.assertIn("PREVIEW=0", result.stdout)
+                    self.assertIn("LIVE WALK", result.stdout)  # This launcher always gets --move first.
+                    self.assertNotIn("Practice mode", result.stdout)  # Recording off must not imply preview.
+                    self.assertEqual("Recording off." in result.stdout, recording == "0")  # Separate notices.
                     args = next(line for line in result.stdout.splitlines() if line.startswith("KIT_ARGS="))
                     self.assertIn('"--/app/title=two words"', args)
                     self.assertEqual("/xr/openxr/verbose/instanceCreation=true" in args, verbose)

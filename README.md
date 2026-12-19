@@ -53,6 +53,11 @@ The report links the eye and mouth timing audit, calibration replay and
 gaze comparison. Each check has its own denominator. You can also include
 existing Isaac Sim validation files in the same folder.
 
+**[A gaze button lights up but G1 stays still](docs/gaze-and-squint.md#a-button-lights-up-but-the-robot-stays-still)**
+**PREVIEW ONLY** tests selections with walking and turning disabled. For motion,
+save your work, exit Isaac and run `.\tools\launch_facial_walking.bat --move --no-recording`
+from this folder. Check for **LIVE WALK** and leave **FACE OFF** for gaze buttons.
+
 **Try the [ten-cue eye check](docs/gesture-study.md)** to see whether a
 missed squint coincides with losing the gaze ray or previewing a different
 command. It compares each prompt with the relaxed interval immediately
@@ -133,7 +138,7 @@ and older profiles that could trigger Forward or a turn at carrying rest.
 On direction changes, the old gaze or FACE command now brakes to zero
 before the opposite direction accelerates. An eye update that conflicts
 with an active facial command stops it even when the mouth update arrives later.
-**1,776 offline humanoid tests and 119 EEG tests passed locally.**
+**1,781 offline humanoid tests and 119 EEG tests passed locally.**
 Scripted Isaac Sim 6.1 checks covered the guided study, six facial walking
 directions, four gaze directions, six [split-packet checks](docs/split-timing.md#check-in-isaac-sim)
 and two carton deliveries. Headset fit,

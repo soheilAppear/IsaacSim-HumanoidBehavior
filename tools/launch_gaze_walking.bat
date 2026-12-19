@@ -55,6 +55,17 @@ if defined GAZE_MODE_FLAG (
     )
 )
 
+REM Announce the resolved motion mode separately from the independent recording option.
+if "%G1_GAZE_PREVIEW%"=="1" (
+    echo PREVIEW ONLY. G1 is anchored. Buttons register selections without walking or turning.
+    REM The study and coaching launchers deliberately cannot switch to a moving base.
+    echo To move, close Isaac and relaunch the walking profile with --move as the first option.
+) else (
+    echo LIVE WALK. Gaze buttons can move and turn the simulated G1.
+)
+REM FACE owns locomotion while enabled, even when the eye ray is valid.
+if "%G1_FACE_ENABLED%"=="1" echo Leave FACE OFF for gaze buttons. Turn FACE ON for facial gestures.
+
 REM Inherit the checkout extension, XR setup, D3D12 and display-only webcam policy.
 call "%~dp0launch_isaac_vr.bat" %GAZE_ARGS%
 exit /b %ERRORLEVEL%

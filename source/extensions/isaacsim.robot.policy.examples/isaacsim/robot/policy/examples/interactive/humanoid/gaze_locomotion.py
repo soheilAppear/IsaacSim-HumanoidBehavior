@@ -395,7 +395,7 @@ class GazeLocomotion:
             if self.config.control_mode == "hold"
             else "look away to select again"
         )
-        return f"Would {self._description(action)}; {next_selection}"
+        return f"Preview only. Would {self._description(action)}. {next_selection.capitalize()}."
 
     def _begin_stop(
         self,
@@ -710,14 +710,13 @@ class GazeLocomotion:
             self._candidate = self._dwell_start_s = None
             self._preview_hold_action = None
             self._released = True
-            return self._publish(
-                "idle",
-                (
-                    "Look at one gaze button to move"
-                    if self.config.dwell_s == 0
-                    else "Look at one gaze button to begin dwell"
-                ),
-            )
+            if self.config.preview:  # A valid tracked ray cannot move an anchored base.
+                detail = "Preview only. Select a button to test it. G1 stays still."
+            elif self.config.dwell_s == 0:  # Only a moving profile can promise a motion request.
+                detail = "Look at one gaze button to move"
+            else:
+                detail = "Look at one gaze button to begin dwell"
+            return self._publish("idle", detail)  # The same outside sample rearms both modes.
         if self._preview_hold_action is not None and target != self._preview_hold_action:
             # All freshness/readiness gates above passed. Historical last_action
             # alone cannot authorize a preview switch after tracking loss.
@@ -747,6 +746,7 @@ class GazeLocomotion:
         progress = (now_s - self._dwell_start_s) / self.config.dwell_s
         if progress + 1e-12 >= 1.0:
             return self._activate(target, measured_pose)
-        return self._publish(
-            "dwelling", f"Keep looking to {self._description(target)}", target=target, progress=progress
-        )
+        detail = f"Keep looking to {self._description(target)}"  # Live dwell can request movement.
+        if self.config.preview:  # A preview dwell only tests recognition.
+            detail = "Preview only. Keep looking to test this button."
+        return self._publish("dwelling", detail, target=target, progress=progress)

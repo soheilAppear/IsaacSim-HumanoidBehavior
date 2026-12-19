@@ -108,6 +108,9 @@ The first ten scores and follow-up selection are independent of these counts.
 
 ### In the headset
 
+The study keeps G1 stationary even when a gaze button registers. For walking
+and turning, [start a separate LIVE WALK session](gaze-and-squint.md#a-button-lights-up-but-the-robot-stays-still).
+
 1. Follow [the Steam Link and Isaac setup](../README.md#start-the-humanoid-in-preview).
    Close any other receiver using port 9015. Choose a launch command above.
    Each sets **both** previews to hold mode, anchors the base and

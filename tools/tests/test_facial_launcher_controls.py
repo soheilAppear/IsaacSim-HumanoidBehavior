@@ -201,6 +201,19 @@ class TestFacialLauncherControls(unittest.TestCase):
         self.assertEqual(values["G1_GAZE_CONTROLLER_OVERRIDE"], "1")
         self.assertTrue(values["G1_FACE_CALIBRATION_FILE"].endswith("output\\eye_calibration_profile.json"))
 
+    def test_study_and_walking_banners_match_the_resolved_base_with_recording_off(self) -> None:
+        """Run the exact two launcher commands an operator uses when leaving the anchored study."""
+        for study, args in ((True, ("--verify-turns", "--follow-up")), (False, ("--move", "--no-recording"))):
+            with self.subTest(study=study):
+                result, values, tail = self._run_launcher(*args, study=study)  # Use the real gaze wrapper.
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(tail, "--no-recording")  # Switching motion must not start a recording.
+                self.assertEqual(values["G1_GAZE_PREVIEW"], "1" if study else "0")
+                self.assertEqual(values["G1_FACE_PREVIEW"], values["G1_GAZE_PREVIEW"])
+                self.assertEqual("PREVIEW ONLY" in result.stdout, study)  # Exactly one topology is advertised.
+                self.assertEqual("LIVE WALK" in result.stdout, not study)
+                self.assertIn("Leave FACE OFF for gaze buttons", result.stdout)
+
     def test_first_move_enables_both_profiles_and_preserves_quoted_arguments(self) -> None:
         result, values, forwarded = self._run_launcher("--MOVE", "--xr-verbose", "--/app/title=two words")
         self.assertEqual(result.returncode, 0, result.stderr)
