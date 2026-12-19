@@ -87,6 +87,85 @@ class TestWarehouseDeliveryScene(unittest.TestCase):
             self.scene.update(phase)
             self.assertEqual(changes, [])
 
+    def test_carry_hints_only_switch_prebuilt_receiving_text(self) -> None:
+        """Changing guidance can only touch visibility on the receiving sign and the public hint token."""
+        labels = {  # Keep the operator wording independent of the implementation's mapping.
+            "hands": "CLEAR HANDS",
+            "contact": "CHECK CONTACT",
+            "center": "CENTER BOX",
+            "upright": "LEVEL BOX",
+            "lower": "LOWER BOX",
+            "regrip": "LIFT AGAIN",
+        }
+        root = self.stage.GetPrimAtPath(self.root)  # Observe the actual session-layer prim.
+        token = root.GetAttribute("delivery:hint")  # Each hint has a categorical counterpart for validation.
+        self.assertEqual(token.Get(), "none")  # Nothing competes with the pickup label.
+        path = self.root + "/Destination/Sign/"  # Expect every future label before carrying even starts.
+        for key, label in labels.items():
+            mesh = UsdGeom.Mesh(self.stage.GetPrimAtPath(path + "hint_" + key))  # No lazy geometry creation.
+            self.assertEqual(mesh.GetPrim().GetAttribute("delivery:label").Get(), label)
+            self.assertEqual(mesh.ComputeVisibility(), UsdGeom.Tokens.invisible)  # Hidden until selected.
+            self.assertLessEqual(len(label), 15)  # The shared bitmap plaque has a fixed character limit.
+            points = mesh.GetPointsAttr().Get()  # Check the physical bounds of the rendered glyphs.
+            self.assertTrue(points)  # An empty text mesh cannot guide an operator.
+            self.assertLess(max(abs(point[1]) for point in points), 0.24)  # Inside both lateral edges.
+            self.assertLess(max(abs(point[2]) for point in points), 0.038)  # Inside the top and bottom edges.
+        self.scene.update("carry")  # Establish the normal route before measuring hint-only updates.
+        changes = []  # Capture actual USD edits, including accidental mesh or material changes.
+
+        def changed(notice: Usd.Notice.ObjectsChanged, sender: Usd.Stage) -> None:
+            changes.extend(str(p) for p in notice.GetResyncedPaths())  # A rebuild would add a prim path.
+            changes.extend(str(p) for p in notice.GetChangedInfoOnlyPaths())  # Track individual property edits.
+
+        listener = Tf.Notice.Register(Usd.Notice.ObjectsChanged, changed, self.stage)  # Observe this stage alone.
+        self.addCleanup(listener.Revoke)  # Do not retain a callback after the test.
+        previous = "carry"  # The default receiving label has the same name as the phase.
+        for key, label in (*labels.items(), (None, "PLACE BOX HERE")):  # Finish by clearing the final hint.
+            with self.subTest(hint=key):
+                current = "hint_" + key if key else "carry"  # Both meshes already exist.
+                self.scene.update("carry", hint=key)  # Select only the advisory label.
+                self.assertEqual(self.visible_signs("Destination"), [label])  # Exactly one visible message.
+                self.assertEqual(self.visible_signs("Pickup"), ["FOLLOW ARROWS"])  # Keep the source legible.
+                self.assertEqual(root.GetAttribute("delivery:phase").Get(), "carry")  # Progress is independent.
+                self.assertEqual(token.Get(), key or "none")  # The external token matches the visible cue.
+                expected = {
+                    self.root + ".delivery:hint",  # Root metadata is the only change outside the destination.
+                    path + previous + ".visibility",  # Hide the old sign.
+                    path + current + ".visibility",  # Reveal the chosen one.
+                }
+                self.assertEqual(set(changes), expected)  # No source, route, geometry or phase edits.
+                changes.clear()  # Check duplicate guidance on the next physics tick.
+                self.scene.update("carry", hint=key)
+                self.assertEqual(changes, [])  # Identical observations issue no USD notices.
+                previous = current  # The next transition starts with the sign that is now visible.
+        self.assertEqual(self.stage.GetRootLayer().ExportToString(), self.original)  # Session edits only.
+
+    def test_phase_change_and_cleanup_remove_carry_hints(self) -> None:
+        """A stale advisory cue cannot obscure a new phase or persist across attempts."""
+        root = self.stage.GetPrimAtPath(self.root)
+        for phase, label in (("settling", "LET BOX SETTLE"), ("delivered", "DONE 12.0 S"), ("pickup", "DELIVER HERE")):
+            self.scene.update("carry", hint="center")  # Request the hint on the first carry observation.
+            self.assertEqual(self.visible_signs("Destination"), ["CENTER BOX"])
+            self.scene.update(phase, hint="center", elapsed_s=12.0, best_s=10.0)  # Old cue arrives with a new phase.
+            self.assertEqual(self.visible_signs("Destination"), [label])  # Phase always takes priority.
+            self.assertEqual(root.GetAttribute("delivery:hint").Get(), "none")  # Erase stale validation state.
+            self.scene.update("carry")  # Begin again without another explicit hint.
+            self.assertEqual(self.visible_signs("Destination"), ["PLACE BOX HERE"])  # No inherited advice.
+        self.scene.update("carry", hint="hands")  # Close the scene with advice still visible.
+        self.scene.cleanup()  # Remove session-layer geometry and metadata.
+        self.scene.update("carry", hint="center")  # An already detached observer must stay inert.
+        self.assertEqual(self.stage.GetRootLayer().ExportToString(), self.original)
+        self.assertEqual(self.stage.GetSessionLayer().ExportToString(), self.original_session)
+
+    def test_unrecognized_labels_are_rejected_before_any_stage_edit(self) -> None:
+        self.scene.update("carry", hint="lower")  # Preserve an active cue through invalid input.
+        snapshot = self.stage.GetSessionLayer().ExportToString()  # Include every attribute on the marker prims.
+        for phase, hint in (("carry", "private"), ("delivered", "private"), ("private", None), ("carry", [])):
+            with self.assertRaises(ValueError) as error:  # An unhashable key is invalid too.
+                self.scene.update(phase, hint=hint)
+            self.assertNotIn("private", str(error.exception))  # Never echo arbitrary text.
+            self.assertEqual(self.stage.GetSessionLayer().ExportToString(), snapshot)  # No partial updates.
+
     def test_route_arrows_point_down_each_outer_aisle_leg(self):
         route = SCENE.suggested_route(self.pickup, self.destination)
         self.assertEqual(tuple(route[1]), (-2.10, self.pickup[1], 0))

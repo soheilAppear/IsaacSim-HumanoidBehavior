@@ -74,6 +74,11 @@ class CartonDelivery:
         """Fraction of the required continuous settling time, from zero to one."""
         return min(1.0, self._settled_s / self.SETTLE_S)
 
+    @property
+    def placed_by_hand(self) -> bool:
+        """Whether the observed approach and supported descent have qualified this placement."""
+        return self._placed_by_hand  # Let the destination sign explain when a new supported descent is needed.
+
     def _in_target_xy(self, xyz: Sequence[float], *, margin: float = 0.0) -> bool:
         return all(
             abs(xyz[axis] - self.target_center[axis]) <= self.target_half_extent[axis] + margin for axis in (0, 1)
@@ -89,6 +94,7 @@ class CartonDelivery:
         upright: bool,
         orientation: Sequence[float] | None = None,
         fits_on_pad: bool = True,
+        release_clear: bool = True,  # Earlier trajectory fixtures use held=False for a known clean release.
     ) -> str:
         """Advance the round by one observed physics step and return its phase.
 
@@ -98,6 +104,8 @@ class CartonDelivery:
         there and set down deliberately. An optional (w, x, y, z) quaternion
         additionally rejects a carton spinning in place during settling. Supply
         `fits_on_pad` when the caller can test the rotated footprint at this pose.
+        Set `release_clear` to False for residual hand loading or unknown contact
+        coverage. Neither condition proves support or permits settling credit.
         """
         if self.phase == "delivered" or carton_path != self.carton_path or dt == 0:
             return self.phase
@@ -153,7 +161,13 @@ class CartonDelivery:
         elif not near_deck or not self._placed_by_hand:
             self._placed_by_hand = False
             self._entered_with_support = False
-        if held or not self._placed_by_hand or not upright or abs(height) > self.LANDING_TOLERANCE_M:
+        if (
+            held  # Actual support still owns the carton.
+            or release_clear is not True  # A lone loaded finger or failed sensor cannot start a release.
+            or not self._placed_by_hand  # A later touch cannot legitimize a thrown carton.
+            or not upright  # Flat placement is independent of hand clearance.
+            or abs(height) > self.LANDING_TOLERANCE_M  # Keep the landing plane requirement.
+        ):
             self.phase = "carry"
             self._settled_s = 0.0
             return self.phase

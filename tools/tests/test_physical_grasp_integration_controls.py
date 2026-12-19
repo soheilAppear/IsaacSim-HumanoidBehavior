@@ -14,6 +14,7 @@ import types
 import unittest
 from unittest.mock import Mock, patch
 
+import torch  # Use the real three-axis command vectors for the host physics callback.
 from humanoid_test_support import GRASP, HUMANOID, USD
 from pxr import Gf, PhysxSchema, Usd, UsdGeom, UsdPhysics
 
@@ -66,6 +67,47 @@ class TestPhysicalGraspIntegrationControls(unittest.TestCase):
         self.assertFalse(ex._grabbed_objects_by_side)
         self.assertFalse(ex._grasp_joints_by_side)
         self.assertFalse(any(prim.IsA(UsdPhysics.FixedJoint) for prim in self.stage.Traverse()))
+
+    def test_skipping_finger_read_invalidates_previous_contact_health(self) -> None:
+        self.assertTrue(self.tick(10).contact_supported)  # Start from a genuinely supported right-hand pinch.
+        self.assertEqual(self.ex._contact_health, "ok")  # Establish a previously usable sensor read.
+        self.ex._contact_reader.read.reset_mock()  # Count only reads after finger control stops.
+        self.ex._finger_control_enabled = False  # Force the early return before the PhysX reader runs.
+        self.ex._update_g1_fingers()  # Exercise the host's normal skipped-update path.
+        self.ex._contact_reader.read.assert_not_called()  # Empty arrays in this case are unobserved hands.
+        self.assertEqual(self.ex._latest_hand_contacts, {"left": [], "right": []})  # Discard the previous load.
+        self.assertEqual(self.ex._contact_health, "not_updated")  # A skipped read cannot establish clearance.
+
+    def test_finger_actuator_failure_after_good_read_invalidates_stale_support(self) -> None:
+        ex = self.ex  # Exercise the real physics callback that contains finger exceptions.
+        self.assertTrue(self.tick(10).contact_supported)  # The previous right-hand classifier reports a hold.
+        self.contacts.clear()  # The next successful sensor read will report both hands empty.
+        ex._contact_reader.read.reset_mock()  # Distinguish this tick's read from the previous dwell.
+        ex._physics_ready = True  # Dispatch a normal control step without initializing Kit.
+        ex.g1.robot = Mock()  # No live physics tensors are needed for the unrelated base policy.
+        ex.g1.robot.is_physics_tensor_entity_valid.return_value = True  # Keep the control step active.
+        ex.g1.forward = Mock()  # Isolate the finger path from locomotion inference.
+        ex._check_articulation_health = Mock(return_value=True)  # Exclude independent robot health faults.
+        ex._base_command = torch.zeros(3)  # Keep the walking actor stationary.
+        ex._keyboard_command = torch.zeros(3)  # Provide neutral keyboard input.
+        ex._controller_command = torch.zeros(3)  # Provide neutral XR locomotion input.
+        ex._update_controller_command = Mock()  # Avoid querying a real XR device.
+        ex._update_g1_arms_from_hand_tracking = Mock()  # Observe that arm control can continue after the fault.
+        ex._update_head_camera_view = Mock()  # Suppress camera work in the offline fixture.
+        ex._collect_all_behavioral_data = Mock()  # Keep the regression independent of the recorder.
+        ex._log_physics_step_error = Mock()  # Check the contained exception without writing simulator logs.
+        fault = RuntimeError("left finger actuator unavailable")  # Fail before the right classifier is refreshed.
+        ex.g1.set_finger_curls.side_effect = fault  # Sensor reads still succeed normally.
+        ex.on_physics_step(0.01, None)  # Let the host catch and classify the post-read error.
+        ex._contact_reader.read.assert_called_once_with(0.01)  # A fresh physical read did occur.
+        self.assertEqual(ex._latest_hand_contacts, {"left": [], "right": []})  # The old raw load is gone.
+        ex._log_physics_step_error.assert_called_once_with("finger teleoperation", fault)  # Verify the fault source.
+        self.assertEqual(ex._contact_health, "finger_update_error")  # Neither a hold nor a release is trustworthy.
+        ex._update_g1_arms_from_hand_tracking.assert_called_once()  # Keep fault isolation intact.
+        ex.g1.set_finger_curls.side_effect = None  # Allow both hands to finish the next frame.
+        ex.on_physics_step(0.01, None)  # Recover through a fresh successful sensor and actuator step.
+        self.assertEqual(ex._contact_health, "ok")  # A later complete update can prove clearance again.
+        self.assertFalse(ex._physical_grasp_results["right"].contact_supported)  # Discard the old pinch.
 
     def test_partial_pinch_qualifies_without_five_finger_fist_threshold(self):
         result = self.tick(10)

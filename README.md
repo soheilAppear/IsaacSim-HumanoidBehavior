@@ -107,7 +107,7 @@ and older profiles that could trigger Forward or a turn at carrying rest.
 On direction changes, the old gaze or FACE command now brakes to zero
 before the opposite direction accelerates. An eye update that conflicts
 with an active facial command stops it even when the mouth update arrives later.
-**1,698 offline humanoid tests and 119 EEG tests passed locally.**
+**1,713 offline humanoid tests and 119 EEG tests passed locally.**
 Scripted Isaac Sim 6.1 checks covered the guided study, six facial walking
 directions, four gaze directions and two carton deliveries. Headset fit,
 real expression accuracy and physical grasp quality still need direct checks.
@@ -171,6 +171,22 @@ Connect the Quest Pro with Steam Link. In Isaac, open **Window → Examples → 
 The whole carton must fit inside the marked pad at its actual angle.
 Turning it 90° swaps which edge has room to move. On the current pad,
 `Box_20` fits 6 cm off center along Y at 90° but overhangs at zero yaw.
+
+**Why hasn't my delivery scored?** A lost grip signal can leave a palm
+pressing on the carton. The observer checks contact on both hands at every
+physics step. A loaded hand or a failed reading restarts the settling clock.
+
+| Receiving sign | What to check |
+| --- | --- |
+| CLEAR HANDS | Move both hands off the carton. Even one loaded finger can block release. |
+| CHECK CONTACT | The physical contact readings are incomplete. Check `release_gate` in the status output. |
+| LEVEL BOX or CENTER BOX | Level the carton and fit every rotated edge inside the cyan corners. |
+| LOWER BOX | Lower the supported carton closer to the deck. |
+| LIFT AGAIN | Re-establish support, lift the carton and set it down deliberately. |
+| LET BOX SETTLE | Leave the released carton still for at least 0.6 simulated seconds. |
+
+The [release check](docs/humanoid-control.md#checking-the-carton-release) tests
+one remaining palm and an interrupted sensor feed on two scripted transfers.
 
 Use the Humanoid example's **Reset** for another attempt. It returns the props to their starting positions and keeps the best time for this scene. `python tools/warehouse_delivery.py status` prints the phase, completed deliveries, best time, and the last placement's distance from the center of the bay in centimeters. `python tools/warehouse_delivery.py off` removes the signs and ends the scoring session.
 

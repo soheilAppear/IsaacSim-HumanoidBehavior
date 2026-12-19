@@ -35,6 +35,14 @@ class DeliveryMarkers:
         "settling": ("FOLLOW ARROWS", "LET BOX SETTLE"),
         "delivered": ("DELIVERED", "DELIVERED"),
     }
+    _CARRY_HINTS = {  # Only these short, prebuilt labels can replace the receiving sign.
+        "hands": "CLEAR HANDS",  # The operator still has a hand on the carton.
+        "contact": "CHECK CONTACT",  # The observer lacks usable release evidence.
+        "center": "CENTER BOX",  # Move the carton inside the receiving pad.
+        "upright": "LEVEL BOX",  # Correct tilt before settling.
+        "lower": "LOWER BOX",  # The carton has yet to reach deck height.
+        "regrip": "LIFT AGAIN",  # A resting carton still needs a supported set-down.
+    }
 
     def __init__(self, stage, pickup_xyz, destination_xyz, destination_half_extents_xy):
         points = (tuple(pickup_xyz), tuple(destination_xyz))
@@ -47,12 +55,16 @@ class DeliveryMarkers:
             raise ValueError(f"Delivery marker path already exists: {self.ROOT_PATH}")
         self._stage = stage
         self._labels = {}
+        self._hint_labels = {}  # Store visibility handles separately from the two ordinary phase labels.
         self._result_meshes = {}
         self._phase = None
+        self._hint = None  # Start without a carrying instruction.
         self._had_session_world = bool(stage.GetSessionLayer().GetPrimAtPath("/World"))
         with Usd.EditContext(stage, stage.GetSessionLayer()):
             root = UsdGeom.Xform.Define(stage, self.ROOT_PATH).GetPrim()
             self._phase_attr = root.CreateAttribute("delivery:phase", Sdf.ValueTypeNames.Token)
+            self._hint_attr = root.CreateAttribute("delivery:hint", Sdf.ValueTypeNames.Token)  # For native checks.
+            self._hint_attr.Set("none")  # Expose the initial absence of guidance separately from pickup.
             self._materials = {
                 name: self._material(name, rgb)
                 for name, rgb in (
@@ -89,6 +101,10 @@ class DeliveryMarkers:
                     if phase == "delivered":
                         self._result_meshes[name] = text
                     self._labels.setdefault(phase, []).append(text.CreateVisibilityAttr(UsdGeom.Tokens.invisible))
+                if name == "Destination":  # The pickup sign and the route stay unchanged throughout carrying.
+                    for key, label in self._CARRY_HINTS.items():  # Build glyph geometry once in the session layer.
+                        text = self._letters(f"{path}/Sign/hint_{key}", label, name)  # Use the same plaque and ink.
+                        self._hint_labels[key] = text.CreateVisibilityAttr(UsdGeom.Tokens.invisible)  # Start hidden.
             self._pickup_corners = UsdGeom.Imageable(stage.GetPrimAtPath(self.ROOT_PATH + "/Pickup/Corners"))
             self._arrows = self._route_arrows(suggested_route(*points)).CreateVisibilityAttr()
             self.update("pickup")
@@ -191,27 +207,56 @@ class DeliveryMarkers:
             self._set_quads(mesh, self._letter_points(label))
             label_attr.Set(label)
 
-    def update(self, phase: str, *, elapsed_s: float | None = None, best_s: float | None = None) -> None:
-        """Latch round and session-best simulation times on the two signs after delivery."""
-        if phase not in self._PHASE_LABELS:
-            raise ValueError(f"Unknown delivery phase: {phase}")
-        if self._stage is None or phase == self._phase:
+    def update(
+        self,
+        phase: str,
+        *,
+        elapsed_s: float | None = None,
+        best_s: float | None = None,
+        hint: str | None = None,
+    ) -> None:
+        """Select a prebuilt receiving instruction and latch final times once on delivery.
+
+        Args:
+            phase: Current delivery phase from the task observer.
+            elapsed_s: Completed round time for the receiving sign.
+            best_s: Session best time for the pickup sign.
+            hint: Optional carrying instruction. Other phases always show their own labels.
+
+        Raises:
+            ValueError: The phase or hint is outside the sign vocabulary.
+        """
+        if type(phase) is not str or phase not in self._PHASE_LABELS:  # Check before any stage edit.
+            raise ValueError("Unknown delivery phase")
+        if hint is not None and (type(hint) is not str or hint not in self._CARRY_HINTS):
+            raise ValueError("Unknown delivery hint")  # Never send untrusted text to USD or error logs.
+        if phase != "carry":
+            hint = None  # A stale carry observation cannot obscure settling, delivery or the next pickup.
+        changed = phase != self._phase  # A new receiving instruction does not change the task phase.
+        if self._stage is None or (not changed and hint == self._hint):
             return
         with Usd.EditContext(self._stage, self._stage.GetSessionLayer()):
             if phase == "delivered":
                 self._show_time("Pickup", "BEST", best_s)
                 self._show_time("Destination", "DONE", elapsed_s)
-            if self._phase is not None:
-                for attr in self._labels[self._phase]:
-                    attr.Set(UsdGeom.Tokens.invisible)
-            for attr in self._labels[phase]:
-                attr.Set(UsdGeom.Tokens.inherited)
-            self._pickup_corners.GetVisibilityAttr().Set(
-                UsdGeom.Tokens.inherited if phase == "pickup" else UsdGeom.Tokens.invisible
-            )
-            self._arrows.Set(UsdGeom.Tokens.inherited if phase in ("carry", "settling") else UsdGeom.Tokens.invisible)
-            self._phase_attr.Set(phase)
-        self._phase = phase
+            if self._phase is not None:  # Only the currently displayed destination label needs hiding.
+                previous = self._hint_labels[self._hint] if self._hint else self._labels[self._phase][1]
+                previous.Set(UsdGeom.Tokens.invisible)  # Prevent a stale instruction showing through a new label.
+            destination = self._hint_labels[hint] if hint else self._labels[phase][1]  # Restore the default on clear.
+            destination.Set(UsdGeom.Tokens.inherited)  # Reuse the existing mesh without rebuilding the stage.
+            if hint != self._hint:
+                self._hint_attr.Set(hint or "none")  # Publish only a validated key, never a position or contact.
+            if changed:  # A hint-only change must not touch the pickup sign, corners, arrows or phase token.
+                if self._phase is not None:
+                    self._labels[self._phase][0].Set(UsdGeom.Tokens.invisible)  # Hide the previous pickup text.
+                self._labels[phase][0].Set(UsdGeom.Tokens.inherited)  # Show the new pickup instruction.
+                self._pickup_corners.GetVisibilityAttr().Set(
+                    UsdGeom.Tokens.inherited if phase == "pickup" else UsdGeom.Tokens.invisible
+                )
+                visible = phase in ("carry", "settling")  # Keep the original route through settling.
+                self._arrows.Set(UsdGeom.Tokens.inherited if visible else UsdGeom.Tokens.invisible)
+                self._phase_attr.Set(phase)  # The challenge state remains independent of advisory text.
+        self._phase, self._hint = phase, hint  # Latch only after the edit completes.
 
     def cleanup(self) -> None:
         """Remove only the temporary signs from their own stage."""

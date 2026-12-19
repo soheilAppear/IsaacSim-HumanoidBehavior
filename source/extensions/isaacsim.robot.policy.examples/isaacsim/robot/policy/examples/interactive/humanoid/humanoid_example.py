@@ -2268,6 +2268,8 @@ class HumanoidExample(BaseSample):
             try:
                 self._update_g1_fingers()
             except Exception as e:
+                if self._grasp_mode == "physical" and self._contact_health == "ok":  # A read alone is insufficient.
+                    self._contact_health = "finger_update_error"  # Discard stale support from a failed hand update.
                 self._log_physics_step_error("finger teleoperation", e)
             try:
                 self._update_g1_arms_from_hand_tracking()
@@ -7384,6 +7386,8 @@ class HumanoidExample(BaseSample):
         recording keeps requested and applied values distinguishable.
         """
         self._latest_hand_contacts = {"left": [], "right": []}
+        if self._grasp_mode == "physical":  # A skipped or failed update must not inherit the prior step's good read.
+            self._contact_health = "not_updated"  # Only a complete current solver read can establish release.
         if not self._finger_control_enabled or not self.g1 or not self.g1.has_finger_control():
             self._bimanual_grasp_monitor.reset()
             self._bimanual_grasp_result = self._bimanual_grasp_monitor.result

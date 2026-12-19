@@ -2249,6 +2249,40 @@ windows. The native fixture observes 40 panel states and measures motion
 during each additional hold. For a separate [offline calibration check](hold-audit.md),
 run `python -B tools/run_eye_study.py --audit-holds` from the project root.
 
+### Checking the carton release
+
+Run the [scripted contact fixture](../tools/validate_warehouse_delivery.py#L37-L140)
+in its own headless Isaac Sim process. It uses the real two-palm classifier
+with scripted contacts on an isolated observer. A velocity guide carries the
+rigid carton. PhysX handles its drop onto the shelf. The fixture leaves the
+robot's actual hands and sensor readings alone.
+
+```powershell
+& "$env:ISAAC_DIR\python.bat" tools/validate_warehouse_delivery.py `
+    --check-release --profile-recording off --output-dir output/delivery-release `
+    --/app/vulkan=false --/metricsAssembler/changeListenerEnabled=false
+```
+
+Inspect `release_checks` in the resulting `delivery.json`. A remaining
+2 N palm blocked each round for 630 ms. The fixture then let the carton
+settle for 175 ms before simulating a sensor outage for 630 ms. Both rounds
+required 630 ms of fresh clearance at the observed 35 ms pose cadence.
+They finished in 11.37 and 13.58 simulated seconds. The slower round
+preserved the first round's best time. No human grasp was measured.
+
+`release_gate` reports the most restrictive condition since the last pose
+sample. In physical mode, a failed scan takes priority over support. A
+qualified grasp gives `held`. A contact on the target at or above 0.02 N
+and at most 2 mm separation gives `hand_contact` even without a grasp.
+A full healthy interval without either gives `clear`. A brief 5 ms tap
+between pose reads resets partial credit. In assisted mode the attachment
+determines release. `placement_hint` identifies the active shelf instruction.
+
+The [observer tests](../tools/tests/test_warehouse_delivery_controls.py)
+also check stale support, lost tracking, malformed readings, rotation and
+unrelated cartons. The [validator tests](../tools/tests/test_warehouse_release_validator_controls.py)
+exercise the two replay rates without starting Kit.
+
 ### Full humanoid suite
 
 Run from the repository root with an Isaac Sim standalone Python wrapper:

@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import math
+from collections.abc import Sequence  # Accept both immutable poses and Isaac's Gf vectors.
 
 import carb
 import omni.timeline
@@ -21,6 +22,10 @@ from .warehouse_delivery_scene import DeliveryMarkers
 class WarehouseDelivery:
     """Observe physics and update shelf signs. The mission never writes to a rigid body."""
 
+    _PRIORITY = {"clear": 0, "hand_contact": 1, "held": 2, "contact_unavailable": 3}  # Conservative per window.
+    _MIN_LOAD_N = 0.02  # Match the physical grasp monitors' default contact floor.
+    _MAX_GAP_M = 0.002  # A predicted contact beyond two millimetres cannot prove a hand is still loading it.
+
     def __init__(self, host, stage):
         self.host = host
         self.stage = stage
@@ -29,6 +34,9 @@ class WarehouseDelivery:
         self._stage_subscription = None
         self._timeline_subscription = None
         self._interval = 0.0
+        self._window_gate = "clear"  # Retain a brief obstruction until the next carton pose observation.
+        self._release_gate = "contact_unavailable"  # No hand evidence exists before the first sample.
+        self._hint = None  # Do not infer placement from an unobserved pose.
         self.completed_deliveries = 0
         self.best_time_s = None
         self.last_delivery = None
@@ -104,6 +112,58 @@ class WarehouseDelivery:
             for result in self.host._physical_grasp_results.values()
         )
 
+    def _hand_gate(self) -> str:
+        """Read current physics contacts independently of optical tracking and the grasp classifier."""
+        host = self.host  # The challenge runs after the normal hand update and never polls a sensor again.
+        if host._grasp_mode == "assisted":  # Assisted joints are the authority in this mode.
+            return "held" if self._is_held() else "clear"  # A physical reader is not installed for assisted mode.
+        if host._grasp_mode != "physical" or getattr(host, "_contact_health", None) != "ok":
+            return "contact_unavailable"  # Never trust an earlier grasp result after a failed read.
+        contacts = getattr(host, "_latest_hand_contacts", None)  # Empty lists are valid only on a complete read.
+        if not isinstance(contacts, dict):  # An unavailable stream cannot prove release.
+            return "contact_unavailable"
+        loaded = False  # An actual touch may block settling but can never create pickup or carry credit.
+        for side in ("left", "right"):  # Require both hands even if only one supported the load.
+            readings = contacts.get(side)  # Distinguish missing coverage from a measured empty hand.
+            if not isinstance(readings, (list, tuple)):
+                return "contact_unavailable"  # Do not report a clean release from partial coverage.
+            for sample in readings:
+                path = getattr(sample, "object_path", None)  # The PhysX reader resolves each sample to its body.
+                force = getattr(sample, "normal_force_n", None)  # Already expressed in newtons.
+                gap = getattr(sample, "separation_m", None)  # Negative separation is ordinary penetration.
+                if (
+                    not isinstance(path, str) or not path.strip()  # An unknown body may be the nominated carton.
+                    or type(force) not in (float, int) or not math.isfinite(force) or force < 0
+                    or type(gap) not in (float, int) or not math.isfinite(gap)
+                ):
+                    return "contact_unavailable"  # Invalid samples cannot contribute affirmative evidence.
+                if path == self.task.carton_path and force >= self._MIN_LOAD_N and gap <= self._MAX_GAP_M:
+                    loaded = True  # Include a single fingertip even after the other palm leaves.
+        if self._is_held():  # Only the qualified support decision can establish the transport history.
+            return "held"
+        return "hand_contact" if loaded else "clear"  # A hand near another carton cannot block this one.
+
+    def _placement_hint(self, position: Sequence[float] | None, upright: bool, fits: bool) -> str | None:
+        """Offer one relevant action only at the receiving rack while the carry is still incomplete."""
+        if self.task.phase != "carry" or position is None:  # Existing labels handle all other phases.
+            return None
+        x, y, z = self.task.target_center  # Distance is the carton center's planar error in metres.
+        if math.hypot(position[0] - x, position[1] - y) > 0.35:  # Leave distant transport on the route signs.
+            return None
+        if self._release_gate == "contact_unavailable":  # The operator cannot diagnose posture from missing input.
+            return "contact"
+        if not upright:  # Only explain the footprint after the carton is reasonably level.
+            return "upright"
+        if not fits:  # Check all rotated edges before suggesting a descent.
+            return "center"
+        if position[2] > z + self.task.LANDING_TOLERANCE_M:  # Do not suggest release above the shelf.
+            return "lower" if self._release_gate == "held" else None
+        if not self.task.placed_by_hand:  # A throw or unsupported entry needs a new supported set-down.
+            return "regrip"
+        if self._release_gate in ("held", "hand_contact"):  # The remaining blocker is a loaded hand.
+            return "hands"
+        return None  # Do not prompt a new action during a valid release.
+
     def _fits_on_pad(self, position, quaternion) -> bool:
         """Project the rotated carton onto the shelf, including overhang on either edge."""
         w, x, y, z = quaternion
@@ -123,11 +183,15 @@ class WarehouseDelivery:
             return
         if self.task.phase == "delivered" or not math.isfinite(dt) or dt <= 0:
             return
-        self._interval += dt
-        if self._interval < 1 / 30:
-            return
-        interval, self._interval = self._interval, 0.0
         try:
+            gate = self._hand_gate()  # Inspect contact coverage on every physics callback, even between poses.
+            if self._PRIORITY[gate] > self._PRIORITY[self._window_gate]:
+                self._window_gate = gate  # A later clear reading cannot erase a tap or dropout within the window.
+            self._interval += dt  # Pose queries and shelf writes remain limited to 30 Hz.
+            if self._interval < 1 / 30:
+                return
+            interval, self._interval = self._interval, 0.0  # Align the evidence window with the observed pose.
+            self._release_gate, self._window_gate = self._window_gate, "clear"  # Begin a fresh interval.
             pose = self.host._get_object_world_pose(self.task.carton_path)
             position, quaternion, upright, fits = None, None, False, False
             if pose is not None:
@@ -141,12 +205,15 @@ class WarehouseDelivery:
                 interval,
                 self.task.carton_path,
                 position,
-                held=self._is_held(),
+                held=gate == "held" and self._release_gate != "contact_unavailable",  # Support at this pose.
+                release_clear=self._release_gate == "clear",  # Require a complete interval without contact.
                 upright=upright,
                 orientation=quaternion,
                 fits_on_pad=fits,
             )
-            if phase != previous:
+            hint = self._placement_hint(position, upright, fits)  # Determine feedback after the actual verdict.
+            if phase != previous or hint != self._hint:  # Landing advice can change within the carry phase.
+                self._hint = hint  # Avoid repeated USD edits for unchanged advice.
                 if phase == "delivered":
                     elapsed = self.task.elapsed_s
                     self.completed_deliveries += 1
@@ -160,7 +227,7 @@ class WarehouseDelivery:
                     }
                     self.markers.update(phase, elapsed_s=elapsed, best_s=self.best_time_s)
                 else:
-                    self.markers.update(phase)
+                    self.markers.update(phase, hint=hint)  # Keep the underlying mission phase unchanged.
         except Exception as error:
             carb.log_warn(f"Warehouse delivery disabled: {error}")
             self.close()
@@ -168,6 +235,9 @@ class WarehouseDelivery:
     def reset(self) -> None:
         """Clear the result on a new attempt; Isaac owns the box reset."""
         self._interval = 0.0
+        self._window_gate = "clear"  # A previous trial's contact cannot block a new pickup.
+        self._release_gate = "contact_unavailable"  # Await a complete observation before reporting clearance.
+        self._hint = None  # Restart both signs at the pickup instruction.
         self.task.reset()
         if self.markers is not None:
             self.markers.update("pickup")
@@ -204,6 +274,8 @@ class WarehouseDelivery:
             target_half_extent=task.target_half_extent,
             elapsed_s=round(task.elapsed_s, 2),
             settle_progress=task.settle_progress,
+            release_gate=self._release_gate,  # Last pose interval, independent of XR tracking confidence.
+            placement_hint=self._hint,  # Match the receiving plaque without reading back from USD.
             completed_deliveries=self.completed_deliveries,
             best_time_s=round(self.best_time_s, 2) if self.best_time_s is not None else None,
             last_delivery=self.last_delivery,

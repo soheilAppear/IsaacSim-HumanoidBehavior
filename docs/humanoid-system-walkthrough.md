@@ -130,17 +130,25 @@ through release and settling.
 
 | [`carton_delivery.py`][score] | Condition for progression |
 | --- | --- |
-| 102–126 | Ignore other cartons. Reset on a missing pose, a gap above 0.25 simulation seconds or an implausibly large position jump. |
-| 127–137 | Establish support within 15 cm horizontally and 3.5 cm vertically of pickup. Lift at least 5 cm there to enter `carry`. Timing begins after this transition. |
-| 138–149 | Accumulate progress toward the target between consecutive supported observations. Check that the carton entered the bay with support. |
-| 150–160 | Require at least 10 cm of supported progress, a footprint that fits and a supported set-down near the deck. Release upright within 1.5 cm of the target center height. |
-| 161–174 | Require continuous settling for 0.60 simulated seconds, with translation at most 0.025 m/s and rotation at most 0.15 rad/s. Latch `delivered`. |
+| 110–134 | Ignore other cartons. Reset on a missing pose, a gap above 0.25 simulation seconds or an implausibly large position jump. |
+| 135–145 | Establish support within 15 cm horizontally and 3.5 cm vertically of pickup. Lift at least 5 cm there to enter `carry`. Timing begins after this transition. |
+| 146–157 | Accumulate progress toward the target between consecutive supported observations. Check that the carton entered the bay with support. |
+| 158–173 | Require at least 10 cm of supported progress, a footprint that fits and a supported set-down near the deck. Release upright within 1.5 cm of the target center height. |
+| 174–188 | Require continuous settling for 0.60 simulated seconds, with translation at most 0.025 m/s and rotation at most 0.15 rad/s. Latch `delivered`. |
 
 [`WarehouseDelivery.update`][delivery-update] checks tilt within 12 degrees, includes rotated overhang
 and saves elapsed time and horizontal placement error. It samples after at least 1/30 simulated second.
 At 200 Hz this takes seven ticks, or 35 ms. A score alone cannot establish uninterrupted two-hand
 transport. The [scripted validator][validator] supplies carrying velocity and support, so a wearer
 trial is still needed to establish pickup, balance and release under real input.
+
+[Hand evidence](../source/extensions/isaacsim.robot.policy.examples/isaacsim/robot/policy/examples/interactive/humanoid/warehouse_delivery.py#L104-L165) is checked at the
+physics rate. The strongest obstruction within a pose interval survives to
+the next score update. A touch can prevent release but cannot establish a
+lift. Sensor loss also cancels an incomplete settling period. The receiving
+sign selects one of [six prebuilt hints](../source/extensions/isaacsim.robot.policy.examples/isaacsim/robot/policy/examples/interactive/humanoid/warehouse_delivery_scene.py#L210-L260).
+After both hands clear, the carton needs the full uninterrupted interval
+again. See the [native release replay](humanoid-control.md#checking-the-carton-release).
 
 On 18 December 2026 the headless validator scored both scripted transfers in
 9.87 and 12.07 simulated seconds. Reset retained the 9.87 s best time.
@@ -206,10 +214,10 @@ simulation time, preserves signal provenance and separates training and evaluati
 [camera]: ../source/extensions/isaacsim.robot.policy.examples/isaacsim/robot/policy/examples/interactive/humanoid/comfort_camera.py#L117-L196
 [ik]: ../source/extensions/isaacsim.robot.policy.examples/isaacsim/robot/policy/examples/interactive/humanoid/humanoid_example.py#L6568-L6995
 [delivery-launch]: ../tools/launch_warehouse_delivery.bat
-[observer]: ../source/extensions/isaacsim.robot.policy.examples/isaacsim/robot/policy/examples/interactive/humanoid/warehouse_delivery.py#L36-L118
-[signs]: ../source/extensions/isaacsim.robot.policy.examples/isaacsim/robot/policy/examples/interactive/humanoid/warehouse_delivery_scene.py#L133-L152
-[score]: ../source/extensions/isaacsim.robot.policy.examples/isaacsim/robot/policy/examples/interactive/humanoid/carton_delivery.py#L102-L174
-[delivery-update]: ../source/extensions/isaacsim.robot.policy.examples/isaacsim/robot/policy/examples/interactive/humanoid/warehouse_delivery.py#L120-L166
+[observer]: ../source/extensions/isaacsim.robot.policy.examples/isaacsim/robot/policy/examples/interactive/humanoid/warehouse_delivery.py#L29-L113
+[signs]: ../source/extensions/isaacsim.robot.policy.examples/isaacsim/robot/policy/examples/interactive/humanoid/warehouse_delivery_scene.py#L149-L170
+[score]: ../source/extensions/isaacsim.robot.policy.examples/isaacsim/robot/policy/examples/interactive/humanoid/carton_delivery.py#L110-L188
+[delivery-update]: ../source/extensions/isaacsim.robot.policy.examples/isaacsim/robot/policy/examples/interactive/humanoid/warehouse_delivery.py#L167-L234
 [validator]: ../tools/validate_warehouse_delivery.py
 [session]: ../source/extensions/isaacsim.robot.policy.examples/isaacsim/robot/policy/examples/interactive/humanoid/humanoid_example.py#L4558-L4703
 [writer]: ../source/extensions/isaacsim.robot.policy.examples/isaacsim/robot/policy/examples/interactive/humanoid/behavioral_csv_writer.py#L72-L212

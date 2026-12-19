@@ -8,6 +8,8 @@ The fixture supplies a scripted carry velocity to the designated dynamic carton
 and reports hand support during transport. PhysX handles the free release and
 shelf landing. The production observer reads the carton's measured pose and
 decides when the delivery is complete. A headset or a human grasp is not tested.
+Use --check-release to drive the production support monitor with scripted palm
+contacts and challenge the observer with a loaded hand and a failed contact feed.
 
 Run with the installed Isaac python.bat and --output-dir PATH. Add --capture to
 save the prompt from the G1 head camera. Kit arguments may follow these options.
@@ -30,6 +32,112 @@ import uuid
 from pathlib import Path
 
 from validate_gaze_walking import _capture_camera, _require
+
+
+class _ReleaseCheck:
+    """Supply contacts only to the delivery observer and audit its actual scoring samples."""
+
+    def __init__(self, host: object, path: str, monitor: object, sample: type) -> None:
+        self._host = host  # All unrelated reads, including world pose and physics health, reach the live host.
+        self._path = path  # Qualify support only for the nominated carton.
+        self._monitor = monitor  # A separate production monitor owns the synthetic dwell.
+        self._sample = sample  # Use the same immutable contact records as the physical hands.
+        self._grasp_mode = "physical"  # Exercise the contact-based release rule.
+        self._grabbed_objects_by_side = {}  # No assisted attachments.
+        self._physical_grasp_results = {}  # No independent single-hand support.
+        self._latest_hand_contacts = {"left": [], "right": []}  # A healthy empty scan covers both palms.
+        self._contact_health = "ok"  # Inject a reader failure only after real settling starts.
+        self._bimanual_grasp_result = monitor.result  # Start without any established grip.
+        self._stage = "idle"  # Allow initial scene warmup before the first round.
+        self._last_s = 0.0  # Exclude any profiling warmup before begin().
+
+    def __getattr__(self, name: str) -> object:
+        """Forward reads without altering contact state used by the robot or recorder."""
+        return getattr(self._host, name)
+
+    def begin(self, number: int) -> dict:
+        """Begin a fresh audit and expose its partial results if a later check fails."""
+        self._stage = "idle"  # Pickup will see valid empty contacts.
+        self._last_s = 0.0  # Only the unrounded carry clock advances at the observer's actual sample rate.
+        self.result = {"round": number, "windows": {}, "transitions": [], "passed": False}  # Retain partial results.
+        return self.result
+
+    def drive(self, dt: float, held: bool, position: object) -> None:
+        """Prepare the next observation with one physics step of contact evidence."""
+        if held:  # The same scripted guide drives the carton in both modes.
+            self._stage = "opposed"  # Hold through the approach and controlled descent.
+        elif self._stage == "opposed":
+            self._stage = "palm"  # Dropping support leaves a loaded palm on the carton.
+        self._contact_health = "unavailable" if self._stage == "fault" else "ok"  # Empty can also mean missing.
+        contacts = {"left": [], "right": []}  # Replace both lists on every tick.
+        if self._stage in ("opposed", "palm"):
+            x, y, z = map(float, position)  # Center the two synthetic palms on the measured carton.
+            contacts["left"].append(self._sample(self._path, "palm", (x, y + 0.12, z), (0, 1, 0), 2.0))
+            if held:  # An opposing second 2 N contact starts the monitor's normal dwell.
+                contacts["right"].append(self._sample(self._path, "palm", (x, y - 0.12, z), (0, -1, 0), 2.0))
+        self._latest_hand_contacts = contacts  # The observer reads the same evidence as the monitor.
+        curls = dict.fromkeys(("thumb", "index", "middle", "ring", "little"), 0.25)  # Script valid curved fingers.
+        self._bimanual_grasp_result = self._monitor.update(
+            dt=dt,  # Accumulate real simulation time, never a fabricated completed dwell.
+            contacts_by_side=contacts,  # One palm alone cannot count as an opposed grasp.
+            curls_by_side=dict.fromkeys(contacts, curls),  # Both hands supply intent.
+            input_valid_by_side=dict.fromkeys(contacts, True),  # Tracking remains independent of sensor health.
+            contact_health=self._contact_health,  # Exercise the monitor's actual loss of evidence.
+            object_masses_kg={},  # No mass or lifting capacity is inferred.
+        )
+
+    def observe(self, elapsed: float, status: dict, marker: str) -> None:
+        """Score a completed observer sample before changing the next tick's scripted contacts."""
+        stage = self._stage  # The prior input is still the one that produced the current status.
+        if stage in ("idle", "done") or elapsed == self._last_s:
+            return  # Ignore pickup, repeated physics polls and the latched score.
+        _require(elapsed > self._last_s, "Delivery clock reset during release check")
+        self._last_s = elapsed  # The observer clock advances once per measured carton pose during carry.
+        phase, gate = status["phase"], status["release_gate"]  # Read the actual scoring decision.
+        progress, hint = status["settle_progress"], status["placement_hint"]  # Keep the status and USD sign distinct.
+        expected = {"opposed": "held", "palm": "hand_contact", "fault": "contact_unavailable"}.get(stage, "clear")
+        windows = self.result["windows"]  # Each stimulus occurs once per round.
+        if stage == "palm" and gate == "held" and stage not in windows and "mixed_window" not in self.result:
+            _require(phase == "carry" and progress == 0, "Mixed release window credited settling")
+            self.result["mixed_window"] = elapsed  # A mid-window guide release can retain one earlier held substep.
+            return  # Never count this sample toward the one-palm block.
+        _require(gate == expected, f"{stage} at {elapsed:.3f}s expected {expected}, got {gate}")
+        if stage not in windows:
+            windows[stage] = {"gate": gate, "start_s": elapsed, "observations": 0, "hint_samples": 0}
+        window = windows[stage]  # Store counts and spans, never raw measurements.
+        window["observations"] += 1  # A repeated render or physics callback cannot inflate this count.
+        window["span_s"] = elapsed - window["start_s"]  # The first sample has zero elapsed support.
+        transitions = self.result["transitions"]  # Preserve the observed sequence, including interrupted settling.
+        if not transitions or transitions[-1]["phase"] != phase or transitions[-1]["stage"] != stage:
+            transitions.append({"stage": stage, "phase": phase, "gate": gate, "at_s": elapsed})
+        if stage in ("opposed", "palm", "fault"):
+            _require(phase == "carry" and progress == 0, f"{stage} failed to block settling: {status}")
+            if stage == "opposed":
+                _require(self._bimanual_grasp_result.contact_supported, "Carry lacked opposed contact dwell")
+                return  # The external guide decides when to release.
+            wanted = "hands" if stage == "palm" else "contact"  # A failed scan must be distinguishable from touch.
+            if hint != wanted and "hint" not in window:
+                return  # The carton may still be landing on the unassisted shelf.
+            _require(hint == wanted and marker == wanted, f"{stage} hint mismatch: {hint}, USD {marker}")
+            window["hint"] = wanted  # Verify the blocked time on the deck, after the first correct sign.
+            window["hint_samples"] += 1  # Count fresh matching observations in this window.
+            window["blocked_s"] = elapsed - window.setdefault("hint_start_s", elapsed)
+            if window["blocked_s"] > 0.60 and window["hint_samples"] >= 2:
+                self._stage = "partial" if stage == "palm" else "released"  # Return to measured empty contacts.
+            return
+        _require(hint is None and marker == "none", f"Cleared hands left a stale hint: {hint}, USD {marker}")
+        if stage == "partial":
+            _require(phase == "settling" and 0 <= progress < 1, "Expected an incomplete settling interval")
+            if progress >= 0.25:  # Interrupt after at least 150 ms of actual shelf settling.
+                self.result["interrupted_progress"] = progress  # Require the failed scan to discard this time.
+                self._stage = "fault"  # The next update supplies empty but unhealthy contacts.
+            return
+        _require(phase in ("settling", "delivered"), "Carton failed to resume settling after sensor recovery")
+        _require(progress * 0.60 <= window["span_s"] + 1e-8, "Settling reused time from before the contact failure")
+        if phase == "delivered":
+            _require(progress == 1 and window["span_s"] + 1e-8 >= 0.60, "Scored without a fresh 0.60 s release")
+            self.result["passed"] = True  # Completion requires every preceding block and a complete new dwell.
+            self._stage = "done"  # Leave both hands empty through reset.
 
 
 async def capture_shelf_view(stage, example, path, *, eye, subject, focal_length) -> dict:
@@ -96,6 +204,14 @@ async def validate(example, output: Path, capture: bool, report: dict) -> None:
         )
 
     observer = example._delivery_challenge
+    check = None  # Ordinary runs keep their original scripted support shortcut.
+    if report.get("check_release"):
+        from isaacsim.robot.policy.examples.interactive.humanoid.bimanual_grasp import BimanualGraspMonitor
+        from isaacsim.robot.policy.examples.interactive.humanoid.grasp_controller import ContactSample
+
+        check = _ReleaseCheck(observer.host, path, BimanualGraspMonitor(), ContactSample)  # Isolate both palms.
+        report["release_checks"] = []  # Preserve each round's observations independently.
+        hint_attribute = root.GetAttribute("delivery:hint")  # Read the actual sign token in the live USD stage.
     clock = 0.0
     held = False
     goal = None
@@ -116,9 +232,15 @@ async def validate(example, output: Path, capture: bool, report: dict) -> None:
         if error is not None:
             return
         try:
-            phase = example.delivery_challenge_status()["phase"]
+            state = example.delivery_challenge_status()  # Read the preceding completed pose at most once per tick.
+            phase = state["phase"]
             if not transitions or transitions[-1] != phase:
                 transitions.append(phase)
+            if check is not None:
+                elapsed = observer.task.elapsed_s  # Rounded HUD time cannot certify the entire release interval.
+                if elapsed > 0 and elapsed != check._last_s:  # Avoid repeated USD reads between pose samples.
+                    check.observe(elapsed, state, hint_attribute.Get())  # Inspect before changing the evidence.
+                check.drive(dt, held, pose() if held or check._stage in ("opposed", "palm") else None)
             if goal is not None:
                 # Drive a continuously moving rigid body. Release removes the
                 # fixture completely, so only physics can settle it on the rack.
@@ -154,6 +276,8 @@ async def validate(example, output: Path, capture: bool, report: dict) -> None:
     async def deliver(round_number: int, hold_delay: float):
         nonlocal held, goal
         transitions.clear()
+        if check is not None:
+            report["release_checks"].append(check.begin(round_number))  # Expose partial diagnostics on failures.
         if profile is not None:
             start_sim = clock
             frame_times.append(time.perf_counter())
@@ -163,6 +287,10 @@ async def validate(example, output: Path, capture: bool, report: dict) -> None:
             pending["phase"] == "pickup" and pending["completed_deliveries"] == round_number - 1,
             "An untouched carton advanced the task",
         )
+        if check is not None:
+            _require(pending["release_gate"] == "clear" and pending["settle_progress"] == 0, "Stale pickup evidence")
+            _require(pending["placement_hint"] is None and hint_attribute.Get() == "none", "Stale pickup sign")
+            check.result["pickup_gate"] = pending["release_gate"]  # Includes the reset and second warmup.
         start = pose()
         target = np.asarray(status["target_center"], dtype=float)
         lifted = max(float(start[2]), float(target[2])) + 0.30
@@ -187,7 +315,17 @@ async def validate(example, output: Path, capture: bool, report: dict) -> None:
         _require(example.delivery_challenge_status()["phase"] == "carry", "A carton still held above the rack scored")
         held = False
         goal = None
-        await wait_sim(2.5)
+        if check is None:
+            await wait_sim(2.5)  # Preserve the original replay timing for ordinary and recording comparisons.
+        else:
+            report["phase"] = f"release_round_{round_number}"  # Identify the failed round on timeout.
+            deadline = clock + 5.0  # Allow two blocks, interrupted settling, fresh settling and shelf landing.
+            while not check.result["passed"]:
+                _require(clock < deadline, f"Release check stalled: {check.result}")
+                await advance()  # Only the physics callback can qualify another scoring observation.
+            expected = ["pickup", "carry", "settling", "carry", "settling", "delivered"]
+            _require(transitions == expected, f"Missing interruption or unexpected phase: {transitions}")
+            check.result["phases"] = list(transitions)  # Retain both entries into settling in each round.
         final = example.delivery_challenge_status()
         measured = pose()
         _require(final["phase"] == "delivered", f"Released carton did not score: {final}, pose={measured.tolist()}")
@@ -231,9 +369,13 @@ async def validate(example, output: Path, capture: bool, report: dict) -> None:
             frame_times.clear()
         return final
 
-    observer._is_held = lambda: held
-    callback = SimulationManager.register_callback(tick, IsaacEvents.POST_PHYSICS_STEP)
+    original_host = observer.host  # Always restore the live observer before checking routes or cleaning up.
+    callback = SimulationManager.register_callback(tick, IsaacEvents.POST_PHYSICS_STEP, order=0)  # Before order one.
     try:
+        if check is None:
+            observer._is_held = lambda: held  # Legacy scripted support for an ordinary replay.
+        else:
+            observer.host = check  # Only the delivery observer sees the synthetic measurements.
         if profile is not None:
             # Exclude scene loading, initial camera setup and the between-round reset.
             await wait_sim(2.0)
@@ -256,8 +398,11 @@ async def validate(example, output: Path, capture: bool, report: dict) -> None:
         _require(second["best_time_s"] == first["best_time_s"], "Slower replay replaced the best time")
         report.update(replay=second["last_delivery"], completed_deliveries=2, best_time_s=second["best_time_s"])
     finally:
+        if check is None:
+            del observer._is_held  # Restore ordinary support classification.
+        else:
+            observer.host = original_host  # Keep the real robot's contacts, sensors and recordings untouched.
         SimulationManager.deregister_callback(callback)
-        del observer._is_held
     from warehouse_delivery_route_check import verify_route
 
     report["approach_route"] = verify_route(example)
@@ -268,6 +413,11 @@ async def validate(example, output: Path, capture: bool, report: dict) -> None:
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output-dir", type=Path, required=True)
+    parser.add_argument(
+        "--check-release",
+        action="store_true",  # Keep the standard scripted timing when omitted.
+        help="Test two blocked releases and full settling on each scripted carry",
+    )
     options = parser.add_mutually_exclusive_group()
     options.add_argument("--capture", action="store_true")
     options.add_argument(
@@ -302,7 +452,13 @@ def main() -> int:
     from isaacsim import SimulationApp
 
     sim = SimulationApp({"headless": True, "width": 1280, "height": 960})
-    report = {"passed": False, "phase": "load", "fixture": "Native physics with scripted carry and grasp evidence"}
+    report = {
+        "passed": False,  # Remain failed until both deliveries, reset and route checks pass.
+        "phase": "load",  # Report startup faults separately from scoring failures.
+        "check_release": args.check_release,  # Indicate whether the production contact checks ran.
+        "fixture": "Native physics with scripted carry and "
+        + ("synthetic palm contacts through BimanualGraspMonitor" if args.check_release else "scripted held flag"),
+    }
     example = task = None
     try:
         from isaacsim.robot.policy.examples.interactive.humanoid import humanoid_example
