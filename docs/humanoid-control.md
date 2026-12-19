@@ -1164,7 +1164,10 @@ during active arm movement: the movement command was near zero and the robot
 remained upright. The existing support-aware motion guard remains responsible for persistent
 unintended movement in hold mode.
 
-Physical hold mode also enables `G1_GAZE_STOP_FEEDBACK=1`; `0` disables it for
+The [gaze movement guide](g1-motion.md) explains the optional
+`G1_GAZE_EARLY_STOP` and `G1_GAZE_PIVOT_TURNS` experiments, the new arrow
+display and the one-shot `python -B tools/check_gaze_session.py` diagnostic.
+Both experiments default to off. Physical hold mode also enables `G1_GAZE_STOP_FEEDBACK=1`; `0` disables it for
 diagnostics. After one simulation second of normal braking, `WalkingStopRegulator`
 begins correcting against the measured foot centroid and mean sole heading. At
 1.5 seconds the motion guard captures its fixed stance. The regulator then uses

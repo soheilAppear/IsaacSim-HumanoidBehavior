@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import math
 from collections import deque
+from collections.abc import Mapping
 from numbers import Real
 
 __all__ = ["WalkingStopRegulator"]
@@ -52,7 +53,8 @@ class WalkingStopRegulator:
         yaw_gain: Mean sole-heading error gain in inverse seconds.
         linear_damping: Signed foot-centroid velocity damping gain.
         yaw_damping: Signed mean sole-heading rate damping gain.
-        braking_s: Unassisted zero-intent interval before anchor capture.
+        braking_s: Zero-intent interval before anchor capture.
+        early_stop_damping: During that interval, oppose measured forward/back gaze coast only.
         window_s: Positive support-velocity measurement window in seconds.
         filter_s: Positive correction-filter time constant in simulation seconds.
         max_linear_speed: Maximum planar correction magnitude in meters/second.
@@ -83,7 +85,11 @@ class WalkingStopRegulator:
         linear_deadband: float = 0.02,
         yaw_deadband: float = 0.05,
         tail_threshold: float = 0.02,
+        early_stop_damping: bool = False,
     ) -> None:
+        if type(early_stop_damping) is not bool:  # A string like "0" must never enable actor corrections.
+            raise ValueError("early_stop_damping must be a boolean")
+        self.early_stop_damping = early_stop_damping  # The established settling controller remains the default.
         parameters = dict(
             linear_gain=linear_gain,
             yaw_gain=yaw_gain,
@@ -108,6 +114,14 @@ class WalkingStopRegulator:
             setattr(self, name, value)
         self.reset()
 
+    @classmethod
+    def from_settings(cls, settings: Mapping[str, str]) -> WalkingStopRegulator:
+        """Read the optional experiment once when constructing the scene."""
+        flag = settings.get("G1_GAZE_EARLY_STOP", "0").strip().lower()  # Same switch grammar as stop feedback.
+        if flag not in ("0", "1", "true", "false", "yes", "no", "on", "off"):
+            raise ValueError("G1_GAZE_EARLY_STOP must be a boolean")
+        return cls(early_stop_damping=flag in ("1", "true", "yes", "on"))
+
     @property
     def status(self) -> dict:
         """Return commands and support evidence as a defensive snapshot."""
@@ -121,6 +135,8 @@ class WalkingStopRegulator:
         self._support_pose = self._anchor = None
         self._samples = deque()
         self._correction_world = ZERO_COMMAND
+        self._released_forward = 0.0  # Signed longitudinal speed that reached the actor before release.
+        self._coast_brake = 0.0  # Separate scalar so no pre-anchor force leaks into position feedback.
         self._position_error = (0.0, 0.0)
         self._heading_error = 0.0
         self._publish("reset")
@@ -132,10 +148,13 @@ class WalkingStopRegulator:
         filtered: tuple = ZERO_COMMAND,
         correction: tuple = ZERO_COMMAND,
         effective: tuple = ZERO_COMMAND,
+        coast_world: tuple | None = None,
     ) -> tuple[float, float, float]:
         self._status = {
             "phase": phase,
-            "active": phase == "regulating",
+            "active": phase in ("regulating", "damping_coast"),
+            "early_stop_damping": self.early_stop_damping,
+            "released_forward": self._released_forward,
             "requested": requested,
             "filtered": filtered,
             "correction": correction,
@@ -149,7 +168,8 @@ class WalkingStopRegulator:
             "support_anchor": self._anchor,
             "position_error_world": self._position_error,
             "heading_error_rad": self._heading_error,
-            "correction_world": self._correction_world,
+            # Report the temporary brake in both frames without seeding the later stance controller.
+            "correction_world": self._correction_world if coast_world is None else coast_world,
             "linear_gain": self.linear_gain,
             "yaw_gain": self.yaw_gain,
             "linear_damping": self.linear_damping,
@@ -199,6 +219,26 @@ class WalkingStopRegulator:
         self._yaw_rate = (current[3] - boundary[3]) / self.window_s
         return True
 
+    def _damp_coast(self, dt: float, yaw: float) -> tuple[float, float, float]:
+        """Oppose continuing travel along the last gaze request without targeting an old foot position."""
+        direction = math.copysign(1.0, self._released_forward)  # Back and Forward use the same signed test.
+        cosine, sine = math.cos(yaw), math.sin(yaw)  # The foot window is measured in world coordinates.
+        along = direction * (cosine * self._velocity[0] + sine * self._velocity[1])
+        if not math.isfinite(along):  # A bad pose difference must reach the existing fault latch.
+            raise ValueError("Nonfinite support velocity during gaze braking")
+        excess = along - max(0.10, self.linear_deadband)  # Ignore small residual steps and lateral sway.
+        if excess <= 0.0:
+            self._released_forward = 0.0  # Latch out once settled or reversing, even if the next foot swings.
+            self._coast_brake = 0.0
+            return ZERO_COMMAND
+        limit = min(self.max_linear_speed, abs(self._released_forward))  # Never amplify a brief or slow request.
+        target = min(limit, self.linear_damping * excess)  # Oppose only measured excess longitudinal speed.
+        alpha = -math.expm1(-dt / self.filter_s)  # Match the ordinary feedback attack across simulation rates.
+        self._coast_brake += alpha * (target - self._coast_brake)
+        self._coast_brake = min(self._coast_brake, target)  # Release immediately when the measured speed falls.
+        fade = min(1.0, (self.braking_s - self._elapsed_s) / self.filter_s)  # Hand off at zero to the anchor.
+        return (-direction * self._coast_brake * fade, 0.0, 0.0)  # No yaw or lateral request in this phase.
+
     def update(
         self,
         *,
@@ -208,6 +248,7 @@ class WalkingStopRegulator:
         support_pose: object,
         yaw: float,
         ready: bool = True,
+        gaze_owner: bool = False,
         guard_anchor: tuple[float, float, float] | None = None,
     ) -> tuple[float, float, float]:
         """Return actor input while leaving operator buffers and motion guards intact.
@@ -221,6 +262,7 @@ class WalkingStopRegulator:
         ValueError for the caller's fault latch. A new operator movement does not
         depend on support measurements. The filtered command must be ordinary
         operator-filter output, never this method's previous effective output.
+        Only a continuous gaze owner can authorize early longitudinal damping.
         """
         try:
             if type(ready) is not bool:
@@ -228,6 +270,8 @@ class WalkingStopRegulator:
             if not ready:
                 self.reset()
                 return self._publish("unavailable")
+            if type(gaze_owner) is not bool:  # Never arm from a truthy owner name or stale selector object.
+                raise ValueError("gaze_owner must be a boolean")
             dt = _number(dt, "dt")
             if dt <= 0.0:
                 raise ValueError("dt must be positive")
@@ -235,7 +279,13 @@ class WalkingStopRegulator:
             filtered = _vector(filtered_command, 3, "filtered_command")
             if any(abs(value) > self.INTENT_EPSILON for value in requested):
                 self.reset()
+                if self.early_stop_damping and gaze_owner and requested[0] * filtered[0] > 0.0:
+                    # A turn, a reversal still braking, or a lateral request must not arm the next stop.
+                    if abs(requested[1]) <= self.INTENT_EPSILON:
+                        self._released_forward = filtered[0]
                 return self._publish("operator", requested, filtered, effective=filtered)
+            if not gaze_owner:  # An intervening handover cancels eligibility without resetting the watchdog.
+                self._released_forward = self._coast_brake = 0.0
             self._elapsed_s += dt
             if not math.isfinite(self._elapsed_s):
                 raise ValueError("Walking stop feedback clock became nonfinite")
@@ -247,7 +297,13 @@ class WalkingStopRegulator:
                 self._filter_time_s = 0.0
                 return self._publish("command_tail", requested, filtered, effective=filtered)
             if self._elapsed_s + 1e-9 < self.braking_s:
+                if window_ready and self._released_forward:  # Wait for a complete post-release foot window.
+                    correction = self._damp_coast(dt, yaw)
+                    if correction[0]:
+                        world = (math.cos(yaw) * correction[0], math.sin(yaw) * correction[0], 0.0)
+                        return self._publish("damping_coast", requested, filtered, correction, correction, world)
                 return self._publish("braking", requested, filtered, effective=filtered)
+            self._released_forward = self._coast_brake = 0.0  # Leave the supervised stance loop unchanged.
             if guard_anchor is not None:
                 self._anchor = _vector(guard_anchor, 3, "guard_anchor")
             elif self._anchor is None:

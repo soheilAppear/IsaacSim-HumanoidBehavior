@@ -8,8 +8,9 @@ from __future__ import annotations
 import math
 import types
 import unittest
+from unittest.mock import patch
 
-from humanoid_test_support import load_source
+from humanoid_test_support import GAZE_LOCOMOTION, load_source
 from pxr import Gf, Tf, Usd, UsdGeom, UsdPhysics, UsdShade
 
 SCENE = load_source("interactive/humanoid/gaze_controls_scene.py")
@@ -114,6 +115,108 @@ class TestGazeControlsScene(unittest.TestCase):
                     origin, direction = self.ray(button, eye_x=eye_x)
                     self.assertEqual(self.scene.hit_test(origin, direction * 5), button)
 
+    def test_arrows_point_in_the_selected_direction_and_fit_inside_the_ring(self) -> None:
+        """Read each authored arrow so a mirrored glyph cannot silently select the opposite command."""
+        for button, (x, y) in self.scene.BUTTON_CENTERS.items():
+            with self.subTest(button=button):
+                mesh = UsdGeom.Mesh(self.stage.GetPrimAtPath(f"{self.scene.root_path}/{button}/Arrow"))
+                points = mesh.GetPointsAttr().Get()
+                counts = list(mesh.GetFaceVertexCountsAttr().Get())
+                self.assertEqual(counts.count(3), 1)  # Each arrow has one triangular tip.
+                self.assertEqual(sum(counts), len(points))
+                offset = sum(counts[: counts.index(3)])
+                head = [(p[0] - x, p[1] - y - 0.027) for p in points[offset : offset + 3]]
+                axis = 0 if button.startswith("turn") else 1  # Turns point sideways, translations vertically.
+                tip = max(head, key=lambda point: abs(point[axis]))
+                self.assertEqual(tip[axis] > 0, button in ("forward", "turn_right"))
+                for point in points:  # Inspect the full path, including the bent tail of a turn.
+                    self.assertLess(math.hypot(point[0] - x, point[1] - y - 0.027), 0.071)
+                    self.assertEqual(self.scene.hit_test((0, 0, 0), point), button)
+
+    def test_cards_keep_all_prompts_inside_their_backings_and_outside_targets(self) -> None:
+        """Check every hidden variant too, including the longest stick prompts."""
+        for card, captions in (
+            ("TitleBacking", ("Title", "BaseMode")),
+            ("StatusBacking", ("StatusHeading", "Status")),
+            ("FeedbackBacking", ("FeedbackPrefix", "FeedbackAction")),
+        ):
+            path = self.scene.root_path
+            corners = UsdGeom.Mesh(self.stage.GetPrimAtPath(f"{path}/{card}")).GetPointsAttr().Get()
+            for eye_x in (-0.032, 0.032):  # The enlarged headers must stay outside all hit planes in stereo.
+                origin = Gf.Vec3d(eye_x, 0, 0)
+                for corner in corners:
+                    self.assertIsNone(self.scene.hit_test(origin, Gf.Vec3d(corner) - origin))
+            for row, name in enumerate(captions):
+                root = self.stage.GetPrimAtPath(f"{path}/{name}")
+                meshes = [root] if root.IsA(UsdGeom.Mesh) else root.GetChildren()
+                for prim in meshes:
+                    with self.subTest(caption=prim.GetPath()):
+                        points = UsdGeom.Mesh(prim).GetPointsAttr().Get()
+                        for axis in (0, 1):
+                            self.assertGreater(min(p[axis] for p in points), min(p[axis] for p in corners) + 0.01)
+                            self.assertLess(max(p[axis] for p in points), max(p[axis] for p in corners) - 0.01)
+                        middle = (corners[0][1] + corners[2][1]) / 2  # Preserve an empty gap between rows.
+                        if row == 0:
+                            self.assertGreater(min(p[1] for p in points), middle)
+                        else:
+                            self.assertLess(max(p[1] for p in points), middle)
+
+    def test_real_controller_hits_match_base_mode_input_and_history(self) -> None:
+        """Drive the HUD from the real hold controller, pairing identical eye rays with different base modes."""
+        for preview in (True, False):
+            with self.subTest(preview=preview):
+                self.scene.cleanup()
+                self.scene = SCENE.GazeControlsScene(preview=preview, display_distance_m=0.45)
+                self.addCleanup(self.scene.cleanup)
+                self.scene.create(self.stage)
+                self.scene.set_camera_pose(Gf.Matrix4d(1))
+                config = GAZE_LOCOMOTION.GazeLocomotionConfig(preview=preview, control_mode="hold", dwell_s=0)
+                controller = GAZE_LOCOMOTION.GazeLocomotion(config)
+                self.assertEqual(self.label("StatusHeading"), "INPUT STATE")
+                history = ""
+                for i, button in enumerate((None, *self.scene.BUTTON_CENTERS, None)):
+                    ray = self.ray(button) if button else ((0, 0, 0), (0, 0, -1))  # Rearm and finally release.
+                    command = controller.update(
+                        target=self.scene.hit_test(*ray),
+                        eye_valid=True,
+                        now_s=i / 60,
+                        dt=1 / 60,
+                        pose=(0, 0, 0),  # No observed travel, even for a valid movement request.
+                        linear_speed_m_s=0,
+                        yaw_speed_rad_s=0,
+                    )
+                    self.scene.update(command)
+                    self.assertEqual(self.label("BaseMode"), "BASE LOCKED" if preview else "CAN MOVE")
+                    self.assertEqual(any(command.velocity), bool(button) and not preview)
+                    if button:
+                        self.assertEqual(self.label(), "PREVIEW" if preview else "REQUESTED")
+                        self.assertEqual(self.progress_faces(button), 64)
+                        history = self.label(f"{button}/Label")
+                    else:
+                        self.assertEqual(self.label(), "READY")  # A released input can still have history.
+                        self.assertTrue(all(self.progress_faces(key) == 0 for key in self.scene.BUTTON_CENTERS))
+                    self.assertEqual(self.label("FeedbackAction"), history)
+                self.scene.update(command, eye_valid=False)
+                self.assertEqual(self.label(), "NO EYE")  # The capability and last input survive tracking loss.
+                self.assertEqual(self.label("BaseMode"), "BASE LOCKED" if preview else "CAN MOVE")
+                self.assertEqual(self.label("FeedbackAction"), "TURN RIGHT")
+
+    def test_status_transitions_address_only_the_changed_masks(self) -> None:
+        """Bound USD mask work during rapid switching, independent of the number of hidden prompts."""
+        self.scene.update({"state": "preview", "last_action": "forward"})
+        with patch.object(self.scene, "_set_opacity", wraps=self.scene._set_opacity) as mask:
+            self.scene.update({"state": "preview", "last_action": "forward"})
+            mask.assert_not_called()  # A stable hold makes no mask queries.
+            self.scene.update({"state": "preview", "last_action": "back"})
+            self.assertEqual(mask.call_count, 2)  # Only the two action meshes change on a direct switch.
+            mask.reset_mock()
+            self.scene.update({"state": "idle", "last_action": "back"})
+            self.assertEqual(mask.call_count, 4)  # Replace the status word and its paired card.
+            self.scene.update({"state": "unknown", "last_action": ["invalid"]})
+            self.assertEqual(self.label(), "DISABLED")
+            self.assertEqual(self.label("FeedbackAction"), "")
+            self.assertEqual(self.label("FeedbackPrefix"), "")
+
     def test_translated_rotated_camera_matches_authored_transform(self) -> None:
         pose = Gf.Matrix4d().SetRotate(Gf.Rotation(Gf.Vec3d(1, 2, 3), 73))
         pose.SetTranslateOnly(Gf.Vec3d(5, -2, 1.7))
@@ -199,7 +302,7 @@ class TestGazeControlsScene(unittest.TestCase):
         self.scene.update({"state": "idle"})
         notices = []
 
-        def on_changed(notice, sender):
+        def on_changed(notice: Usd.Notice.ObjectsChanged, sender: Usd.Stage) -> None:
             notices.append(
                 (
                     tuple(str(path) for path in notice.GetResyncedPaths()),
@@ -294,7 +397,7 @@ class TestGazeControlsScene(unittest.TestCase):
         self.assertEqual(self.progress_faces("forward"), 0)
         self.assertEqual(self.progress_faces("turn_left"), 64)
         self.scene.update({"state": "active", "target": "forward", "progress": 0.25})
-        self.assertEqual(self.label(), "RUNNING")
+        self.assertEqual(self.label(), "REQUESTED")
         self.assertEqual(self.progress_faces("forward"), 16)
         self.assertEqual(paths, [str(prim.GetPath()) for prim in self.stage.Traverse()])
 
@@ -309,15 +412,34 @@ class TestGazeControlsScene(unittest.TestCase):
         self.scene.update({"state": "dwelling", "target": "forward", "progress": math.nan})
         self.assertEqual(self.progress_faces("forward"), 0)
 
+    def test_xr_start_hint_precedes_expected_eye_loss_only_for_explicit_unavailability(self) -> None:
+        """Show a concrete next step if the host can distinguish a stopped XR session from a missing ray."""
+        self.scene.update({"state": "preview", "target": "forward", "progress": 1})
+        blocked = types.SimpleNamespace(state="unavailable", detail="Start XR to use gaze walking")
+        for eye_valid in (False, True):
+            self.scene.update(blocked, eye_valid=eye_valid)
+            self.assertEqual(self.label(), "START XR")
+            self.assertEqual(self.progress_faces("forward"), 0)  # No retained selection while waiting.
+        self.scene.update({"state": "fault", "detail": blocked.detail}, eye_valid=False)
+        self.assertEqual(self.label(), "FAULT")  # A stale detail cannot override a higher priority fault.
+        for detail in (None, "Waiting for physics", "Valid eye tracking is required", "Cannot Start XR"):
+            with self.subTest(detail=detail):
+                self.scene.update({"state": "unavailable", "detail": detail}, eye_valid=True)
+                self.assertEqual(self.label(), "DISABLED")
+                self.scene.update({"state": "unavailable", "detail": detail}, eye_valid=False)
+                self.assertEqual(self.label(), "NO EYE")
+        self.scene.update({"state": "idle"}, eye_valid=True)
+        self.assertEqual(self.label(), "READY")  # Successful startup removes the old mask.
+
     def test_preview_heading_and_last_action_feedback_persist_until_controller_reset(self) -> None:
         self.assertEqual(self.label("Title"), "PREVIEW ONLY")
         self.scene.update({"state": "preview", "target": "turn_left", "progress": 1, "last_action": "turn_left"})
-        self.assertEqual(self.label("FeedbackPrefix"), "WOULD")
+        self.assertEqual(self.label("FeedbackPrefix"), "LAST TEST")
         self.assertEqual(self.label("FeedbackAction"), "TURN LEFT")
         for state in ("awaiting_release", "idle", "unavailable"):
             with self.subTest(state=state):
                 self.scene.update({"state": state, "target": None, "progress": 0, "last_action": "turn_left"})
-                self.assertEqual(self.label("FeedbackPrefix"), "WOULD")
+                self.assertEqual(self.label("FeedbackPrefix"), "LAST TEST")
                 self.assertEqual(self.label("FeedbackAction"), "TURN LEFT")
         self.scene.update({"state": "awaiting_release", "last_action": None})
         self.assertEqual(self.label("FeedbackPrefix"), "")
@@ -352,11 +474,11 @@ class TestGazeControlsScene(unittest.TestCase):
         self.scene.create(self.stage)
         self.assertEqual(self.label("Title"), "LIVE WALK")
         self.scene.update({"state": "active", "target": "forward", "progress": 0.5, "last_action": "forward"})
-        self.assertEqual(self.label("FeedbackPrefix"), "LAST")
+        self.assertEqual(self.label("FeedbackPrefix"), "LAST INPUT")
         self.assertEqual(self.label("FeedbackAction"), "FORWARD")
 
     def test_eye_loss_does_not_hide_accepted_motion_or_fault(self) -> None:
-        for state, expected in (("active", "RUNNING"), ("stopping", "STOPPING"), ("fault", "FAULT")):
+        for state, expected in (("active", "REQUESTED"), ("stopping", "STOPPING"), ("fault", "FAULT")):
             with self.subTest(state=state):
                 self.scene.update({"state": state, "target": "forward", "progress": 0.5}, eye_valid=False)
                 self.assertEqual(self.label(), expected)
@@ -377,9 +499,9 @@ class TestGazeControlsScene(unittest.TestCase):
 
     def test_status_and_feedback_switch_opacity_without_rebuilding_text(self) -> None:
         before = self.label_geometry()
-        self.assertEqual(len(before), 29)  # Twelve status/card pairs, four actions, and one prefix.
+        self.assertEqual(len(before), 31)  # Thirteen status/card pairs, four actions and one prefix.
         cards = self.stage.GetPrimAtPath(self.scene.root_path + "/StatusCards").GetChildren()
-        self.assertEqual(len(cards), 12)
+        self.assertEqual(len(cards), 13)
         backing = UsdGeom.Mesh(self.stage.GetPrimAtPath(self.scene.root_path + "/StatusBacking"))
         for card in cards:
             for point, fixed in zip(UsdGeom.Mesh(card).GetPointsAttr().Get(), backing.GetPointsAttr().Get()):
@@ -397,7 +519,7 @@ class TestGazeControlsScene(unittest.TestCase):
             self.assertEqual(shader.GetInput("emissiveColor").Get(), shader.GetInput("diffuseColor").Get())
             self.assertGreater(sum(shader.GetInput("emissiveColor").Get()), 0.0)
             self.assert_mask_translation(prim)
-        self.assertEqual(len(material_paths), 29)
+        self.assertEqual(len(material_paths), 31)
         self.assertEqual(self.visible_labels("Status"), ["NO EYE"])
         self.assertEqual([card.GetName() for card in cards if self.is_drawn(card)], ["no_eye"])
         self.assertEqual(self.visible_labels("FeedbackAction"), [])
@@ -405,10 +527,11 @@ class TestGazeControlsScene(unittest.TestCase):
             "idle": "READY",
             "dwelling": "DWELL",
             "preview": "PREVIEW",
-            "active": "RUNNING",
+            "active": "REQUESTED",
             "stopping": "STOPPING",
             "awaiting_release": "LOOK AWAY",
             "unavailable": "DISABLED",
+            "start_xr": "START XR",
             "fault": "FAULT",
             "no_eye": "NO EYE",
             "controller": "STICKS",

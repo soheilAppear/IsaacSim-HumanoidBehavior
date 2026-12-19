@@ -22,6 +22,8 @@ operating the project does not require building the whole simulator.
 [![License](https://img.shields.io/badge/License-Apache--2.0-yellow.svg)](LICENSE)
 
 [Setup and controls](HUMANOID_VR_CONTROL.md) ·
+[G1 movement screenshots](#g1-gaze-movement-and-screenshots) ·
+[Changed files](docs/g1-revision-files.md) ·
 [Gaze and squint walkthrough](docs/gaze-and-squint.md) ·
 [Ten-cue headset check](docs/gesture-study.md) ·
 [Calibration timing experiment](docs/hold-audit.md) ·
@@ -39,6 +41,47 @@ operating the project does not require building the whole simulator.
 [Facial locomotion](#facial-expression-locomotion) ·
 [Warehouse delivery challenge](#warehouse-delivery-challenge)
 
+## G1 gaze movement and screenshots
+
+On [branch `2026-12-18`](https://github.com/soheilAppear/IsaacSim-HumanoidBehavior/tree/2026-12-18),
+the top left of the display shows whether G1 can move. The top right shows
+what the current input requested. The lower left is selection history.
+
+| Preview tests the same Forward button | Live walking accepts the Forward request |
+| --- | --- |
+| ![Amber Preview Only and Base Locked with Forward selected](docs/images/g1-motion/preview.png) | ![Live Walk and Requested with the Forward arrow selected](docs/images/g1-motion/live.png) |
+
+**If an arrow registers but G1 stands still**, run this once in another terminal
+from the checkout. It reads the current session on localhost. It sends no
+motion request and saves no tracking data.
+
+```powershell
+python -B tools/check_gaze_session.py
+```
+
+- **BASE LOCKED** means the current launch can only preview directions.
+  Save your work, close Isaac and run `.\tools\launch_facial_walking.bat --move --no-recording`
+  with `--move` first. The guided study always keeps the base anchored.
+- **START XR** means the headset session, display or viewport needs attention.
+  Load the Humanoid example, press **Play**, then click **Start XR**.
+- **LIVE WALK** enables simulated motion. Keep **FACE OFF**, center both sticks,
+  look between the buttons, then hold a direction. Look away to end the request.
+  [Diagnose another blocker](docs/gaze-and-squint.md#a-button-lights-up-but-the-robot-stays-still).
+
+| Walking backward | Turning left | Turning right | Walking forward |
+| --- | --- | --- | --- |
+| ![G1 backing away from the work surface](docs/images/g1-motion/back.png) | ![G1 stepping through a left turn](docs/images/g1-motion/turn-left.png) | ![G1 turning right in front of the gaze controls](docs/images/g1-motion/turn-right.png) | ![G1 stepping forward toward the shelf](docs/images/g1-motion/forward.png) |
+
+These are Isaac Sim camera captures with scripted eye input. The movement
+experiments add optional foot-based braking and a way to switch between
+walking and turning without carrying the old command into the new axis.
+Both options default to off. In three completed trials per setting, median peak
+travel after releasing Back fell from **71.34 to 63.76 cm**. Forward net travel
+after tracking loss increased by about 2 cm. One additional baseline run exceeded
+the 5 cm lateral limit. See the [experiment and source walkthrough](docs/g1-motion.md),
+[clock comparison](docs/g1-motion.md#timing-control),
+[measurements](docs/g1-motion-trials.md) and [file-by-file revision guide](docs/g1-revision-files.md).
+
 ## Current G1 checks
 
 **[Run all three offline checks together](docs/gesture-study.md#one-offline-report)** on
@@ -52,11 +95,6 @@ python -B tools/check_eye_pipeline.py --output-dir output/eye-checks
 The report links the eye and mouth timing audit, calibration replay and
 gaze comparison. Each check has its own denominator. You can also include
 existing Isaac Sim validation files in the same folder.
-
-**[A gaze button lights up but G1 stays still](docs/gaze-and-squint.md#a-button-lights-up-but-the-robot-stays-still)**
-**PREVIEW ONLY** tests selections with walking and turning disabled. For motion,
-save your work, exit Isaac and run `.\tools\launch_facial_walking.bat --move --no-recording`
-from this folder. Check for **LIVE WALK** and leave **FACE OFF** for gaze buttons.
 
 **Try the [ten-cue eye check](docs/gesture-study.md)** to see whether a
 missed squint coincides with losing the gaze ray or previewing a different
@@ -138,7 +176,7 @@ and older profiles that could trigger Forward or a turn at carrying rest.
 On direction changes, the old gaze or FACE command now brakes to zero
 before the opposite direction accelerates. An eye update that conflicts
 with an active facial command stops it even when the mouth update arrives later.
-**1,781 offline humanoid tests and 119 EEG tests passed locally.**
+**1,814 offline humanoid tests and 119 EEG tests passed locally.**
 Scripted Isaac Sim 6.1 checks covered the guided study, six facial walking
 directions, four gaze directions, six [split-packet checks](docs/split-timing.md#check-in-isaac-sim)
 and two carton deliveries. Headset fit,
@@ -147,7 +185,7 @@ real expression accuracy and physical grasp quality still need direct checks.
 <details>
 <summary>Earlier review fixes and baseline results</summary>
 
-The `today` branch includes [five review fixes](docs/humanoid-control.md#failure-recovery-and-placement-checks)
+The `2026-12-18` branch includes [five review fixes](docs/humanoid-control.md#failure-recovery-and-placement-checks)
 at [`d8c37087`](https://github.com/soheilAppear/IsaacSim-HumanoidBehavior/commit/d8c3708714953ff4aaaadb2a351089587dce5bcb).
 Gaze selection recovers after a failed scene query. FACE clears pending movement
 even if its display fails. Calibration rejects a blink that would first trigger
@@ -507,7 +545,7 @@ the documented working connection uses SteamVR with Steam Link.
    this branch checked out, continue with the installed simulator in step 2.
 
    ```powershell
-   git clone --branch today https://github.com/soheilAppear/IsaacSim-HumanoidBehavior.git
+   git clone --branch 2026-12-18 https://github.com/soheilAppear/IsaacSim-HumanoidBehavior.git
    cd IsaacSim-HumanoidBehavior
    git lfs install
    git lfs pull
@@ -749,7 +787,9 @@ after one simulation second of normal braking, a fixed foot-centroid/sole-headin
 reference helps correct subsequent stance drift through the walking actor. Normal
 pelvis sway alone does not request corrective steps. Both hands remain independent,
 and the existing motion/fall guards still supervise the original operator request.
-`G1_GAZE_STOP_FEEDBACK=0` disables this experimental assistance for diagnostics.
+`G1_GAZE_STOP_FEEDBACK=0` disables this assistance and any optional early damping.
+The [movement experiments](docs/g1-motion.md) explain `G1_GAZE_EARLY_STOP`
+and `G1_GAZE_PIVOT_TURNS`. Neither changes the controller or FACE defaults.
 The latest residual-motion incident was real foot drift during a box interaction,
 not the earlier removed gaze settling timer; see the
 [pause diagnosis](HUMANOID_VR_CONTROL.md#walking-pauses-after-looking-away-near-a-box).
@@ -860,7 +900,7 @@ far that eye may close during a wink of the other eye.
 4. Try each wink on its own. After turning, relax both eyelids before starting
    a fresh squint. Once each direction works, pick up a box in preview and repeat.
    A clear squint has priority over the incidental lip tension that can accompany
-   a grip. **LAST TURN RIGHT** reports an earlier request. Watch the current
+   a grip. **LAST TEST** or **LAST INPUT** shows the most recent selection. Watch the current
    command to tell when a turn starts and ends.
 
 A two-eye blink can pause an active Forward request. If both lid-tightener
@@ -1133,8 +1173,8 @@ cues, so the intended prompt windows cannot support calibration; no thresholds
 were changed from it. Replaying it with the confirmation fix produced the same
 events, so the reported right-turn issue is not established as resolved. Audio was
 subsequently confirmed audible, but the wearer deferred another recording.
-In the HUD, **HOLD R WINK** means confirmation, **RUNNING** means an active movement
-request, and **LAST TURN RIGHT** is history that can remain after movement stops.
+In the HUD, **HOLD R WINK** means confirmation and **REQUESTED** means an active
+movement request. **LAST INPUT** can still show **TURN RIGHT** after release.
 The separately reported unsolicited Isaac GUI exits remain unresolved; see the
 [recorded exit evidence](HUMANOID_VR_CONTROL.md#isaac-window-exits-unexpectedly).
 

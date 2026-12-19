@@ -97,19 +97,22 @@ class GazeControlsScene:
     #: Canonical authoring depth; the root transform scales it to display_distance_m.
     HALF_WIDTH = 0.17
     HALF_HEIGHT = 0.155
+    _CARD_HALF_HEIGHT = 0.058
+    #: Two lines fit above each button column with a clear gap from the selectable panel.
     RING_SEGMENTS = 64
     #: Smooth progress resolution; no new prims are authored during dwell updates.
+    # Pair translations and turns by color. Arrow shapes and words convey direction independently.
     _BUTTON_COLORS = {
-        "forward": (0.15, 0.78, 0.95),
-        "back": (0.95, 0.55, 0.15),
-        "turn_left": (0.65, 0.4, 0.95),
-        "turn_right": (0.2, 0.55, 1.0),
+        "forward": (0.12, 0.76, 1.0),
+        "back": (0.12, 0.76, 1.0),
+        "turn_left": (0.65, 0.46, 1.0),
+        "turn_right": (0.65, 0.46, 1.0),
     }
     _STATE_COLORS = {
         "ready": (0.25, 0.7, 0.85),
-        "preview": (0.2, 0.55, 1.0),
-        "dwelling": (1.0, 0.7, 0.15),
-        "active": (0.2, 1.0, 0.35),
+        "preview": (1.0, 0.55, 0.08),  # Amber marks the fixed base and the completed preview ring.
+        "dwelling": (1.0, 0.92, 0.7),
+        "active": (0.1, 1.0, 0.56),  # Mint marks a live request before any measured travel.
         "stopping": (1.0, 0.55, 0.15),
         "disabled": (0.28, 0.3, 0.33),
         "no_eye": (1.0, 0.25, 0.2),
@@ -119,10 +122,11 @@ class GazeControlsScene:
         "idle": ("READY", "ready"),
         "dwelling": ("DWELL", "dwelling"),
         "preview": ("PREVIEW", "preview"),
-        "active": ("RUNNING", "active"),
+        "active": ("REQUESTED", "active"),  # An accepted input cannot establish physical displacement.
         "stopping": ("STOPPING", "stopping"),
         "awaiting_release": ("LOOK AWAY", "ready"),
         "unavailable": ("DISABLED", "disabled"),
+        "start_xr": ("START XR", "stopping"),  # No eye updates can arrive before the XR session starts.
         "fault": ("FAULT", "fault"),
         "no_eye": ("NO EYE", "no_eye"),
         "controller": ("STICKS", "active"),
@@ -160,10 +164,7 @@ class GazeControlsScene:
         self._mask_transform_ops = {}
         self._rings = {}
         self._status_label = None
-        self._status_meshes = {}
-        self._status_cards = {}
         self._feedback_label = None
-        self._feedback_meshes = {}
         self._feedback_prefix = None
         self._feedback_plate = None
         self._last_display = None
@@ -202,7 +203,12 @@ class GazeControlsScene:
         root = UsdGeom.Xform.Define(stage, self.root_path)
         self._transform_op = root.AddTransformOp()
         UsdGeom.Imageable(root).MakeInvisible()
-        colors = {**self._STATE_COLORS, **self._BUTTON_COLORS, "panel": (0.025, 0.04, 0.065), "text": (0.9, 0.95, 1.0)}
+        colors = {
+            **self._STATE_COLORS,
+            **self._BUTTON_COLORS,
+            "panel": (0.007, 0.014, 0.03),  # Keep the labels legible over a bright warehouse wall.
+            "text": (0.9, 0.95, 1.0),
+        }
         for name, color in colors.items():
             self._materials[name] = self._make_material(name, color)
         for button, (x, y) in self.BUTTON_CENTERS.items():
@@ -220,17 +226,11 @@ class GazeControlsScene:
                 "panel",
             )
             disabled = button == "back" and not self.backwards_enabled
+            # Keep every visual under the original button so the FACE toggle masks the whole target.
             self._text(
-                path + "/Label", self._ACTION_LABELS[button], x, y - 0.092, 0.0055, "disabled" if disabled else "text"
+                path + "/Label", self._ACTION_LABELS[button], x, y - 0.092, 0.005, "disabled" if disabled else "text"
             )
-            self._text(
-                path + "/Arrow",
-                {"forward": "F", "back": "B", "turn_left": "L", "turn_right": "R"}[button],
-                x,
-                y + 0.027,
-                0.008,
-                "disabled" if disabled else button,
-            )
+            self._arrow(path + "/Arrow", button, x, y + 0.027, "disabled" if disabled else button)
             points = self._ring_points(x, y + 0.027, 0.071, 0.082)
             self._mesh(path + "/Ring", points, [4] * self.RING_SEGMENTS, "disabled" if disabled else button)
             progress = self._mesh(path + "/Progress", [(a, b, c + 0.001) for a, b, c in points], [], "dwelling")
@@ -239,21 +239,25 @@ class GazeControlsScene:
             self._ring_materials[button] = "dwelling"
             if disabled:
                 self._text(path + "/Disabled", "REVERSE OFF", x, y + 0.122, 0.0035, "disabled")
-        self._backing_plate(self.root_path + "/TitleBacking", -0.55, 0.465, 0.18, 0.04)
-        self._backing_plate(self.root_path + "/StatusBacking", 0.55, 0.465, 0.18, 0.04)
+        # Left describes the base chosen at launch. Right reports the current input independently.
+        self._backing_plate(self.root_path + "/TitleBacking", -0.55, 0.465, self.HALF_WIDTH, self._CARD_HALF_HEIGHT)
+        self._backing_plate(self.root_path + "/StatusBacking", 0.55, 0.465, self.HALF_WIDTH, self._CARD_HALF_HEIGHT)
         self._materials["feedback_backing"] = self._make_material("feedback_backing", colors["panel"], opacity=0.0)
         self._feedback_plate = self._backing_plate(
-            self.root_path + "/FeedbackBacking", -0.55, -0.49, 0.18, 0.06, material="feedback_backing"
+            self.root_path + "/FeedbackBacking",
+            -0.55,
+            -0.49,
+            self.HALF_WIDTH,
+            self._CARD_HALF_HEIGHT,
+            material="feedback_backing",
         )
         self._register_mask_transform(self._feedback_plate, "feedback_backing")
-        self._text(
-            self.root_path + "/Title",
-            "PREVIEW ONLY" if self.preview else "LIVE WALK",
-            -0.55,
-            0.465,
-            0.005,
-            "preview" if self.preview else "active",
-        )
+        mode_color = "preview" if self.preview else "active"
+        title = "PREVIEW ONLY" if self.preview else "LIVE WALK"
+        capability = "BASE LOCKED" if self.preview else "CAN MOVE"  # Stays visible across tracking loss.
+        self._text(self.root_path + "/Title", title, -0.55, 0.488, 0.0041, mode_color)
+        self._text(self.root_path + "/BaseMode", capability, -0.55, 0.442, 0.00465, "text")
+        self._text(self.root_path + "/StatusHeading", "INPUT STATE", 0.55, 0.488, 0.0041, "text")
         # Fabric/RTX can retain stale topology or visibility for scene text.
         # Keep every label's geometry and binding fixed. Independent masked
         # materials use the same shader-input updates as `MaterialHighlights`.
@@ -275,31 +279,29 @@ class GazeControlsScene:
                 f"{self.root_path}/StatusCards/{state}",
                 0.55,
                 0.465,
-                0.18,
-                0.04,
+                self.HALF_WIDTH,
+                self._CARD_HALF_HEIGHT,
                 material=card_material,
                 depth_offset=0.001,
             )
             self._register_mask_transform(card, card_material)
-            self._status_cards[state] = card
             material_name = f"status_{state}"
             self._materials[material_name] = self._make_material(
                 material_name, colors[material], opacity=1.0 if state == "no_eye" else 0.0
             )
-            mesh = self._text(f"{self.root_path}/Status/{state}", label, 0.55, 0.465, 0.0055, material_name)
+            # Long prompts such as CENTER STICKS must fit the same card as READY, including side margins.
+            pixel = min(0.0052, (2 * self.HALF_WIDTH - 0.032) / (6 * len(label) - 1))
+            mesh = self._text(f"{self.root_path}/Status/{state}", label, 0.55, 0.442, pixel, material_name)
             self._register_mask_transform(mesh, material_name)
-            self._status_meshes[state] = mesh
-        self._last_display = self._STATUS_DESCRIPTIONS["no_eye"]
-        feedback_material = "preview" if self.preview else "text"
-        self._materials["feedback_prefix"] = self._make_material(
-            "feedback_prefix", colors[feedback_material], opacity=0.0
-        )
+        self._last_display = "no_eye"  # Exactly this label and card were made visible during creation.
+        # History can outlive an action. Even a live base may receive a preview-only facial selection.
+        self._materials["feedback_prefix"] = self._make_material("feedback_prefix", colors[mode_color], opacity=0.0)
         self._feedback_prefix = self._text(
             self.root_path + "/FeedbackPrefix",
-            "WOULD" if self.preview else "LAST",
+            "LAST TEST" if self.preview else "LAST INPUT",
             -0.55,
-            -0.465,
-            0.0055,
+            -0.467,
+            0.0041,
             "feedback_prefix",
         )
         self._register_mask_transform(self._feedback_prefix, "feedback_prefix")
@@ -310,11 +312,10 @@ class GazeControlsScene:
         self._feedback_label.Set("")
         for action, label in self._ACTION_LABELS.items():
             material_name = f"feedback_{action}"
-            self._materials[material_name] = self._make_material(material_name, colors[feedback_material], opacity=0.0)
-            mesh = self._text(f"{self.root_path}/FeedbackAction/{action}", label, -0.55, -0.515, 0.0055, material_name)
+            self._materials[material_name] = self._make_material(material_name, colors["text"], opacity=0.0)
+            mesh = self._text(f"{self.root_path}/FeedbackAction/{action}", label, -0.55, -0.513, 0.005, material_name)
             self._register_mask_transform(mesh, material_name)
-            self._feedback_meshes[action] = mesh
-        self._last_feedback = ""
+        self._last_feedback = None  # No history is shown until the controller accepts an action.
 
     def set_camera_pose(self, camera_pose: Gf.Matrix4d) -> None:
         """Scale the complete HUD, then place it with the supplied rigid camera pose.
@@ -427,8 +428,8 @@ class GazeControlsScene:
         """Show controller state and dwell/action progress without issuing commands.
 
         Args:
-            status: Controller object or dict with state, target, progress, and last_action fields.
-            eye_valid: Whether a usable real eye sample exists. Running, stopping, and fault
+            status: Controller object or dict with state, target, progress, last_action and optional detail.
+            eye_valid: Whether a usable real eye sample exists. Requested, stopping, and fault
                 feedback remain visible because an accepted action may outlive its eye sample.
 
         Example:
@@ -446,7 +447,13 @@ class GazeControlsScene:
         except (TypeError, ValueError):
             progress = 0.0
         progress = min(1.0, max(0.0, progress)) if math.isfinite(progress) else 0.0
+        if state == "unavailable":
+            # Show the host's specific remedy before the expected absence of a tracked ray hides it.
+            detail = read("detail", "")
+            if isinstance(detail, str) and detail.startswith("Start XR"):
+                state = "start_xr"
         if not eye_valid and state not in (
+            "start_xr",
             "active",
             "stopping",
             "fault",
@@ -461,23 +468,27 @@ class GazeControlsScene:
         label, material = self._STATUS_DESCRIPTIONS[display_state]
         if state not in ("dwelling", "preview", "active", "stopping"):
             target, progress = None, 0.0
-        display = (label, material)
-        if display != self._last_display:
-            for name in self._status_meshes:
-                self._set_opacity(f"status_{name}", name == display_state)
-                self._set_opacity(f"status_card_{name}", name == display_state)
+        if display_state != self._last_display:
+            # Exactly one state was visible. Switch just that pair and its replacement, even in the larger FACE HUD.
+            for name, visible in ((self._last_display, False), (display_state, True)):
+                self._set_opacity(f"status_{name}", visible)
+                self._set_opacity(f"status_card_{name}", visible)
             self._status_label.Set(label)
-            self._last_display = display
+            self._last_display = display_state
         # `last_action` belongs to the controller, so its reset also clears this history.
         action = read("last_action")
-        action_label = self._ACTION_LABELS.get(action, "")
-        if action_label != self._last_feedback:
-            for name in self._feedback_meshes:
-                self._set_opacity(f"feedback_{name}", name == action)
-            for name in ("feedback_backing", "feedback_prefix"):
-                self._set_opacity(name, bool(action_label))
-            self._feedback_label.Set(action_label)
-            self._last_feedback = action_label
+        if not isinstance(action, str) or action not in self._ACTION_LABELS:
+            action = None  # A malformed sample cannot address an arbitrary material or preserve stale history.
+        if action != self._last_feedback:
+            if self._last_feedback is not None:
+                self._set_opacity(f"feedback_{self._last_feedback}", False)
+            if action is not None:
+                self._set_opacity(f"feedback_{action}", True)
+            if self._last_feedback is None or action is None:  # The frame stays visible across direct switches.
+                self._set_opacity("feedback_backing", action is not None)
+                self._set_opacity("feedback_prefix", action is not None)
+            self._feedback_label.Set(self._ACTION_LABELS.get(action, ""))
+            self._last_feedback = action
         for button, mesh in self._rings.items():
             count = min(self.RING_SEGMENTS, int(progress * self.RING_SEGMENTS)) if button == target else 0
             if count != self._ring_counts[button]:
@@ -509,10 +520,7 @@ class GazeControlsScene:
         self._ring_counts.clear()
         self._ring_materials.clear()
         self._status_label = None
-        self._status_meshes.clear()
-        self._status_cards.clear()
         self._feedback_label = None
-        self._feedback_meshes.clear()
         self._feedback_prefix = None
         self._feedback_plate = None
         self._last_display = None
@@ -608,6 +616,40 @@ class GazeControlsScene:
         mesh = self._mesh(path, points, [4] * (len(points) // 4), material)
         mesh.GetPrim().CreateAttribute("gazeControls:label", Sdf.ValueTypeNames.String, custom=True).Set(label)
         return mesh
+
+    def _arrow(self, path: str, button: str, x: float, y: float, material: str) -> None:
+        """Draw a straight translation arrow or a bent turn arrow inside the existing progress ring."""
+        # Every face is convex so the renderer need not triangulate a concave outline. One mesh per button.
+        if button in ("forward", "back"):
+            faces = [
+                ((-0.011, -0.044), (0.011, -0.044), (0.011, 0.008), (-0.011, 0.008)),  # Shaft.
+                ((-0.039, 0.008), (0.039, 0.008), (0.0, 0.048)),  # Head.
+            ]
+        else:
+            # Start below the center, bend right and end in a triangular tip. A side step would be straight.
+            faces = [
+                ((-0.038, -0.044), (-0.018, -0.044), (-0.018, -0.007), (-0.038, -0.007)),
+                ((-0.005, 0.006), (0.011, 0.006), (0.011, 0.026), (-0.005, 0.026)),
+                ((0.011, -0.018), (0.048, 0.016), (0.011, 0.050)),
+            ]
+            # Eight fixed segments join the shaft and the head in a quarter circle at scene creation.
+            for i in range(8):
+                a, b = (math.pi - j * math.pi / 16 for j in (i, i + 1))
+                faces.append(
+                    tuple(
+                        (-0.005 + r * math.cos(angle), -0.007 + r * math.sin(angle))
+                        for r, angle in ((0.013, a), (0.013, b), (0.033, b), (0.033, a))
+                    )
+                )
+        # Mirror the two canonical shapes while preserving winding for both eyes.
+        sx = -1 if button == "turn_left" else 1
+        sy = -1 if button == "back" else 1
+        points = [
+            (x + sx * u, y + sy * v, -self.DEPTH + 0.004)
+            for face in faces
+            for u, v in (reversed(face) if sx != sy else face)
+        ]
+        self._mesh(path, points, [len(face) for face in faces], material)
 
     def _ring_points(self, x: float, y: float, inner: float, outer: float) -> list[tuple[float, float, float]]:
         """Return clockwise annulus quads beginning at twelve o'clock."""

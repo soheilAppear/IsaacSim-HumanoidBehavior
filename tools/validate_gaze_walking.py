@@ -28,7 +28,9 @@ freshness, XR transport, human fixation, optical hand tracking, or carrying a bo
 Hand/finger updater call counts establish execution only, not successful tracking.
 
 The output directory is required. Unique JSON and PNG filenames retain partial
-failure evidence. Only this script's SimulationApp is closed. Native application
+failure evidence. With --capture-actions, hold runs also save the active HUD and
+an observer frame for each direction. Compare timing only across uncaptured runs.
+Only this script's SimulationApp is closed. Native application
 startup or a blocking asset load cannot be preempted by a Python wall deadline.
 """
 
@@ -112,6 +114,39 @@ async def _capture_camera(example: object, path: Path) -> dict:
     return {"path": str(path), "camera": example._head_camera_path, "backend": backend, "resolution": [1280, 960]}
 
 
+async def _capture_stride(path: Path, pose: dict, action: str) -> dict:
+    """Frame the current step from a temporary side camera in this validator's anonymous session layer."""
+    import omni.usd
+    from omni.kit.viewport.utility import get_active_viewport
+    from pxr import Gf, Usd, UsdGeom
+
+    stage = omni.usd.get_context().get_stage()  # Only the isolated test stage is in scope.
+    layer = stage.GetSessionLayer()  # Never author diagnostic cameras into the source warehouse.
+    camera_path = f"/World/Stride_{uuid.uuid4().hex}"  # Avoid overwriting or removing an existing prim.
+    x, y, z = pose["position_m"]  # Follow the measured pelvis instead of assuming ideal travel.
+    side = 1.0 if action == "turn_left" else -1.0  # Favor a view of the front of the turn.
+    eye = Gf.Vec3d(x + 1.05, y + 2.35 * side, z + 0.34)
+    subject = Gf.Vec3d(x, y, z - 0.04)  # Leave room for both shoes and the head.
+    view = Gf.Matrix4d().SetLookAt(eye, subject, Gf.Vec3d(0, 0, 1))
+    viewport = get_active_viewport()
+    original = viewport.camera_path if viewport is not None else None  # Restore the exact previous view.
+    try:
+        with Usd.EditContext(stage, layer):
+            camera = UsdGeom.Camera.Define(stage, camera_path)
+            camera.AddTransformOp().Set(view.GetInverse())  # USD stores camera-to-world, not the view matrix.
+            camera.GetFocalLengthAttr().Set(20.0)  # Full-height 4:3 view without changing the head lens.
+        # Reuse the normal camera capture path. The operator's panels stay present for the hit test.
+        capture = await _capture_camera(SimpleNamespace(_head_camera_path=camera_path), path)
+        return dict(capture, eye_m=list(eye), subject_m=list(subject))  # Record the actual camera framing.
+    finally:
+        try:
+            if viewport is not None:
+                viewport.camera_path = original
+        finally:
+            with Usd.EditContext(stage, layer):
+                stage.RemovePrim(camera_path)  # A closing viewport cannot leave an observer in the stage.
+
+
 async def _validate(example: object, module: object, report: dict, output: Path, run_id: str) -> None:
     """Load the real scene, inject only eye input, and measure the resulting actions."""
     import numpy as np
@@ -144,13 +179,21 @@ async def _validate(example: object, module: object, report: dict, output: Path,
         "heading_filter_s": config.heading_filter_s,
         "command_attack_s": example._command_attack_time,
         "command_release_s": example._command_release_time,
+        # Export the effective option so comparisons distinguish damping from ordinary post-stop correction.
+        "early_stop_damping": (
+            example._walking_stop_feedback_enabled and example._walking_stop_regulator.early_stop_damping
+        ),
     }
     _require(example._gaze_locomotion.config.preview is preview, "Unexpected preview configuration")
+    _require(
+        report["effective_profile"]["early_stop_damping"] == report["early_stop_damping"],
+        "Requested early damping is not active. Check the hold profile and G1_GAZE_STOP_FEEDBACK.",
+    )
     _require(example._gaze_locomotion.config.control_mode == report["control_mode"], "Wrong gaze control mode")
     _require(example._g1_locomotion == ("stationary" if preview else "policy"), "Wrong robot base topology")
     _require(not example._pointing_navigation_enabled, "Pointing input must be disabled")
 
-    fixture = {"target": None, "eye_valid": True, "elapsed_s": 0.0, "last_state": None}
+    fixture = {"target": None, "eye_valid": True, "xr_on": True, "elapsed_s": 0.0, "last_state": None}
     counts = {"gaze_updates": 0, "arm_updates": 0, "finger_updates": 0}
     report["updater_calls"] = counts
     report["state_transitions"] = []
@@ -213,13 +256,13 @@ async def _validate(example: object, module: object, report: dict, output: Path,
         """Advertise a synthetic active session only to the isolated eye tracker."""
 
         def is_xr_enabled(self) -> bool:
-            return True
+            return fixture["xr_on"]  # Toggle only the isolated eye source, never a real headset session.
 
         def is_xr_display_enabled(self) -> bool:
-            return True
+            return fixture["xr_on"]
 
         def is_xr_viewport_enabled(self) -> bool:
-            return True
+            return fixture["xr_on"]
 
         def get_current_profile(self) -> SimpleNamespace:
             return SimpleNamespace(is_enabled=lambda: True, get_name=lambda: "synthetic_gaze_validation")
@@ -237,6 +280,12 @@ async def _validate(example: object, module: object, report: dict, output: Path,
     original_gaze = example._update_gaze_locomotion
     original_arms = example._update_g1_arms_from_hand_tracking
     original_fingers = example._update_g1_fingers
+    original_input_clock = example._update_teleop_input_clock
+
+    def update_input_clock(dt: float) -> None:
+        """Use the host's timestamp hook to isolate command timing from headless rendering load."""
+        original_input_clock(dt, now=fixture["elapsed_s"])  # One simulated step per input, even during a slow render.
+        _require(math.isclose(example._teleop_input_dt, dt, abs_tol=1e-8), "Input interval departed from physics")
 
     def update_gaze(dt: float, ray) -> None:
         fixture["elapsed_s"] += float(dt)
@@ -248,6 +297,9 @@ async def _validate(example: object, module: object, report: dict, output: Path,
         finally:
             module.time = previous_time
         state = example._gaze_locomotion.command.state
+        if report["phase"] == "switches" and example._gaze_locomotion.command.activated_action is not None:
+            # A button change can stay active throughout. Observe the actual callback before the next ramp.
+            report["switch_activations"].append(snapshot())
         if state != fixture["last_state"]:
             report["state_transitions"].append(snapshot())
             fixture["last_state"] = state
@@ -286,7 +338,7 @@ async def _validate(example: object, module: object, report: dict, output: Path,
         while fixture["elapsed_s"] + 1e-9 < end:
             await advance()
 
-    def preflight(action: str, start: dict) -> float | None:
+    def preflight(action: str, start: dict, duration_s: float | None = None) -> float | None:
         """Require real floor/corridor space for requested travel plus braking margin."""
         if preview:
             return None
@@ -299,6 +351,8 @@ async def _validate(example: object, module: object, report: dict, output: Path,
             config = example._gaze_locomotion.config
             speed = config.forward_speed if action == "forward" else config.backward_speed
             duration = report["back_hold_s"] if action == "back" else report["hold_s"]
+            if duration_s is not None:  # Use the actual exposure for the separate direct-switch sequence.
+                duration = duration_s
             requested_distance = speed * (duration + 0.15) if hold else config.distance_m
             distance = max(0.60, requested_distance + 0.35)
             sign = 1 if action == "forward" else -1
@@ -310,6 +364,48 @@ async def _validate(example: object, module: object, report: dict, output: Path,
             )
             return distance
 
+    async def check_switches() -> None:
+        """Test both orthogonal transitions without injecting robot poses or bypassing hit tests."""
+        report["phase"] = "switches"
+        report["switch_activations"] = []  # Retain the instant at which the incoming arrow takes control.
+        report["switches"] = []
+        await wait_sim(0.10)  # The previous scripted loss must rearm on valid gaze outside all controls.
+        _require(example._gaze_locomotion.command.state == "idle", "Switch sequence did not rearm")
+        for index, (action, duration) in enumerate((("turn_left", 0.75), ("back", 0.85), ("turn_right", 0.75))):
+            before = snapshot()  # These commands are consecutive. Only the first begins from rest.
+            preflight(action, before, duration)
+            fixture["target"] = action  # Same gaze ray generator and visible panel path as the main trial.
+            await advance()
+            _require(len(report["switch_activations"]) == index + 1, "A direct switch did not activate exactly once")
+            activated = report["switch_activations"][-1]
+            _require(activated["status"]["target"] == action, "Wrong direct-switch button")
+            await wait_sim(max(0.0, duration - (fixture["elapsed_s"] - before["control_sim_time_s"])))
+            after = snapshot()
+            _require(after["status"]["target"] == action and after["status"]["state"] == "active", "Lost hold")
+            _require(len(report["switch_activations"]) == index + 1, "Direct switch repeated during a hold")
+            if index:
+                axis = 2 if action == "back" else 0  # A translation departs yaw. A turn departs drive.
+                prior = before["filtered_command"][axis]
+                residual = activated["filtered_command"][axis]
+                _require(abs(prior) > 0.02, "Previous axis never accumulated enough drive to test a switch")
+                pivot = report["check_switches"] == "pivot"
+                expected = 0.0 if pivot else prior  # The callback runs before the next smoother update.
+                _require(math.isclose(residual, expected, abs_tol=1e-5), "Unexpected departing command at switch")
+                report["switches"].append(
+                    {
+                        "from": before["status"]["target"],
+                        "to": action,
+                        "unit": "rad/s" if axis == 2 else "m/s",
+                        "before": prior,
+                        "at_activation": residual,
+                        "end": after,  # Keep physical follow-through separate from command-level checks.
+                    }
+                )
+        fixture["target"] = None  # Look away, then supervise the normal settling and balance guards.
+        await wait_sim(5.0)
+        _require(not any(example._gaze_locomotion.command.velocity), "Switch sequence retained input")
+        _require(max(abs(float(v)) for v in example._base_command) < 1e-5, "Switch sequence did not stop")
+
     try:
         if saved_tracker is not None:
             saved_tracker.cleanup()
@@ -317,6 +413,8 @@ async def _validate(example: object, module: object, report: dict, output: Path,
             SyntheticXR(), draw_ray=True, highlights=example._material_highlights
         )
         install("_update_gaze_locomotion", update_gaze)
+        if report["sim_input_clock"]:  # Leave the normal wall-time ramp intact in all other trials.
+            install("_update_teleop_input_clock", update_input_clock)
         install("_update_g1_arms_from_hand_tracking", update_arms)
         install("_update_g1_fingers", update_fingers)
         example._reset_gesture_locomotion()
@@ -359,7 +457,36 @@ async def _validate(example: object, module: object, report: dict, output: Path,
                 "Selection did not fire exactly once at the configured delay; inspect occlusion/tracking status",
             )
             entry["activated"] = snapshot()
-            await wait_sim(entry["requested_hold_s"] if hold else 1.0)
+            if report["capture_actions"]:
+                # Capture inside the existing hold. Rendering can advance physics, so use absolute deadlines.
+                start_s = fixture["elapsed_s"]
+                duration = entry["requested_hold_s"]
+                for view, fraction in (("hud", 0.10), ("body", 0.46)):
+                    await wait_sim(max(0.0, start_s + fraction * duration - fixture["elapsed_s"]))
+                    path = output / f"{run_id}-{action}-{view}.png"
+                    before = snapshot()  # Bracket each asynchronous exposure with measured controller states.
+                    if view == "hud":
+                        capture = await _capture_camera(example, path)
+                    else:
+                        capture = await _capture_stride(path, before, action)
+                    check_health()  # Keep balance, articulation, selection and tracking guards in force.
+                    after = snapshot()
+                    for sample in (before, after):
+                        status = sample["status"]
+                        expected = "preview" if preview else "active"
+                        _require(status["state"] == expected and status["target"] == action, "Capture lost its target")
+                    capture.update(
+                        action=action,
+                        view=view,
+                        start_s=before["control_sim_time_s"],
+                        end_s=after["control_sim_time_s"],
+                    )
+                    report["captures"].append(capture)
+                remaining = start_s + duration - fixture["elapsed_s"]
+                _require(remaining >= 0, "Capture exceeded the requested hold. Use a longer capture-only run.")
+                await wait_sim(remaining)  # Do not accidentally extend the walk by two camera captures.
+            else:
+                await wait_sim(entry["requested_hold_s"] if hold else 1.0)
             _require(
                 example._gaze_locomotion.command.activation_count == baseline_count + 1,
                 "Holding a gaze button repeated the action",
@@ -543,6 +670,8 @@ async def _validate(example: object, module: object, report: dict, output: Path,
             entry["passed"] = True
             print(f"Gaze validation: {action} passed ({fixture['elapsed_s']:.2f} simulated seconds)", flush=True)
 
+        if report["check_switches"]:
+            await check_switches()  # Run only after the ordinary four-direction acceptance checks passed.
         report["phase"] = "capturing_final"
         report["final"] = snapshot()
         report["captures"].append(await _capture_camera(example, output / f"{run_id}-final.png"))
@@ -557,6 +686,26 @@ async def _validate(example: object, module: object, report: dict, output: Path,
             await app.next_update_async()
         report["captures"].append(await _capture_camera(example, output / f"{run_id}-settled.png"))
         check_health()
+        if report["capture_actions"]:
+            # Reproduce a running timeline with XR off, then reconnect while still looking at Forward.
+            report["phase"] = "xr_recovery"
+            selected = example._gaze_locomotion.command.activation_count
+            fixture.update(xr_on=False, target="forward")  # A geometrically valid ray is insufficient.
+            await wait_sim(0.12)
+            blocked = snapshot()
+            _require(blocked["status"]["state"] == "unavailable", "Stopped XR did not block selection")
+            _require(example._gaze_controls._status_label.Get() == "START XR", "Missing XR recovery instruction")
+            _require(not any(blocked["filtered_command"]), "XR teardown retained filtered movement")
+            report["captures"].append(await _capture_camera(example, output / f"{run_id}-start-xr.png"))
+            fixture["xr_on"] = True  # The old target must not reactivate just because a display returned.
+            await wait_sim(0.12)
+            waiting = example._gaze_locomotion.command
+            _require(waiting.state == "awaiting_release", "Reconnecting directly on Forward did not wait for release")
+            _require(waiting.activation_count == selected and not any(waiting.velocity), "XR reconnect issued motion")
+            fixture["target"] = None  # A verified outside sample should restore normal control.
+            await wait_sim(0.12)
+            _require(example._gaze_locomotion.command.state == "idle", "Valid look-away failed to rearm")
+            report["xr_recovery"] = {"blocked": blocked, "reconnected": waiting.state, "rearmed": True}
         _require(counts["arm_updates"] > 0 and counts["finger_updates"] > 0, "Hand/finger updater execution was lost")
         if preview:
             start = report["start"]
@@ -613,9 +762,23 @@ def main() -> int:
     parser.add_argument("--yaw-speed", type=float, default=None, help="rad/s; default hold .40, step .25")
     parser.add_argument("--speed-scale", type=float, default=1.0, help="Multiply base gaze requests once, in [1,3]")
     parser.add_argument(
+        "--early-stop-damping",
+        action="store_true",
+        help="Test bounded foot-velocity feedback after releasing a moving hold (off by default).",
+    )
+    parser.add_argument(
         "--hold-s", type=float, default=1.5, help="Hold-mode forward/turn fixation after activation, in sim seconds"
     )
     parser.add_argument("--back-hold-s", type=float, default=2.5, help="Initial hold-mode back fixation for clearance")
+    parser.add_argument(
+        "--capture-actions", action="store_true", help="Capture the active HUD and a side view during each hold."
+    )
+    parser.add_argument(
+        "--check-switches", choices=("blended", "pivot"), help="Add a left turn, Back and right turn with no gaps."
+    )
+    parser.add_argument(
+        "--sim-input-clock", action="store_true", help="Use physics time for the input ramp in this test process."
+    )
     parser.add_argument("--output-dir", type=Path, required=True)
     parser.add_argument("--load-timeout", type=float, default=180.0)
     parser.add_argument("--test-timeout", type=float, default=180.0)
@@ -643,6 +806,14 @@ def main() -> int:
     for name in ("load_timeout", "test_timeout"):
         if not math.isfinite(getattr(args, name)) or getattr(args, name) <= 0:
             parser.error(f"--{name.replace('_', '-')} must be finite and positive")
+    if args.check_switches and (
+        args.mode != "move" or args.control_mode != "hold" or args.dwell_s != 0 or args.capture_actions
+    ):
+        parser.error("--check-switches requires an uncaptured moving hold run with zero dwell")
+    if args.capture_actions and args.control_mode != "hold":
+        parser.error("--capture-actions requires --control-mode hold")
+    if args.early_stop_damping and (args.mode != "move" or args.control_mode != "hold"):
+        parser.error("--early-stop-damping requires --mode move --control-mode hold")
     output = args.output_dir.resolve()
     output.mkdir(parents=True, exist_ok=True)
     run_id = f"gaze-{args.mode}-{datetime.now(timezone.utc):%Y%m%dT%H%M%SZ}-{uuid.uuid4().hex[:8]}"
@@ -656,6 +827,7 @@ def main() -> int:
         "dwell_s": args.dwell_s,
         "heading_hold": args.heading_hold == "1",
         "heading_gain": args.heading_gain,
+        "early_stop_damping": args.early_stop_damping,  # Record the requested experiment even on startup failure.
         "forward_speed": args.forward_speed,
         "backward_speed": args.backward_speed,
         "yaw_speed": args.yaw_speed,
@@ -666,6 +838,9 @@ def main() -> int:
         "dwell_clock": "Synthetic monotonic selection time advanced by physics dt only inside gaze update",
         "wall_gap_behavior_tested": False,
         "hardware_tracking_tested": False,
+        "capture_actions": args.capture_actions,  # Keep illustrative camera runs out of timing comparisons.
+        "check_switches": args.check_switches,  # Keep deliberate direction changes separate from stop trials.
+        "sim_input_clock": args.sim_input_clock,  # Selection timing is already scripted. The ramp is separate.
         "payload_tested": False,
         "headset_visual_acceptance_tested": False,
         "rendered_image_content_reviewed": False,
@@ -689,6 +864,8 @@ def main() -> int:
             "G1_GAZE_DWELL_S": str(args.dwell_s),
             "G1_GAZE_HEADING_HOLD": args.heading_hold,
             "G1_GAZE_HEADING_GAIN": str(args.heading_gain),
+            "G1_GAZE_EARLY_STOP": "1" if args.early_stop_damping else "0",  # Pin both sides of a comparison.
+            "G1_GAZE_PIVOT_TURNS": "1" if args.check_switches == "pivot" else "0",  # No inherited switch policy.
             "G1_GAZE_HEADING_MAX_YAW_SPEED": "0.15",
             "G1_GAZE_DISTANCE_M": "0.20",
             "G1_GAZE_TURN_DEG": "10",

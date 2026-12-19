@@ -491,6 +491,7 @@ class TestGazeIntegrationControls(unittest.TestCase):
         tracker.read_control_ray.return_value = None
         result = self.tick("forward")
         self.assertEqual((result.state, result.velocity), ("unavailable", (0, 0, 0)))
+        self.assertTrue(result.detail.startswith("Start XR"))  # A stopped display differs from a blink.
         for commands in (self.ex._base_command, self.ex._controller_command, self.ex._keyboard_command):
             np.testing.assert_array_equal(commands.numpy(), (0, 0, 0))
         tracker.control_session_ready.return_value = True
@@ -499,6 +500,19 @@ class TestGazeIntegrationControls(unittest.TestCase):
             result = self.tick("forward")
             self.assertEqual((result.state, result.activation_count), ("awaiting_release", 1))
         self.assertEqual(self.activate().activation_count, 2)
+
+    def test_start_xr_hint_requires_a_ready_simulation_and_disappears_after_reconnection(self) -> None:
+        tracker = self.ex._eye_gaze_tracker
+        tracker.control_session_ready.return_value = False  # Reproduce pressing Play without starting XR.
+        tracker.read_control_ray.return_value = None
+        result = self.tick()
+        self.assertEqual((result.state, result.activation_count), ("unavailable", 0))
+        self.assertTrue(result.detail.startswith("Start XR"))
+        self.ex._physics_ready = False  # A stopped simulation must keep the distinct readiness message.
+        self.assertFalse(self.tick().detail.startswith("Start XR"))
+        self.ex._physics_ready = True
+        tracker.control_session_ready.return_value = True  # With the viewport back, eye loss has its own status.
+        self.assertFalse(self.tick().detail.startswith("Start XR"))
 
     def test_presentation_and_reset_display_failures_still_zero_motion_and_pause(self) -> None:
         self.activate()
@@ -595,6 +609,35 @@ class TestGazeIntegrationControls(unittest.TestCase):
         result = self.tick("back")
         self.assertEqual((result.state, result.activated_action, result.activation_count), ("active", "back", 3))
         np.testing.assert_allclose(self.ex._controller_command.numpy(), (-0.15, 0, 0))
+
+    def test_opt_in_pivot_clears_only_the_departing_axis_of_a_direct_switch(self) -> None:
+        for enabled in (False, True):
+            self.ex._gaze_locomotion = self.make_example(
+                G1_GAZE_MODE="hold", G1_GAZE_DWELL_S="0", G1_GAZE_PIVOT_TURNS=str(int(enabled))
+            )._gaze_locomotion
+            self.tick()  # Arm the new controller with a fresh, valid look between buttons.
+            self.tick("forward")
+            self.ex._base_command[:] = torch.tensor([0.18, 0.0, 0.01])  # Forward with a small heading correction.
+            self.tick("turn_left")
+            expected = 0.0 if enabled else 0.18
+            np.testing.assert_allclose(self.ex._base_command.numpy(), (expected, 0, 0.01))
+            self.ex._base_command[:] = torch.tensor([0.0, 0.0, 0.2])
+            self.tick("turn_right")  # A reversal still needs to brake through zero.
+            self.assertAlmostEqual(float(self.ex._base_command[2]), 0.2)
+            self.tick("back")
+            self.assertAlmostEqual(float(self.ex._base_command[2]), 0.0 if enabled else 0.2)
+            self.ex._base_command[:] = torch.tensor([-0.10, 0.0, -0.02])
+            self.tick("back")  # Holding the same arrow must allow normal heading feedback.
+            np.testing.assert_allclose(self.ex._base_command.numpy(), (-0.10, 0, -0.02))
+            self.tick("forward")  # Another pure reversal leaves filtering to the host.
+            self.assertAlmostEqual(float(self.ex._base_command[0]), -0.10)
+            self.tick()  # Verified release still uses the normal short release time.
+            self.assertAlmostEqual(float(self.ex._base_command[0]), -0.10)
+
+    def test_pivot_configuration_rejects_invalid_switches(self) -> None:
+        self.assertFalse(self.make_example(G1_GAZE_PIVOT_TURNS="off")._gaze_locomotion.config.pivot_turns)
+        with self.assertRaisesRegex(ValueError, "G1_GAZE_PIVOT_TURNS"):
+            self.make_example(G1_GAZE_PIVOT_TURNS="sometimes")
 
     def test_hold_direct_switch_with_configured_dwell_requests_zero_until_new_fixation_completes(self) -> None:
         self.ex._gaze_locomotion = self.make_example(G1_GAZE_MODE="hold")._gaze_locomotion

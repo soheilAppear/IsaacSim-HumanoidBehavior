@@ -54,6 +54,7 @@ class GazeLocomotionConfig:
         heading_gain: Proportional heading-error gain, from 0 to 9 inverse seconds.
         heading_max_yaw_speed: Correction cap, from 0 to 0.4 radians per second.
         heading_filter_s: Simulation-time heading-error filter, from 0.02 to 1 second.
+        pivot_turns: Clear the previous axis when switching directly between a held turn and translation.
 
     Raises:
         ValueError: A setting is nonfinite, has the wrong type, or is outside its range.
@@ -72,6 +73,7 @@ class GazeLocomotionConfig:
     heading_gain: float = 3.0
     heading_max_yaw_speed: float = 0.15
     heading_filter_s: float = 0.15
+    pivot_turns: bool = False  # Existing users retain blended corners unless they opt in.
 
     def __post_init__(self) -> None:
         """Reject invalid configuration before any input can produce a command."""
@@ -96,6 +98,8 @@ class GazeLocomotionConfig:
             raise ValueError("preview must be a boolean")
         if type(self.heading_hold) is not bool:
             raise ValueError("heading_hold must be a boolean")
+        if type(self.pivot_turns) is not bool:  # Reject ambiguous values supplied by a caller outside Kit.
+            raise ValueError("pivot_turns must be a boolean")
         if not isinstance(self.control_mode, str) or self.control_mode not in ("step", "hold"):
             raise ValueError("control_mode must be 'step' or 'hold'")
 
@@ -608,6 +612,7 @@ class GazeLocomotion:
         linear_speed_m_s: float,
         yaw_speed_rad_s: float,
         ready: bool = True,
+        xr_ready: bool = True,
     ) -> GazeLocomotionCommand:
         """Consume current selection and measured motion without any hand dependency.
 
@@ -635,7 +640,12 @@ class GazeLocomotion:
         previous = self._last_time_s
         self._last_time_s = float(now_s)
         hold_moving = moving and self.config.control_mode == "hold"
+        needs_xr = ready is True and xr_ready is not True  # Physics and ownership gates take precedence.
+        ready = ready is True and xr_ready is True  # The display and viewport must both be live.
+        xr_hint = "Start XR or restore the headset display. Look between the buttons to rearm."
         if ready is not True and not hold_moving:
+            if needs_xr:  # Missing eye samples are expected until the session starts.
+                return self._cancel(xr_hint)
             return self._cancel("Gaze locomotion is not ready; look away after it becomes ready")
         measured_pose = self._pose(pose)
         if not self.config.preview and (
@@ -648,7 +658,7 @@ class GazeLocomotion:
             immediate = ready is not True or eye_valid is not True or interrupted or unknown_target
             if immediate or target is None:
                 if ready is not True:
-                    detail = "Gaze locomotion readiness lost"
+                    detail = xr_hint if needs_xr else "Gaze locomotion readiness lost"
                 elif interrupted:
                     detail = "Gaze update interrupted"
                 elif eye_valid is not True:

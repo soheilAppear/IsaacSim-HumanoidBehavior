@@ -200,6 +200,72 @@ class TestWalkingStopControls(unittest.TestCase):
         self.assertEqual(self.tick(ready=False, support_pose=None), (0.0, 0.0, 0.0))
         self.assertIsNone(self.regulator.status["support_anchor"])
 
+    def test_early_damping_opposes_only_signed_coast_and_fades_before_the_anchor(self) -> None:
+        for sign in (1, -1):  # Run the same trace walking forward and backward at a rotated heading.
+            self.regulator = STOP.WalkingStopRegulator.from_settings({"G1_GAZE_EARLY_STOP": "on"})
+            move = (sign * 0.8, 0.0, 0.02)  # Small heading assistance must not be replayed as a turn.
+            self.assertEqual(self.tick(operator_command=move, filtered_command=move, gaze_owner=True), move)
+            braking = []
+            for index in range(1, 21):  # At 50 ms, the first complete 0.4 s window ends on sample nine.
+                pose = (0.01 * index, sign * 0.04 * index, 0.0)  # World Y is forward, X is lateral sway.
+                actor = self.tick(support_pose=pose, yaw=math.pi / 2, gaze_owner=True)
+                status = self.regulator.status  # The actor and operator are deliberately different during braking.
+                if index < 9:
+                    self.assertEqual(actor, STOP.ZERO_COMMAND)
+                elif index < 20:
+                    self.assertEqual(status["phase"], "damping_coast")
+                    self.assertIsNone(status["support_anchor"])  # Do not pull toward the feet at release.
+                    self.assertEqual(status["requested"], STOP.ZERO_COMMAND)
+                    self.assertEqual(status["filtered"], STOP.ZERO_COMMAND)
+                    self.assertEqual(actor[1:], (0.0, 0.0))  # No early steering or lateral intervention.
+                    self.assertAlmostEqual(status["correction_world"][0], 0.0)  # Body X is world Y in this trial.
+                    self.assertAlmostEqual(status["correction_world"][1], actor[0])
+                    braking.append(-sign * actor[0])
+                else:
+                    self.assertEqual(status["phase"], "regulating")  # Original anchor timing is unchanged.
+                    self.assertEqual(status["support_anchor"], pose)
+            self.assertTrue(all(0.0 < speed <= 0.20 for speed in braking))
+            self.assertLess(braking[-1], max(braking))  # Correction tapers before handing off to the normal loop.
+
+    def test_early_stop_requires_an_eligible_continuous_owner_and_forward_motion(self) -> None:
+        for reason in ("off", "stick", "handover", "turn", "reverse", "sideways", "slow", "tail", "reset"):
+            with self.subTest(reason=reason):
+                self.regulator = STOP.WalkingStopRegulator(early_stop_damping=reason != "off")
+                move = (0.0, 0.0, 0.5) if reason == "turn" else (1.0, 0.0, 0.0)
+                self.tick(operator_command=move, filtered_command=move, gaze_owner=reason != "stick")
+                if reason == "reset":
+                    self.regulator.reset()  # A scene change cannot reuse the previous movement.
+                speed = {"reverse": -0.5, "sideways": 0.0, "slow": 0.09}.get(reason, 0.6)
+                for index in range(1, 19):
+                    tail = (0.03, 0.0, 0.0) if reason == "tail" else STOP.ZERO_COMMAND
+                    actor = self.tick(
+                        support_pose=(speed * index * 0.05, 0.04 * index, 0.0),
+                        gaze_owner=not (reason == "handover" and index == 3),  # One lost tick cancels the stop.
+                        filtered_command=tail,
+                    )
+                    self.assertEqual(actor, tail)
+
+    def test_coast_correction_disarms_on_rebound_and_never_exceeds_prior_request(self) -> None:
+        self.regulator = STOP.WalkingStopRegulator(early_stop_damping=True, window_s=0.1)
+        move = (0.04, 0.0, 0.0)  # A short fixation only accelerated the filter to 4 cm/s.
+        self.tick(operator_command=move, filtered_command=move, gaze_owner=True)
+        for x in (0.0, 0.05, 0.1, 0.15, 0.20, 0.25):
+            result = self.tick(support_pose=(x, 0.0, 0.0), gaze_owner=True)
+            self.assertTrue(-0.04 <= result[0] <= 0.0)
+        self.assertLess(result[0], 0.0)
+        for x in (0.12, 0.0, 0.1, 0.2, 0.3):  # Rebound cancels the correction for the rest of this stop.
+            self.assertEqual(self.tick(support_pose=(x, 0.0, 0.0), gaze_owner=True), STOP.ZERO_COMMAND)
+
+    def test_early_damping_switches_reject_ambiguous_values(self) -> None:
+        self.assertFalse(STOP.WalkingStopRegulator.from_settings({}).early_stop_damping)
+        with self.assertRaises(ValueError):
+            STOP.WalkingStopRegulator.from_settings({"G1_GAZE_EARLY_STOP": "sometimes"})
+        with self.assertRaises(ValueError):
+            STOP.WalkingStopRegulator(early_stop_damping="0")
+        with self.assertRaises(ValueError):
+            self.tick(gaze_owner=1)
+        self.assertEqual(self.regulator.status["phase"], "invalid")
+
     def test_configuration_validation_and_defensive_status(self):
         for field in (
             "linear_gain",

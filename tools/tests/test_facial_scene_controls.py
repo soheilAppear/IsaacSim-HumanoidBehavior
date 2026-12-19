@@ -1169,7 +1169,7 @@ class TestFacialSceneControls(unittest.TestCase):
             ("blink_pause", "OPEN EYES"),
             ("unavailable", "NO FACE DATA"),
             ("preview", "PREVIEW"),
-            ("active", "RUNNING"),
+            ("active", "REQUESTED"),  # The shared HUD reports intent before the body moves.
             ("stopping", "STOPPING"),
             ("fault", "FAULT"),
         ):
@@ -1321,7 +1321,7 @@ class TestFacialSceneControls(unittest.TestCase):
         self.scene.set_camera_pose(pose)
         for action in self.scene.BUTTON_CENTERS:
             self.scene.update_facial(self.command("active", action, 1.0))
-            self.assertEqual(self.status_label(), "RUNNING")
+            self.assertEqual(self.status_label(), "REQUESTED")
             self.assertTrue(self.is_drawn(f"FeedbackAction/{action}"))
             for eye_x in (-0.032, 0.032):
                 self.assertIsNone(

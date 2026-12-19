@@ -45,10 +45,16 @@ without guessing the direction of the original gesture.
 
 ## A button lights up but the robot stays still
 
+Run `python -B tools/check_gaze_session.py` from a second terminal for a
+read-only check. It reports the launch mode, the current input owner, XR readiness
+and the most recent selection. **START XR** means the session, display or viewport
+is unavailable. **REQUESTED** describes a command. The [camera views and
+movement traces](g1-motion.md) show how to check travel separately.
+
 The [study launcher](../tools/launch_gesture_study.bat) always anchors the base.
 In **PREVIEW ONLY**, a valid eye ray can select Forward or a turn and increase
-`activation_count`. The [selection code](../source/extensions/isaacsim.robot.policy.examples/isaacsim/robot/policy/examples/interactive/humanoid/gaze_locomotion.py#L351-L390)
-records `last_action` while the [published velocity](../source/extensions/isaacsim.robot.policy.examples/isaacsim/robot/policy/examples/interactive/humanoid/gaze_locomotion.py#L271-L285)
+`activation_count`. The [selection code](../source/extensions/isaacsim.robot.policy.examples/isaacsim/robot/policy/examples/interactive/humanoid/gaze_locomotion.py#L356-L394)
+records `last_action` while the [published velocity](../source/extensions/isaacsim.robot.policy.examples/isaacsim/robot/policy/examples/interactive/humanoid/gaze_locomotion.py#L275-L289)
 stays zero. Recalibrating the eyes cannot change the launch mode.
 
 1. Save any work, exit Isaac and run this command from the repository root.
@@ -113,38 +119,38 @@ and finger updates occur later in the caller.
 
 | Line | Effect |
 | --- | --- |
-| 8614–8620 | Accept the simulation time step `dt` and describe the separation between locomotion and manipulation. |
-| 8621 | Check whether the controller command buffer exists. |
-| 8622 | Exit during initialization if the buffer is absent. |
-| 8624–8625 | Start this tick with the keyboard brake state. Other input paths can set the brake again. |
-| 8626 | Enter the shared gaze, FACE and optional stick path. |
-| 8627 | Update the head-motion record without using a head bob to request a step. |
-| 8628 | Start the fault boundary around input selection. |
-| 8629–8631 | Take a reference to the eye tracker for this tick. |
-| 8632 | Read one tracked control ray. Missing tracking produces `None`. |
-| 8633 | Publish validity immediately, including ticks that end during FACE or calibration. |
-| 8634 | Pass that exact ray to the facial integration. Its Boolean return tells the host whether this tick is already handled. |
-| 8635 | End selection if FACE, calibration or a handoff owns the tick. |
-| 8636 | Check whether joystick override is configured. |
-| 8637 | Let the hybrid selector decide between gaze, sticks and a stopped handoff. |
-| 8638–8639 | Otherwise pass the same ray directly to the gaze controller. |
-| 8640–8642 | Capture any input exception as a health fault and log the failing operation. |
-| 8643–8644 | Reset the gesture inputs and mark active calibration as interrupted. |
-| 8645–8646 | Record a second failure if the reset itself throws. |
-| 8647 | Pause the faulted articulation. |
-| 8648 | End the gaze path before any other locomotion profile can run. |
-| 8649–8652 | In the separate joystick profile, update the head-motion record and read sticks directly. |
+| 8637–8643 | Accept the simulation time step `dt` and describe the separation between locomotion and manipulation. |
+| 8644 | Check whether the controller command buffer exists. |
+| 8645 | Exit during initialization if the buffer is absent. |
+| 8647–8648 | Start this tick with the keyboard brake state. Other input paths can set the brake again. |
+| 8649 | Enter the shared gaze, FACE and optional stick path. |
+| 8650 | Update the head-motion record without using a head bob to request a step. |
+| 8651 | Start the fault boundary around input selection. |
+| 8652–8654 | Take a reference to the eye tracker for this tick. |
+| 8655 | Read one tracked control ray. Missing tracking produces `None`. |
+| 8656 | Publish validity immediately, including ticks that end during FACE or calibration. |
+| 8657 | Pass that exact ray to the facial integration. Its Boolean return tells the host whether this tick is already handled. |
+| 8658 | End selection if FACE, calibration or a handoff owns the tick. |
+| 8659 | Check whether joystick override is configured. |
+| 8660 | Let the hybrid selector decide between gaze, sticks and a stopped handoff. |
+| 8661–8662 | Otherwise pass the same ray directly to the gaze controller. |
+| 8663–8665 | Capture any input exception as a health fault and log the failing operation. |
+| 8666–8667 | Reset the gesture inputs and mark active calibration as interrupted. |
+| 8668–8669 | Record a second failure if the reset itself throws. |
+| 8670 | Pause the faulted articulation. |
+| 8671 | End the gaze path before any other locomotion profile can run. |
+| 8672–8675 | In the separate joystick profile, update the head-motion record and read sticks directly. |
 
 ### 2. Follow the gaze path
 
 | File and lines | Decision |
 | --- | --- |
 | [`eye_gaze_tracker.py` 158–201][ray] | Require active XR, display and viewport. Iterate unified eye poses with `tracked_only=True`. The head-forward ray used for visualization cannot select a movement button. The XR descriptor gives no capture timestamp. |
-| [`gaze_controls_scene.py` 319–424][panel] | Position the panels relative to the displayed camera, transform the ray to panel coordinates and test the button bounds. |
-| [`humanoid_example.py` 8448–8468][gaze-host] | Repeat a candidate hit with the nearest non-robot collider as a distance limit. A blocked hit becomes `occluded`. It cannot count as a deliberate look away. |
-| [`humanoid_example.py` 8469–8524][gaze-host] | Measure base pose and speed, check readiness, and update selection. Only the owning input writes the command. Ordinary release can be smoothed. Loss of tracked eyes clears the hold command immediately. |
-| [`gaze_locomotion.py` 629–678][gaze] | Check clocks, pose, readiness and interruption. Stop a held action on loss or release. A different valid button can replace it immediately. |
-| [`gaze_locomotion.py` 679–752][gaze] | Clear incomplete dwell after a gap or invalid input. A valid outside sample rearms selection. Zero dwell activates immediately. Positive dwell waits for the same target over time. |
+| [`gaze_controls_scene.py` 320–425][panel] | Position the panels relative to the displayed camera, transform the ray to panel coordinates and test the button bounds. |
+| [`humanoid_example.py` 8452–8472][gaze-host] | Repeat a candidate hit with the nearest non-robot collider as a distance limit. A blocked hit becomes `occluded`. It cannot count as a deliberate look away. |
+| [`humanoid_example.py` 8473–8543][gaze-host] | Measure base pose and speed, check readiness, and update selection. Only the owning input writes the command. Ordinary release can be smoothed. Loss of tracked eyes clears the hold command immediately. |
+| [`gaze_locomotion.py` 634–688][gaze] | Check clocks, pose, readiness and interruption. Stop a held action on loss or release. A different valid button can replace it immediately. |
+| [`gaze_locomotion.py` 689–762][gaze] | Clear incomplete dwell after a gap or invalid input. A valid outside sample rearms selection. Zero dwell activates immediately. Positive dwell waits for the same target over time. |
 | [`hybrid_locomotion.py` 62–139][hybrid] | A tracked, armed stick can claim the body. Conflicting metadata stops it. Ending that claim inserts a stopped handoff and requires a fresh gaze selection. |
 
 [The command filter][smoothing] handles ordinary gaze and FACE reversals after
@@ -415,11 +421,11 @@ $checks = @(
 [face-test]: ../tools/validate_facial_walking.py
 [launcher]: ../tools/launch_facial_walking.bat
 [wrapper]: ../tools/launch_gaze_walking.bat
-[dispatch]: ../source/extensions/isaacsim.robot.policy.examples/isaacsim/robot/policy/examples/interactive/humanoid/humanoid_example.py#L8614-L8652
+[dispatch]: ../source/extensions/isaacsim.robot.policy.examples/isaacsim/robot/policy/examples/interactive/humanoid/humanoid_example.py#L8637-L8675
 [ray]: ../source/extensions/isaacsim.robot.policy.examples/isaacsim/robot/policy/examples/interactive/humanoid/eye_gaze_tracker.py#L158-L210
-[panel]: ../source/extensions/isaacsim.robot.policy.examples/isaacsim/robot/policy/examples/interactive/humanoid/gaze_controls_scene.py#L319-L424
-[gaze-host]: ../source/extensions/isaacsim.robot.policy.examples/isaacsim/robot/policy/examples/interactive/humanoid/humanoid_example.py#L8448-L8524
-[gaze]: ../source/extensions/isaacsim.robot.policy.examples/isaacsim/robot/policy/examples/interactive/humanoid/gaze_locomotion.py#L600-L752
+[panel]: ../source/extensions/isaacsim.robot.policy.examples/isaacsim/robot/policy/examples/interactive/humanoid/gaze_controls_scene.py#L320-L425
+[gaze-host]: ../source/extensions/isaacsim.robot.policy.examples/isaacsim/robot/policy/examples/interactive/humanoid/humanoid_example.py#L8452-L8543
+[gaze]: ../source/extensions/isaacsim.robot.policy.examples/isaacsim/robot/policy/examples/interactive/humanoid/gaze_locomotion.py#L604-L762
 [hybrid]: ../source/extensions/isaacsim.robot.policy.examples/isaacsim/robot/policy/examples/interactive/humanoid/hybrid_locomotion.py#L62-L139
 [receiver]: ../source/extensions/isaacsim.robot.policy.examples/isaacsim/robot/policy/examples/interactive/humanoid/face_tracking_input.py
 [integration]: ../source/extensions/isaacsim.robot.policy.examples/isaacsim/robot/policy/examples/interactive/humanoid/facial_locomotion_integration.py#L825-L994
@@ -436,6 +442,6 @@ $checks = @(
 [profiles]: ../source/extensions/isaacsim.robot.policy.examples/isaacsim/robot/policy/examples/interactive/humanoid/facial_locomotion_integration.py#L225-L455
 [recovery]: ../source/extensions/isaacsim.robot.policy.examples/isaacsim/robot/policy/examples/interactive/humanoid/eye_profile_recovery.py
 [hud]: ../source/extensions/isaacsim.robot.policy.examples/isaacsim/robot/policy/examples/interactive/humanoid/facial_controls_scene.py#L500-L685
-[stop]: ../source/extensions/isaacsim.robot.policy.examples/isaacsim/robot/policy/examples/interactive/humanoid/walking_stop.py#L202-L282
-[smoothing]: ../source/extensions/isaacsim.robot.policy.examples/isaacsim/robot/policy/examples/interactive/humanoid/humanoid_example.py#L4195-L4308
+[stop]: ../source/extensions/isaacsim.robot.policy.examples/isaacsim/robot/policy/examples/interactive/humanoid/walking_stop.py#L198-L335
+[smoothing]: ../source/extensions/isaacsim.robot.policy.examples/isaacsim/robot/policy/examples/interactive/humanoid/humanoid_example.py#L4197-L4310
 [stop-config]: ../source/extensions/isaacsim.robot.policy.examples/isaacsim/robot/policy/examples/interactive/humanoid/humanoid_example.py#L274-L283

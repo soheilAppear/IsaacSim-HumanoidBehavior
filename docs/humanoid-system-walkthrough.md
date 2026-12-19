@@ -62,17 +62,25 @@ filtered command immediately, before the replacement gesture has been confirmed.
 
 | Lines | How the filter handles a reversal |
 | --- | --- |
-| 4195–4229 | Clear stationary preview commands. Read the attack and release times and identify the active input. |
-| 4230–4246 | Use the active FACE attack time when applicable. Identify yaw corrections during translation separately from deliberate turns. |
-| 4247–4263 | Select the elapsed interval, honor the translation brake, and compare the requested and previous signs on each axis. |
-| 4264–4270 | Give heading corrections their own attack time. Apply the split only to the gaze path, which also carries FACE commands. |
-| 4271–4276 | Compute the time to zero as `release × log(1 + abs(previous / requested))`. Continue slowing if zero lies beyond this tick. Otherwise accelerate from zero for just the remaining time. |
-| 4277–4278 | Keep the existing single exponential for other cases, including stick control. |
-| 4280–4308 | Compute the separate walking stop correction using measured motion. |
+| 4197–4231 | Clear stationary preview commands. Read the attack and release times and identify the active input. |
+| 4232–4248 | Use the active FACE attack time when applicable. Identify yaw corrections during translation separately from deliberate turns. |
+| 4249–4265 | Select the elapsed interval, honor the translation brake, and compare the requested and previous signs on each axis. |
+| 4266–4272 | Give heading corrections their own attack time. Apply the split only to the gaze path, which also carries FACE commands. |
+| 4273–4278 | Compute the time to zero as `release × log(1 + abs(previous / requested))`. Continue slowing if zero lies beyond this tick. Otherwise accelerate from zero for just the remaining time. |
+| 4279–4280 | Keep the existing single exponential for other cases, including stick control. |
+| 4282–4310 | Compute the separate walking stop correction using measured motion. |
 
 [Regression tests](../tools/tests/test_command_reversal_controls.py#L33-L110) check tiny residuals,
 unequal tick lengths covering the same 120 ms, heading corrections, a custom FACE attack time and
 stick takeover. The zero crossing describes a command. A moving G1 can take longer to stop.
+
+### A direct change from walking to turning
+
+The [movement experiments](g1-motion.md) isolate two different events.
+The optional pivot clears the departing command axis only on a direct switch
+between a held translation and a turn. The optional early stop instead uses
+measured foot motion after the request reaches zero. Both leave the original
+operator command available to the motion guard.
 
 ### A stick input through the policy
 
@@ -207,8 +215,8 @@ simulation time, preserves signal provenance and separates training and evaluati
 [weights]: ../source/extensions/isaacsim.robot.policy.examples/isaacsim/robot/policy/examples/robots/data/README.md
 [host]: ../source/extensions/isaacsim.robot.policy.examples/isaacsim/robot/policy/examples/interactive/humanoid/humanoid_example.py
 [tick]: ../source/extensions/isaacsim.robot.policy.examples/isaacsim/robot/policy/examples/interactive/humanoid/humanoid_example.py#L2171-L2320
-[dispatch]: ../source/extensions/isaacsim.robot.policy.examples/isaacsim/robot/policy/examples/interactive/humanoid/humanoid_example.py#L8614-L8652
-[ramp]: ../source/extensions/isaacsim.robot.policy.examples/isaacsim/robot/policy/examples/interactive/humanoid/humanoid_example.py#L4195-L4308
+[dispatch]: ../source/extensions/isaacsim.robot.policy.examples/isaacsim/robot/policy/examples/interactive/humanoid/humanoid_example.py#L8637-L8675
+[ramp]: ../source/extensions/isaacsim.robot.policy.examples/isaacsim/robot/policy/examples/interactive/humanoid/humanoid_example.py#L4197-L4310
 [controller-launch]: ../tools/launch_controller_walking.bat
 [sticks]: ../source/extensions/isaacsim.robot.policy.examples/isaacsim/robot/policy/examples/interactive/humanoid/humanoid_example.py#L8247-L8309
 [controller]: ../source/extensions/isaacsim.robot.policy.examples/isaacsim/robot/policy/examples/interactive/humanoid/controller_locomotion.py#L41-L127

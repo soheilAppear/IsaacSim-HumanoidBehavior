@@ -280,7 +280,7 @@ class HumanoidExample(BaseSample):
             and self._gaze_locomotion.config.control_mode == "hold"
             and stop_feedback in ("1", "true", "yes", "on")
         )
-        self._walking_stop_regulator = WalkingStopRegulator()
+        self._walking_stop_regulator = WalkingStopRegulator.from_settings(os.environ)  # Early damping is opt-in.
         # Keep the stereo controls in front of a normally carried box while
         # retaining their angular layout and actual geometry-based hit tests.
         self._gaze_hud_distance_m = float(os.environ.get("G1_GAZE_HUD_DISTANCE_M", "0.45"))
@@ -4282,11 +4282,8 @@ class HumanoidExample(BaseSample):
     def _walking_stop_command(self, dt: float, operator_command):
         """Correct sustained foot drift through actor inputs, without moving the root.
 
-        Keep the operator and filtered command buffers unchanged for recording,
-        gaze release semantics and the independent motion watchdog. Balance still
-        uses the learned legs/waist actor; hands and contact-limited arms retain
-        their normal update order. Preview, step mode and other input profiles
-        bypass this. Measured feet separate stance travel from normal pelvis sway.
+        Preserve both operator buffers, the independent motion watchdog and the
+        arms update order. Preview and step mode bypass this support feedback.
         """
         if not self._walking_stop_feedback_enabled:
             self._walking_stop_regulator.reset()
@@ -4307,6 +4304,9 @@ class HumanoidExample(BaseSample):
             yaw=yaw,
             ready=self._physics_ready and self._articulation_health_fault is None,
             guard_anchor=self._walking_support_anchor,
+            # The hybrid selector reports gaze during FACE use. Exclude both gesture and stick owners.
+            gaze_owner=self._hybrid_locomotion.selection.source == "gaze"
+            and (self._facial_input is None or not self._facial_input.enabled),
         )
 
     def _get_xr_input_device(self, handle: str):
@@ -8405,6 +8405,9 @@ class HumanoidExample(BaseSample):
         heading_hold = os.environ.get("G1_GAZE_HEADING_HOLD", "1").strip().lower()
         if heading_hold not in ("0", "1", "true", "false", "yes", "no", "on", "off"):
             raise ValueError("G1_GAZE_HEADING_HOLD must be a boolean")
+        pivot = os.environ.get("G1_GAZE_PIVOT_TURNS", "0").strip().lower()  # Affects direct hold switches only.
+        if pivot not in ("0", "1", "true", "false", "yes", "no", "on", "off"):
+            raise ValueError("G1_GAZE_PIVOT_TURNS must be a boolean")
         control_mode = os.environ.get("G1_GAZE_MODE", "hold").strip().lower()
         heading_gain = float(os.environ.get("G1_GAZE_HEADING_GAIN", "3.0"))
         heading_cap = float(os.environ.get("G1_GAZE_HEADING_MAX_YAW_SPEED", "0.15"))
@@ -8431,6 +8434,7 @@ class HumanoidExample(BaseSample):
             preview=preview in ("1", "true", "yes", "on"),
             max_gaze_gap_s=float(os.environ.get("G1_GAZE_MAX_GAP_S", "0.25")),
             heading_hold=heading_hold in ("1", "true", "yes", "on"),
+            pivot_turns=pivot in ("1", "true", "yes", "on"),
             heading_gain=min(9.0, heading_gain * self._teleop_speed_scale),
             heading_max_yaw_speed=min(0.4, heading_cap * self._teleop_speed_scale),
             heading_filter_s=0.15 / self._teleop_speed_scale,
@@ -8476,6 +8480,12 @@ class HumanoidExample(BaseSample):
             if len(linear) != 3 or len(angular) != 3:
                 raise ValueError("Invalid gaze walking velocity dimensions")
             linear_speed, yaw_speed = math.hypot(linear[0], linear[1]), abs(angular[2])
+        # Distinguish a stopped XR session from an unavailable robot or a stick taking control.
+        ready = (
+            not inhibited and self._physics_ready and not self._timeline_stopped
+            and self._articulation_health_fault is None
+        )
+        previous = self._gaze_locomotion.command  # The previous active target can differ from historical last_action.
         command = self._gaze_locomotion.update(
             target=target,
             eye_valid=self._gaze_eye_valid,
@@ -8484,14 +8494,9 @@ class HumanoidExample(BaseSample):
             pose=pose,
             linear_speed_m_s=linear_speed,
             yaw_speed_rad_s=yaw_speed,
-            ready=(
-                not inhibited
-                and self._physics_ready
-                and not self._timeline_stopped
-                and self._articulation_health_fault is None
-                and tracker is not None
-                and tracker.control_session_ready()
-            ),
+            ready=ready and tracker is not None,
+            # Never query a stale XR handle during physics teardown or controller takeover.
+            xr_ready=ready and tracker is not None and tracker.control_session_ready(),
         )
         if inhibited:
             # Update selection/readiness once, but let the owning input publish
@@ -8515,6 +8520,20 @@ class HumanoidExample(BaseSample):
             # Tracking/session failures, faults and preview
             # clear the filter immediately. Standing still retains balance control.
             self._base_command[:] = 0.0
+        elif (
+            self._gaze_locomotion.config.pivot_turns
+            and self._gaze_locomotion.config.control_mode == "hold"
+            and previous.state == command.state == "active"
+            and command.activated_action is not None
+        ):
+            # Gaze can jump straight between arrows. Clear only a departing axis on that single callback.
+            # A turn-to-turn or walk-to-walk reversal still gets the normal brake-through-zero response.
+            turning = command.activated_action in ("turn_left", "turn_right")
+            was_turning = previous.target in ("turn_left", "turn_right")
+            if turning and not was_turning:
+                self._base_command[0] = 0.0  # Start the yaw ramp without residual forward/back drive.
+            elif was_turning and not turning:
+                self._base_command[2] = 0.0  # The new heading controller owns yaw from this tick onward.
         self._navigation_scene.hide()
         self._gaze_controls.update(command, eye_valid=self._gaze_eye_valid)
         if command.activated_action is not None:
