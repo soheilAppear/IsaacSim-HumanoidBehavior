@@ -199,6 +199,45 @@ second effort was supplied by the script, so a wearer comparison is needed
 to establish whether advice helps. The [original pulse experiment](gesture-lab.md#sampling-rate-and-pulse-duration)
 remains a separate test of the guard's limits.
 
+### Sensitivity to uneven polling
+
+In a second pass over the same 1,760 scripted trials, each nonzero poll
+time moved by up to 20% of one nominal period in either direction.
+The sample values, sequence numbers and order stayed fixed. **Eight
+verdicts changed, all at 12 Hz.** In four of ten matched pairs the
+guard withheld the previously accepted right turn. That removed a
+wrong turn on the squint cue and a correct turn on the wink cue. With
+no scripted second effort, all eight ended in `no_retry`. The total
+number of guarded recoveries stayed at 560.
+
+This test perturbs poll timestamps only. It does not model an actual
+headset's packet delays or resample a continuous eyelid movement.
+At 12 Hz three nominal periods exactly span the 250 ms confirmation
+window. Small timing changes can move the decision onto another sample.
+To reproduce the changed cases, run this PowerShell block from the root.
+
+```powershell
+@'
+import random, sys  # Use a separate deterministic clock for each pair.
+sys.path.insert(0, "tools")  # Load the checkout's experiment.
+from gesture_lab.retry_traces import retry_trials  # Generate a complete shuffled block.
+from gesture_lab.recovery import replay_recovery  # Score on the same real preview.
+
+hz = 12  # Three nominal periods span the starter right-wink confirmation time.
+for i, (case, cue, frames) in enumerate(retry_trials(42, 10, hz)):  # Preserve block order.
+    if case not in ("sustained_spike_wink", "sustained_spike_squint"):  # Select the matched pair.
+        continue  # Other cases did not change in the eight-rate run.
+    before = replay_recovery(case, cue, frames)  # Score the unmodified clock first.
+    rng = random.Random(f"42/{hz}/{i // 22}/sustained_spike_squint")  # Share jitter across labels.
+    for frame in frames:  # Move the observation time without changing the signal.
+        if frame["t"] != 0:  # Anchor the first instruction.
+            frame["t"] += rng.uniform(-0.20, 0.20) / hz  # Bound the shift to a fifth of a period.
+    after = replay_recovery(case, cue, frames)  # Start a fresh controller for this replay.
+    if before["result"] != after["result"]:  # Print only changes.
+        print(i // 22 + 1, case, before["result"], after["result"])  # One row for each changed cue.
+'@ | python -B -
+```
+
 ## Follow the implementation
 
 The source includes comments beside the decisions. Read the following in
